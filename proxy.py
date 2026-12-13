@@ -1738,6 +1738,12 @@ class CacheDiag:
     #   重合占比 >= 2/3              (排除"只撞上零散几条")
     MIN_SHARED_MSGS = 3
 
+    # 空闲多少分钟之后, "前缀完整但命中骤降"可以归因为上游 prompt cache
+    # 过期。12-12 全天 5078 条明细的实测接缝: <=32 分钟续轮仍有 95%+,
+    # 45 分钟掉到 0.7%, 82 分钟 0%。取 30 作为保守下界: 比它短的空隙
+    # 不该拿 TTL 当解释, 那是真的缓存被破坏。
+    IDLE_MIN_MINUTES = 30.0
+
     def __init__(self, verbose: bool = True):
         self.verbose = verbose
         self._lock = threading.Lock()
@@ -1905,6 +1911,16 @@ class CacheDiag:
                         0.0, (time.time() - float(prev_db.get("ts") or 0)) / 60.0)
                 except (TypeError, ValueError):
                     d["idle_min"] = None
+            elif prev_meta.get("ts"):
+                # 内存基线还在, 也照样能算间隔 —— _last_meta 里存着上一轮的
+                # 比对时刻。写进 idle_gap 而不是 idle_min: 后者是要落库、要
+                # 上面板的一列, 每轮都填会让每一行都挂一个"闲 0m"。只有真
+                # 判成空闲过期时, 才把它提升成 idle_min (见下方结论分支)。
+                try:
+                    d["idle_gap"] = max(
+                        0.0, (time.time() - float(prev_meta["ts"])) / 60.0)
+                except (TypeError, ValueError):
+                    d["idle_gap"] = None
             if prev_sig is not None:
                 k = chosen_k
                 d["kept"] = k
@@ -2008,6 +2024,19 @@ class CacheDiag:
                                 "压缩点之前也未能命中, 整段重算")
         elif p <= 1024 and c == 0:
             d["verdict"] = "prompt 过短, 未达缓存块粒度 (预期 miss)"
+        elif (prev_c and prev_c >= 1024 and c < prev_c * 0.9
+              and d.get("diverge_at") is None
+              and (d.get("idle_gap") or 0.0) >= self.IDLE_MIN_MINUTES):
+            # 基线还在、前缀一条都没变、上一轮命中一大截, 本轮却几乎清零。
+            # 消息链完整就排除了"客户端改写了历史", 唯一剩下的解释是上游把
+            # 缓存块丢了 —— 上游 prompt cache 有 TTL, 空久了就会过期。
+            # 这类之前会被报成"cached 下降 -> 前缀部分失效"(alert), 于是每次
+            # 长会话来一轮都被当成 bug 查。单列一类。
+            gap = d["idle_gap"]
+            d["idle"] = True
+            d["idle_min"] = round(gap, 1)
+            d["verdict"] = (f"空闲 {gap:.1f} 分钟后上游缓存过期 "
+                            f"(上轮命中 {prev_c}, 本轮 {c}; 前缀未变)")
         elif (d.get("prev_from_db") and prev_c and prev_c >= 1024
               and c < prev_c * 0.9):
             # 内存基线丢了, 库里上一轮还命中一大截, 本轮却几乎清零。
@@ -2332,8 +2361,11 @@ class SessionRegistry:
 
     def _conv_save(self, sid: str, n: int, dig: str):
         self._conv_durable[sid] = (n, dig)
-        while len(self._conv_durable) > 8192:      # 内存副本也要有界
-            self._conv_durable.pop(next(iter(self._conv_durable)))
+        # 内存副本也要有界。淘汰必须容忍 key 已不在: 两个请求线程可能同时
+        # 看到超限、取到同一个最老的 sid, 后一个 pop 会抛 KeyError, 而它在
+        # resolve() 里, 一路冒到 do_POST 的兜底就是给客户端一个 500。
+        while len(self._conv_durable) > 8192:
+            self._conv_durable.pop(next(iter(self._conv_durable)), None)
         if self._spool is None:
             return
         save = getattr(self._spool, "save_conv_prefix", None)
@@ -2789,13 +2821,19 @@ class Store:
 
         只查已提交的数据: 本次请求的行还没 INSERT (诊断发生在 begin 之前),
         所以拿到的必然是上一轮。
+
+        prompt_tokens > 0 是必须的: 用户中途取消 (499) 或连接断掉的那一轮
+        会留下 prompt=0/cached=0 的行。它没有任何缓存信息, 拿它当"上一轮"
+        有两个坏处 —— 空闲时长会从取消那一刻算起 (比真实间隔短), 而
+        prev_c=0 又让"上轮命中多少"归零, 于是真正的中断后过期反而判不出来。
         """
         if not sid:
             return None
         try:
             r = self._reader().execute(
                 "SELECT ts, prompt_tokens, cached_tokens, agent FROM requests "
-                "WHERE sid=? ORDER BY ts DESC LIMIT 1", (sid,)).fetchone()
+                "WHERE sid=? AND prompt_tokens > 0 ORDER BY ts DESC LIMIT 1",
+                (sid,)).fetchone()
         except sqlite3.Error:
             return None
         if r is None:
@@ -4052,7 +4090,9 @@ function rowText(x){
   if(x.compressed) mark.push('客户端原地压缩 (历史被摘要替换, 命中只到压缩点之前)');
   // 空闲过期: 内容和键都没变, 是上游把缓存丢了。不写出来的话, agent 会
   // 把这条 0.7% 当成前缀被破坏, 白查一遍。
-  if(x.idle_min) mark.push(`空闲 ${Math.round(x.idle_min)} 分钟后上游缓存已过期 (内容未变, 再发一轮即重新预热)`);
+  // 门槛 30 分钟与后端 IDLE_MIN_MINUTES 对齐: 更短的间隔不足以说明缓存
+  // 过期, 那时候该查的是前缀有没有被改写。
+  if(x.idle_min>=30) mark.push(`空闲 ${Math.round(x.idle_min)} 分钟后上游缓存已过期 (内容未变, 再发一轮即重新预热)`);
   if(ag || mark.length) out.push(`来源  ${ag || '未标注'}${mark.length ? ' · ' + mark.join(' · ') : ''}`);
   if(x.sid) out.push(`会话  ${x.sid}   前缀匹配 ${n(x.match_len)} 条`);
   // 上游直接 429/断流时三样 token 都是 0, 这时候还印"命中率 0.0%"只会让
@@ -4402,7 +4442,7 @@ async function tick(){
         + (x.first_turn?'<span class="pill ft" title="该会话的第一条请求, cached=0 是必然, 不算 miss">首</span>':'')
         + (x.truncated?'<span class="pill bk" title="历史比同会话上一轮短 (回退/截断), 前缀仍然完整">回退</span>':'')
         + (x.compressed?'<span class="pill cp" title="客户端原地压缩: 历史被摘要替换, 同会话前缀被改写。命中部分只到压缩点之前">压缩</span>':'')
-        + (x.idle_min?'<span class="pill idl" title="与上一轮相隔 '+x.idle_min+' 分钟, 上游 prompt cache 已过期。内容没变, 重发一次就重新预热">闲 '+(x.idle_min>=60?Math.round(x.idle_min/6)/10+'h':Math.round(x.idle_min)+'m')+'</span>':'');
+        + (x.idle_min>=30?'<span class="pill idl" title="与上一轮相隔 '+x.idle_min+' 分钟, 上游 prompt cache 已过期。内容没变, 重发一次就重新预热">闲 '+(x.idle_min>=60?Math.round(x.idle_min/6)/10+'h':Math.round(x.idle_min)+'m')+'</span>':'');
       return `<tr class="${i===0&&isNew?'flash':''}">
         <td class="l dim">${esc(x.time)}</td>
         <td class="l">${esc(x.model)}</td>

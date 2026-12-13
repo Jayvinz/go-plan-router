@@ -278,6 +278,25 @@ def test_match_len_survives_restart():
             st.close()
 
 
+def test_digest_store_is_bounded():
+    """摘要缓存必须有界, 且淘汰时不许把异常抛进请求路径。
+
+    曾经是 `pop(next(iter(...)))` 不带默认值: 两个请求线程同时看到超限、
+    取到同一个最老的 sid, 后一个 pop 抛 KeyError, 一路冒到 do_POST 的兜底
+    就是给客户端一个 500。这里至少锁住"到上限之后还能继续写"。
+    """
+    print("the digest store is bounded and keeps accepting writes")
+    r = proxy.ConvRegistry(spool=None)
+    for i in range(8200):
+        r._conv_durable["ses_%d" % i] = (2, "x")
+    r._conv_save("ses_over", 3, "dig")
+    check(len(r._conv_durable) <= 8192,
+          "size stays capped (%d)" % len(r._conv_durable))
+    r._conv_save("ses_over2", 4, "dig2")
+    check("ses_over2" in r._conv_durable, "the newest entry survives eviction")
+    check(r._conv_durable["ses_over2"] == (4, "dig2"), "and holds the new digest")
+
+
 def main():
     for fn in (test_affinity_parsing,
                test_affinity_ignores_parent,
@@ -291,6 +310,7 @@ def main():
                test_prefix_mode_ignores_affinity,
                test_registry_still_tracks_records,
                test_match_len_survives_restart,
+               test_digest_store_is_bounded,
                test_wiring):
         fn()
         print()

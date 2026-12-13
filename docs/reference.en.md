@@ -237,12 +237,21 @@ cache diagnostic's prefix comparison (compaction is recognised by the
 text carries a single `来源` (source) line.
 
 A fourth badge, **`闲 45m` (idle)**, marks a turn that came back after a long
-pause. The diagnostic has no in-memory baseline for it (the process restarted,
-or the session fell out of the LRU), so it looks the previous turn up in the
-metrics database and compares the two. Without that lookup the turn would be
-labelled `首` — a live conversation with 485 turns reported as brand new — and
-the real explanation (the upstream TTL expired, see [Prompt
-caching](#prompt-caching)) would be invisible.
+pause — content and key unchanged, the upstream simply dropped the blocks. Three
+things must hold: the gap is **at least 30 minutes**, not a single message in the
+prefix changed, and the hit count collapsed by more than 90%. The gap comes from
+one of two places:
+
+- **the in-memory baseline is alive** (no restart): `_last_meta` remembers when
+  the previous turn was compared, so it is a plain subtraction;
+- **the baseline is gone** (restart or LRU eviction): the previous turn is looked
+  up in the metrics database.
+
+Both paths are needed. Without the second, the first turn after a restart is
+always labelled `首` — a live conversation with 485 turns reported as brand new.
+Without the first, a long session that idles for an hour on an un-restarted
+process is filed as `cached 下降 → 前缀部分失效`, i.e. a normal TTL expiry gets
+investigated as a bug.
 
 ---
 
@@ -444,7 +453,7 @@ What it does instead:
 | `ok` | cache reused |
 | `back` | conversation rewound / history truncated: this turn is a **complete prefix** of the previous one, just shorter. The absolute cached count necessarily drops, but the prefix is intact, so it is not a miss — `audit_cache_miss.py` counts it separately |
 | `compact` | client-side in-place compaction: the diverging message is a `compact-summary` block, so the history was replaced while the session id stayed the same. Bytes before the cut still hit (33.5k in both measured cases), the rest is recomputed. The content genuinely changed, so no key can help and it is not a bug — `audit_cache_miss.py` counts it separately |
-| `idle` | idle expiry: the previous turn was tens of minutes ago; content and key are unchanged and the upstream simply dropped the cache. Only computable by looking the previous turn up in the database after a restart or an evicted baseline — without it the turn gets filed as "first turn" or "prefix broken", drowning the real problems. Shown as `闲 45m` on the dashboard, `空闲min` in the CSV; `audit_cache_miss.py` counts it separately |
+| `idle` | idle expiry: the previous turn was tens of minutes ago (30-minute threshold), content and key are unchanged, no message in the prefix was edited, and the upstream simply dropped the cache. The gap comes from the live in-memory baseline when there is one, otherwise from looking the previous turn up in the database — without this class the turn gets filed as "first turn" or "prefix broken", drowning the real problems. Shown as `闲 45m` on the dashboard, `空闲min` in the CSV; `audit_cache_miss.py` counts it separately |
 | `MISS!` | cache dropped or was broken — this is a real problem, with the culprit message |
 
 ---

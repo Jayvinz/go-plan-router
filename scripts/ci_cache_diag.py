@@ -50,6 +50,7 @@ def _safe_stdout():
 _safe_stdout()
 
 from proxy import CacheDiag  # noqa: E402
+import proxy as _proxy        # noqa: E402  (Store: 回查上一轮的用例要用真库)
 
 
 FAILS = []
@@ -471,6 +472,96 @@ def test_idle_expiry_is_its_own_class():
     check(r4["verdict"] != "", "a failing lookup degrades to the old behaviour")
 
 
+def test_idle_with_live_baseline():
+    print("idle without a restart: prefix intact + long gap")
+    diag = CacheDiag()
+    a = _hist(120, "warm")
+    d0 = feed(diag, a)
+    finish(diag, d0, 200000, 199000)
+    # 不重启, 只把基线时间往前拨 45 分钟 —— 模拟"进程一直在, 但会话空了
+    # 45 分钟"。这正是 12-12 23:09 那条之前的盲区: prev_from_db 只在内存
+    # 基线丢了时才回查库, 于是进程不重启的话, 这种轮次会被报成
+    # "cached 下降 -> 前缀部分失效"这条 alert。
+    for meta in diag._last_meta.values():
+        meta["ts"] -= 45 * 60
+    b = _hist(122, "warm")
+    d = feed(diag, b)
+    check(d["first_turn"] is False, "the live baseline still counts as a continuation")
+    check(d.get("diverge_at") is None,
+          "nothing diverged, so the prefix is intact (%r)" % (d.get("diverge_at"),))
+    r = finish(diag, d, 201000, 1500)
+    check(r.get("idle") is True,
+          "long gap + collapsed hit reads as idle (got %r)" % r["verdict"])
+    check("空闲" in r["verdict"] and "前缀未变" in r["verdict"],
+          "and the verdict says why (got %r)" % r["verdict"])
+    check(not is_alarm(r["verdict"]),
+          "idle expiry is physics, not damage (got %r)" % r["verdict"])
+    check(30 <= (r.get("idle_min") or 0) <= 60,
+          "idle_min is filled for the pill (%r)" % r.get("idle_min"))
+
+
+def test_short_gap_keeps_the_alarm():
+    print("a short gap is not an excuse for a collapsed hit")
+    diag = CacheDiag()
+    a = _hist(120, "short")
+    d0 = feed(diag, a)
+    finish(diag, d0, 200000, 199000)
+    for meta in diag._last_meta.values():
+        meta["ts"] -= 2 * 60                    # 只隔了 2 分钟
+    b = _hist(122, "short")
+    d = feed(diag, b)
+    r = finish(diag, d, 201000, 1500)
+    check(not r.get("idle"),
+          "2 minutes is not a TTL expiry (got %r)" % r["verdict"])
+    check(is_alarm(r["verdict"]),
+          "an unexplained collapse must still alarm (got %r)" % r["verdict"])
+
+
+def test_idle_needs_intact_prefix():
+    print("rewritten prefix is not excused by a long gap")
+    diag = CacheDiag()
+    a = _hist(120, "edit")
+    d0 = feed(diag, a)
+    finish(diag, d0, 200000, 199000)
+    for meta in diag._last_meta.values():
+        meta["ts"] -= 45 * 60
+    b = _hist(122, "edit")
+    b[60]["content"] = "somebody edited the middle of the history"
+    d = feed(diag, b)
+    check(d.get("diverge_at") == 60,
+          "the edit is located (%r)" % (d.get("diverge_at"),))
+    r = finish(diag, d, 201000, 80000)
+    check(not r.get("idle"),
+          "a real rewrite is not a TTL expiry (got %r)" % r["verdict"])
+    check(is_alarm(r["verdict"]),
+          "and it must still be reported (got %r)" % r["verdict"])
+
+
+def test_prev_lookup_skips_aborted_turn():
+    print("the previous row must carry a prompt, not an aborted one")
+    import tempfile
+    td = tempfile.mkdtemp()
+    st = _proxy.Store(str(pathlib.Path(td) / "d.db"))
+
+    def add(prompt, cached, status):
+        rowid = st.begin(rid="r%08d" % prompt, model="m", sid="ses_x")
+        st.finish(rowid, status=status, prompt_tokens=prompt,
+                  cached_tokens=cached, output_tokens=10, reasoning_tokens=0,
+                  ttft_ms=10, duration_ms=100, gen_ms=90, speed_tps=10,
+                  allowance_usd=0.1, list_cost_usd=0.1, billing_source="go")
+
+    add(250000, 249216, 200)
+    st.flush(True)
+    add(0, 0, 499)                  # 用户取消: 没有 token, 也没有缓存信息
+    st.flush(True)
+    prev = st.prev_of_sid("ses_x")
+    check(prev is not None and prev["cached"] == 249216,
+          "the 499 row must be skipped (%r)" % (prev,))
+    check(prev is not None and prev["prompt"] == 250000,
+          "and the last real prompt is used (%r)" % (prev,))
+    st.close()
+
+
 def main():
     for fn in (test_new_conversation_not_flagged,
                test_no_borrowed_cached,
@@ -483,6 +574,10 @@ def main():
                test_compaction_marker_detection,
                test_partial_loss_is_not_called_full_price,
                test_idle_expiry_is_its_own_class,
+               test_idle_with_live_baseline,
+               test_short_gap_keeps_the_alarm,
+               test_idle_needs_intact_prefix,
+               test_prev_lookup_skips_aborted_turn,
                test_short_gen_no_speed,
                test_dashboard_hides_impossible_tps):
         fn()
