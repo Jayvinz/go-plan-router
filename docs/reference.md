@@ -721,13 +721,78 @@ UPSTREAM_PROXY_ENABLED=0                      # 临时关掉，地址保留
   常自带一个内置代理，自动继承会把上游流量悄悄打到那里去。
 - 命令行 `--upstream-proxy` 覆盖环境变量，`--no-upstream-proxy` 强制直连。
 
-启动横幅会打印最终生效的提供商与代理状态：
+启动横幅会打印最终生效的提供商、代理与稳定性参数：
 
 ```
 [proxy] 提供商   generic  会话头=不发
 [proxy] 上游     https://api.example.com/v1/chat/completions
 [proxy] 上游代理 http://127.0.0.1:7890
+[proxy] 超时     建连 15s / 首字 65s / 流内 35s
+[proxy] 连接     池空闲 90s · TCP keepalive 开
+[proxy] 熔断     5 次连续失败 -> 快速失败 15s
 ```
+
+### 超时按阶段拆开
+
+早期是一个 600 秒的总超时，弱网下意味着"卡住就等十分钟"。现在分三段，
+每一段都能单独配：
+
+| 阶段 | 变量 | 默认 | 从哪到哪 |
+|---|---|---|---|
+| connect | `UPSTREAM_TIMEOUT_CONNECT` | 15s | 建连：DNS + TCP + 代理握手 + TLS |
+| ttft | `UPSTREAM_TIMEOUT_TTFT` | 65s | 请求体发出 → 收到响应头（也包含上传耗时） |
+| idle | `UPSTREAM_TIMEOUT_IDLE` | 35s | 流式读取时两个 chunk 之间的间隔 |
+
+- `idle` 依赖 socket 的"每次 recv 独立计时"语义，所以是"多久没有新字节"
+  而不是"整个流的总时长" —— 上游一直吐字就不会触发。
+- 超时统一回 `504`，错误体里带 `upstream <阶段> timeout`，指标里也按
+  `connect / ttft / idle / body` 分开计数。
+- 非流式读 body 的超时单独记为 `body`，且**连接不会归还池** —— 读到一半
+  断掉的连接状态不确定，复用它会污染下一个请求。
+
+### 连接保活与连接池
+
+- 建连后打开 `SO_KEEPALIVE`：Linux 用 `TCP_KEEPIDLE` / `TCP_KEEPINTVL` /
+  `TCP_KEEPCNT`，macOS 用 `TCP_KEEPALIVE`，Windows 用
+  `SIO_KEEPALIVE_VALS`（默认 60s 空闲、10s 间隔、3 次探测）。
+  `UPSTREAM_TCP_KEEPALIVE=0` 关闭。
+- 池内空闲连接超过 `UPSTREAM_POOL_IDLE_SECONDS`（默认 90）就丢弃重建；
+  同时保留的空闲连接上限是 `UPSTREAM_POOL_MAX_IDLE`（默认 64）。
+- 保活只解决"连接被中间设备静默丢掉"这一种失败；对端正常关闭的连接仍
+  靠"发送失败后重试一次新连接"兜底。
+
+### 上游熔断
+
+按上游 `host:port` 各维护一个熔断器（三协议落在同一台网关则共用一个）：
+
+```
+closed --连续 N 次失败--> open --冷却 M 秒--> half_open --探测成功--> closed
+                                              +--探测失败--> open
+```
+
+- 计入失败：建连/读取失败、超时、上游返回 `502 / 503 / 504`。
+- 不计入：`401 / 402 / 403 / 429` —— 那是 key 或请求的问题，交给 key 池
+  淘汰。一个号被限流不代表整台上游挂了，在这里记会误伤。
+- open 期间请求**根本不发出去**，直接回 `503` + `Retry-After`，写入一条
+  状态 503 的记录，面板能看到。
+- `UPSTREAM_BREAKER_THRESHOLD=0` 关闭熔断。
+
+### 池指标
+
+`/api/summary` 的 `pool` 字段（面板顶部也有一个 chip）与 `/health` 暴露：
+
+| 字段 | 含义 |
+|---|---|
+| `requests` | 发出的上游请求次数（重试也算一次） |
+| `reused` / `created` | 复用连接数 / 新建连接数 |
+| `reuse_rate` | `reused / requests`，远低于 1 说明池没起到作用 |
+| `failures` / `failure_rate` | 上游层失败（网络 / 超时 / `502`-`504`）次数与比例 |
+| `retries` | 发生的重试次数 |
+| `timeouts` | `{connect, ttft, idle, body}` 四类计数 |
+| `breaker` | `{state, fails, open_left, opened}` |
+
+弱网排查的顺序：先看 `reuse_rate`（是不是每次都在做 TLS 握手），再看
+`timeouts` 哪一类在涨（建连慢，还是上游不吐字），最后看 `breaker`。
 
 ---
 
@@ -763,6 +828,13 @@ python proxy.py [选项]
   --upstream-proxy URL  http://host:port 或 socks5://host:port
                         (覆盖 UPSTREAM_PROXY, 只影响上游流量)
   --no-upstream-proxy   禁用上游代理
+  --timeout-connect SEC 建连超时 (默认 15, 含 DNS/TCP/代理握手/TLS)
+  --timeout-ttft SEC    请求发出到收到响应头的超时 (默认 65)
+  --timeout-idle SEC    流式两个 chunk 之间的最大间隔 (默认 35)
+  --pool-idle SEC       空闲连接回收时间 (默认 90)
+  --no-keepalive        关闭上游连接的 TCP keepalive
+  --breaker-threshold N 连续失败多少次后熔断上游 (默认 5; 0 = 关闭)
+  --breaker-open SEC    熔断后快速失败持续秒数 (默认 15)
   --access-key KEY      启用下游访问鉴权, 客户端需带该口令 (可重复)
   --public              强制关闭访问鉴权, 覆盖 PROXY_ACCESS_KEYS
   --log-mode MODE       prod | debug            (默认 prod)
@@ -790,6 +862,10 @@ python proxy.py [选项]
 | `UPSTREAM_PROXY` | 上游代理 URL，`http://` 或 `socks5://` |
 | `UPSTREAM_PROXY_ENABLED` | `0` 可临时关掉代理，地址保留 |
 | `UPSTREAM_API_KEY`、`UPSTREAM_API_KEYS`、`UPSTREAM_KEY_MODE` | 通用 key 配置 |
+| `UPSTREAM_TIMEOUT_CONNECT` / `UPSTREAM_TIMEOUT_TTFT` / `UPSTREAM_TIMEOUT_IDLE` | 三段超时（秒），默认 15 / 65 / 35 |
+| `UPSTREAM_POOL_IDLE_SECONDS`、`UPSTREAM_POOL_MAX_IDLE` | 连接池空闲回收时间与空闲连接上限 |
+| `UPSTREAM_TCP_KEEPALIVE` | `0` 关闭 TCP keepalive，默认开 |
+| `UPSTREAM_BREAKER_THRESHOLD`、`UPSTREAM_BREAKER_OPEN_SECONDS` | 熔断阈值与冷却秒数，阈值 `0` = 关闭 |
 | `UPSTREAM_URL` | 上一版的完整 chat 地址别名，仍兼容；有 `UPSTREAM_BASE_URL` 时忽略 |
 | `OPENCODE_UPSTREAM`、`OPENCODE_UPSTREAM_MODELS` 等 `OPENCODE_*` | 老名，仍兼容；与通用名冲突时通用名优先 |
 
@@ -840,6 +916,7 @@ CI 在 Linux 和 Windows 上跑这些脚本。你也可以直接跑 —— 都�
 | `ci_autostart.py` | 生成出来的 systemd unit / launchd plist / `.vbs` 格式正确 |
 | `ci_dotenv.py` | `.env` 的加载在 `proxy.py` 里，不只存在于 shell 脚本 |
 | `ci_upstream_proxy.py` | 通用上游配置、HTTP/SOCKS5 代理链路、会话头开关（内置假上游与假代理） |
+| `ci_upstream_resilience.py` | 超时分层（首字/流内）、SO_KEEPALIVE、熔断开启与恢复、池指标字段 |
 | `ci_gbk_stdout.py` | GBK 控制台下无法编码的输出不会让进程崩溃（仅 Windows） |
 
 `ci_e2e_cache.py` 会自己启动 mock 和代理，轮询健康接口而不是固定 sleep，结束时

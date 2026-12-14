@@ -431,6 +431,36 @@ UPSTREAM_PROXY_ENABLED=1                    # 设 0 临时关掉，不必删地�
 注意：系统的 `HTTP_PROXY` / `HTTPS_PROXY` **不会**被自动沿用 —— 免得把本机
 环境里的代理误用到上游。要走代理就显式设 `UPSTREAM_PROXY`。
 
+### 弱网与上游稳定性
+
+上游抖动或网络不好时，有四层防护，都可以调。
+
+**超时按阶段拆开。** 不再是一个 600 秒的总上限：
+
+| 阶段 | 环境变量 | 默认 | 覆盖范围 |
+|---|---|---|---|
+| 建连 | `UPSTREAM_TIMEOUT_CONNECT` | 15s | DNS + TCP + 代理握手 + TLS |
+| 首字 | `UPSTREAM_TIMEOUT_TTFT` | 65s | 请求发出到收到响应头（也覆盖大请求体上传） |
+| 流内 | `UPSTREAM_TIMEOUT_IDLE` | 35s | 流式响应两个 chunk 之间的最大间隔 |
+
+超时统一记 `504`，错误信息里点名是哪一段（`connect` / `ttft` / `idle` / `body`）。
+命令行 `--timeout-connect` / `--timeout-ttft` / `--timeout-idle`。
+
+**连接保活。** 建连后打开 `SO_KEEPALIVE`（Linux / macOS / Windows 各自的探测参数
+都设了），让 NAT、防火墙别静默掐掉空闲连接。`UPSTREAM_TCP_KEEPALIVE=0` 或
+`--no-keepalive` 关闭；池内空闲连接默认 90 秒回收（`UPSTREAM_POOL_IDLE_SECONDS`，
+`--pool-idle`）。
+
+**上游熔断。** 连续 5 次网络错误 / `502` / `503` / `504` 后进入熔断，默认 15 秒内
+**直接**返回 `503` + `Retry-After`，不再打上游；冷却后放一个探测请求，成功即恢复。
+`401/402/403/429` 是 key 的问题，交给 key 池淘汰，不触发熔断 —— 一个号被限流
+不代表整台上游挂了。`UPSTREAM_BREAKER_THRESHOLD`（0 = 关闭）/
+`UPSTREAM_BREAKER_OPEN_SECONDS`，命令行 `--breaker-threshold` / `--breaker-open`。
+
+**池指标。** 面板顶部、`/api/summary` 的 `pool` 字段和 `/health` 里都有：复用率、
+失败率（指上游层失败：网络 / 超时 / `502`-`504`）、四类超时计数、熔断状态。排查
+弱网先看这里，能区分"慢在建连"还是"慢在上游吐字"。
+
 ---
 
 ## 故障排查
@@ -444,6 +474,8 @@ UPSTREAM_PROXY_ENABLED=1                    # 设 0 临时关掉，不必删地�
 | 缓存命中率一直是 0% | prompt 开头有易变文本 | [缓存说明](docs/reference.md#提示词缓存) |
 | 通用上游返回 400，提示未知请求头 | `x-opencode-session` 还在发 | 设 `UPSTREAM_PROVIDER=generic` |
 | 上游超时 / 连不上，但本机网络正常 | 上游需要代理 | 设 `UPSTREAM_PROXY=http://127.0.0.1:7890` |
+| 流式输出中途断掉，记 `504` | 上游超过 idle 超时没有新数据 | 调大 `UPSTREAM_TIMEOUT_IDLE` |
+| 所有请求 `503`，提示 `circuit open` | 上游连续失败触发了熔断 | 等 `Retry-After` 秒；持续复现就查上游 |
 | 局域网连不上 | 防火墙询问时点了拒绝 | 在防火墙里放行该端口 |
 
 ---
@@ -456,6 +488,8 @@ UPSTREAM_PROXY_ENABLED=1                    # 设 0 临时关掉，不必删地�
   用量字段映射、缓存归属与上游限制，一页看完（含实测数字）
 - **`python3 scripts/ci_upstream_proxy.py`** —— 离线验证通用上游配置、HTTP/SOCKS5
   代理与会话头开关 (内置假上游和假代理，不花额度)
+- **`python3 scripts/ci_upstream_resilience.py`** —— 离线验证超时分层、TCP 保活、
+  熔断与池指标 (假上游可切换"慢响应头/慢流/一直 503")
 - **`python3 scripts/audit_cache_miss.py`** —— 缓存 miss 归因: 按原因排白读的
   token 与额度 (读 `cache.log` + 指标库)
 - **`python3 bench.py`** / **`bench_live.py`** —— 组件级与端到端压测

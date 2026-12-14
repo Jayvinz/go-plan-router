@@ -1099,6 +1099,28 @@ def _env_num(name: str, default: float) -> float:
         return default
 
 
+# ---- 上游稳定性: 超时分层 / 连接保活 / 熔断 / 连接池 ----
+# 统一 600s 超时在弱网下会让下游干等十分钟才报错。拆成三段:
+#   connect 建连 (含代理握手与 TLS 握手)
+#   ttft    请求发出到收到响应头 (上游"想清楚"的那段时间)
+#   idle    流式读取时两个 chunk 之间的最大间隔
+UPSTREAM_TIMEOUT_CONNECT = _env_num("UPSTREAM_TIMEOUT_CONNECT", 15.0)
+UPSTREAM_TIMEOUT_TTFT = _env_num("UPSTREAM_TIMEOUT_TTFT", 65.0)
+UPSTREAM_TIMEOUT_IDLE = _env_num("UPSTREAM_TIMEOUT_IDLE", 35.0)
+# 池内空闲连接超过这个时间就丢弃重建。设太长, 弱网下会反复拿到已被对端
+# 静默关闭的死连接; 设太短又白扔掉本来能用的连接。
+UPSTREAM_POOL_IDLE_SECONDS = _env_num("UPSTREAM_POOL_IDLE_SECONDS", 90.0)
+UPSTREAM_POOL_MAX_IDLE = int(_env_num("UPSTREAM_POOL_MAX_IDLE", 64))
+# TCP keepalive: 让中间设备 (NAT / 防火墙) 不至于静默掐掉空闲连接。
+# 默认开 —— 关掉只会让池里多出更多"看着还活着"的死连接。
+UPSTREAM_TCP_KEEPALIVE = not _is_falsy(
+    os.environ.get("UPSTREAM_TCP_KEEPALIVE", ""))
+# 上游熔断: 连续 N 次网络错误 / 502 / 503 / 504 后, 在这段时间内快速失败,
+# 不再打上游。4xx 是 key 或请求的问题, 走 key 池淘汰, 不触发熔断。
+UPSTREAM_BREAKER_THRESHOLD = int(_env_num("UPSTREAM_BREAKER_THRESHOLD", 5))
+UPSTREAM_BREAKER_OPEN_SECONDS = _env_num("UPSTREAM_BREAKER_OPEN_SECONDS", 15.0)
+
+
 def _parse_key_list(raw: str) -> list[str]:
     """把 PROXY_ACCESS_KEYS 拆成一组可接受的 key。
 
@@ -2766,12 +2788,69 @@ def _socks5_connect(proxy: UpstreamProxy, host: str, port: int,
         raise
 
 
+def _tune_socket(sock) -> None:
+    """打开 TCP 保活, 并尽量把探测间隔调到分钟级。
+
+    保活只解决一种失败: 连接已被中间设备 (NAT / 防火墙) 静默丢掉, 本地
+    却还以为它活着。系统默认的 2 小时等于没有, 弱网环境下尤其致命。
+
+    任何一步失败都静默跳过 —— 保活是优化项, 不能因为它让连接建不起来。
+    Windows 的 SO_KEEPALIVE 只是开关, 时间参数得走 ioctl(SIO_KEEPALIVE_VALS),
+    参数是 (启用, 空闲毫秒, 间隔毫秒)。
+    """
+    if sock is None or not UPSTREAM_TCP_KEEPALIVE:
+        return
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        return
+    idle, interval, count = 60, 10, 3
+    try:
+        # Linux: TCP_KEEPIDLE / TCP_KEEPINTVL / TCP_KEEPCNT 三个都能单独设。
+        # macOS: 只有 TCP_KEEPALIVE (空闲秒数) + TCP_KEEPCNT, 没有 INT
+        # 之前判断必须用 hasattr, 直接引用不存在的常量会 AttributeError。
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, idle)
+        elif hasattr(socket, "TCP_KEEPALIVE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, idle)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, interval)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, count)
+    except OSError:
+        pass
+    if os.name == "nt":
+        try:
+            sock.ioctl(socket.SIO_KEEPALIVE_VALS,
+                       (1, idle * 1000, interval * 1000))
+        except (OSError, AttributeError):
+            pass
+
+
+class _PlainHTTPConnection(http.client.HTTPConnection):
+    """普通直连 (含 HTTP 代理隧道), 建连后打开 TCP 保活。"""
+
+    def connect(self):
+        super().connect()
+        _tune_socket(self.sock)
+
+
+class _PlainHTTPSConnection(http.client.HTTPSConnection):
+    """TLS 直连, 握手完成后打开 TCP 保活 (作用于底层 socket)。"""
+
+    def connect(self):
+        super().connect()
+        _tune_socket(self.sock)
+
+
 class _SocksHTTPConnection(http.client.HTTPConnection):
     """把 connect() 换成 SOCKS5 握手, 其余 (request/getresponse) 原样。"""
 
-    def __init__(self, host, port, proxy, timeout=600.0, **kwargs):
+    def __init__(self, host, port, proxy, timeout=None, **kwargs):
         self._socks_proxy = proxy
         self._socks_dest = (host, port)
+        if timeout is None:
+            timeout = UPSTREAM_TIMEOUT_CONNECT
         super().__init__(host, port, timeout=timeout, **kwargs)
 
     def connect(self):
@@ -2779,15 +2858,18 @@ class _SocksHTTPConnection(http.client.HTTPConnection):
             return
         self.sock = _socks5_connect(
             self._socks_proxy, self._socks_dest[0], self._socks_dest[1],
-            self.timeout or 600.0)
+            self.timeout)
+        _tune_socket(self.sock)
 
 
 class _SocksHTTPSConnection(http.client.HTTPSConnection):
     """SOCKS5 握手之后再包一层 TLS, SNI 仍是真正的目标主机。"""
 
-    def __init__(self, host, port, proxy, timeout=600.0, context=None, **kwargs):
+    def __init__(self, host, port, proxy, timeout=None, context=None, **kwargs):
         self._socks_proxy = proxy
         self._socks_dest = (host, port)
+        if timeout is None:
+            timeout = UPSTREAM_TIMEOUT_CONNECT
         super().__init__(host, port, timeout=timeout, context=context, **kwargs)
 
     def connect(self):
@@ -2795,19 +2877,25 @@ class _SocksHTTPSConnection(http.client.HTTPSConnection):
             return
         raw = _socks5_connect(
             self._socks_proxy, self._socks_dest[0], self._socks_dest[1],
-            self.timeout or 600.0)
+            self.timeout)
         context = self._context or ssl.create_default_context()
         self.sock = context.wrap_socket(raw, server_hostname=self._socks_dest[0])
+        _tune_socket(self.sock)
 
 
-def _new_upstream_connection(url: str, timeout: float = 600.0,
+def _new_upstream_connection(url: str, timeout: float = None,
                              proxy: UpstreamProxy = None):
     """按目标 URL 与代理配置造一条未连接的 http.client 连接。
+
+    这里的 timeout 是**建连超时** (DNS + TCP + 代理握手 + TLS), 不是
+    整个请求的预算 —— 后者由调用方在建连后按阶段切换, 见 _send_upstream。
 
     HTTP 代理复用标准库的 set_tunnel(): 先 CONNECT 到目标, 之后 Host / SNI
     仍是目标主机 —— 这一点很关键, 否则上游看到的是代理地址, 虚拟主机路由
     会直接 404。SOCKS5 则用上面的两个子类。
     """
+    if timeout is None:
+        timeout = UPSTREAM_TIMEOUT_CONNECT
     parts = urllib.parse.urlsplit(url)
     https = parts.scheme == "https"
     host = parts.hostname or ""
@@ -2817,19 +2905,19 @@ def _new_upstream_connection(url: str, timeout: float = 600.0,
 
     if px is None:
         if https:
-            return http.client.HTTPSConnection(host, port, timeout=timeout,
-                                               context=ctx)
-        return http.client.HTTPConnection(host, port, timeout=timeout)
+            return _PlainHTTPSConnection(host, port, timeout=timeout,
+                                         context=ctx)
+        return _PlainHTTPConnection(host, port, timeout=timeout)
     if px.is_socks:
         if https:
             return _SocksHTTPSConnection(host, port, px, timeout=timeout,
                                          context=ctx)
         return _SocksHTTPConnection(host, port, px, timeout=timeout)
     if https:
-        conn = http.client.HTTPSConnection(px.host, px.port, timeout=timeout,
-                                           context=ctx)
+        conn = _PlainHTTPSConnection(px.host, px.port, timeout=timeout,
+                                     context=ctx)
     else:
-        conn = http.client.HTTPConnection(px.host, px.port, timeout=timeout)
+        conn = _PlainHTTPConnection(px.host, px.port, timeout=timeout)
     conn.set_tunnel(host, port, headers=px.auth_headers() or None)
     return conn
 
@@ -2862,6 +2950,106 @@ def _fetch_upstream_json(url: str, key: str, timeout: float = 30.0) -> bytes:
 
 # ================================================================ 上游连接池
 
+class _UpstreamTimeout(TimeoutError):
+    """上游在某一段超时。kind 区分 connect / ttft / idle / body。
+
+    继承 TimeoutError 而不是自造基类: 现有流式分支里已经有
+    `except TimeoutError`, 包一层之后不用改动那条路径就能继续生效。
+    """
+
+    def __init__(self, kind: str, msg: str = ""):
+        super().__init__(msg or ("upstream %s timeout" % kind))
+        self.kind = kind
+
+
+def _reusable(resp) -> bool:
+    """这条连接还能不能放回池。
+
+    上游回 `Connection: close`(或 HTTP/1.0) 时 http.client 会把
+    `will_close` 置真。此时把连接放回池, 下次取出必然是死连接, 只能靠
+    send 失败后再重连 —— 平白多一次 RTT, 弱网下很显眼。
+    """
+    try:
+        return not getattr(resp, "will_close", False)
+    except Exception:
+        return True
+
+
+class UpstreamBreaker:
+    """按上游主机计的熔断器 (closed / open / half_open)。
+
+    为什么按主机而不是全局: 三个协议端点常落在同一台网关上, 它挂了就该
+    整体快速失败; 但用户可能把 messages 指到另一台机器, 一台坏不该连累
+    另一台 —— 每台一个连接池, 也就每台一个熔断器。
+
+    只把"上游整体不可用"的信号算作失败: 建连/读取失败、超时、502/503/504。
+    401/402/403/429 是 key 或请求本身的问题, 交给 key 池淘汰 —— 一个号被
+    限流不代表整台上游挂了, 在这里记会误伤。
+
+    冷却是必要的: 不设上限时, 上游抖一下就会把所有并发请求同时打到
+    "必然失败"的路径上, 每次都等满超时, 下游体感比直接报错还差。
+    """
+
+    def __init__(self, threshold: int = 5, open_seconds: float = 15.0):
+        # threshold <= 0 表示显式关闭熔断: 不能把 0 静默改成 1, 那会让
+        # "一次失败就熔断" 这种最激进的配置悄悄生效。
+        self.disabled = int(threshold) <= 0
+        self.threshold = max(1, int(threshold))
+        self.open_seconds = max(0.1, float(open_seconds))
+        self._lock = threading.Lock()
+        self.fails = 0
+        self._state = "closed"          # closed | open | half_open
+        self._open_until = 0.0
+        self._probing = False
+        self.opened = 0                 # 进入 open 的累计次数
+
+    def allow(self) -> tuple[bool, float]:
+        """这次能否打上游。返回 (放行, 剩余冷却秒数)。"""
+        if self.disabled:
+            return True, 0.0
+        with self._lock:
+            now = time.time()
+            if self._state == "closed":
+                return True, 0.0
+            if self._state == "open":
+                if now < self._open_until:
+                    return False, self._open_until - now
+                # 冷却到期 -> 半开, 只放一个探测请求出去。
+                self._state = "half_open"
+                self._probing = True
+                return True, 0.0
+            # half_open: 探测还在飞时, 其余请求继续快速失败, 免得上游
+            # 刚恢复就被并发打满、又被判一次 open。
+            if self._probing:
+                return False, max(0.0, self._open_until - now)
+            self._probing = True
+            return True, 0.0
+
+    def record_success(self):
+        with self._lock:
+            self.fails = 0
+            self._state = "closed"
+            self._open_until = 0.0
+            self._probing = False
+
+    def record_failure(self):
+        if self.disabled:
+            return
+        with self._lock:
+            self.fails += 1
+            self._probing = False
+            if self._state == "half_open" or self.fails >= self.threshold:
+                self._state = "open"
+                self._open_until = time.time() + self.open_seconds
+                self.opened += 1
+
+    def state(self) -> dict:
+        with self._lock:
+            left = max(0.0, self._open_until - time.time())
+            return {"state": self._state, "fails": self.fails,
+                    "open_left": round(left, 1), "opened": self.opened}
+
+
 class UpstreamPool:
     """复用 HTTPS 连接。
 
@@ -2871,27 +3059,62 @@ class UpstreamPool:
     所以池容量按需增长, 不设硬上限, 空闲超时回收。
     """
 
-    def __init__(self, url: str, idle_timeout: float = 90.0, max_idle: int = 64):
+    def __init__(self, url: str, idle_timeout: float = None,
+                 max_idle: int = None):
         self.url = url
         p = urllib.parse.urlsplit(url)
         self.https = p.scheme == "https"
         self.host = p.hostname or ""
         self.port = p.port or (443 if self.https else 80)
         self.path = p.path + (("?" + p.query) if p.query else "")
-        self.idle_timeout = idle_timeout
-        self.max_idle = max_idle
+        self.idle_timeout = (UPSTREAM_POOL_IDLE_SECONDS if idle_timeout is None
+                             else idle_timeout)
+        self.max_idle = (UPSTREAM_POOL_MAX_IDLE if max_idle is None
+                         else max_idle)
         self._idle: list[tuple[float, http.client.HTTPConnection]] = []
         self._lock = threading.Lock()
         self.reused = 0
         self.created = 0
+        self.requests = 0
+        self.failures = 0
+        self.retries = 0
+        self.timeouts = {"connect": 0, "ttft": 0, "idle": 0, "body": 0}
+        self.breaker = UpstreamBreaker(
+            UPSTREAM_BREAKER_THRESHOLD, UPSTREAM_BREAKER_OPEN_SECONDS)
 
     def _new(self) -> http.client.HTTPConnection:
         # 代理配置在运行时 (命令行) 可能改过, 所以这里读模块级变量而不是
         # 在构造时快照 —— 池子是在解析完命令行之后才建的, 顺序刚好。
-        c = _new_upstream_connection(self.url, 600.0, UPSTREAM_PROXY)
+        # timeout 只覆盖建连; 建连后按阶段切换, 见 _send_upstream。
+        c = _new_upstream_connection(self.url, UPSTREAM_TIMEOUT_CONNECT,
+                                     UPSTREAM_PROXY)
         with self._lock:
             self.created += 1
         return c
+
+    # -- 指标 -----------------------------------------------------
+    # 全部在池锁内累加。requests 的口径是"发出的上游请求次数",
+    # 与 reused/created 同尺度, 这样复用率 = reused / requests 才有意义。
+    def note_request(self):
+        with self._lock:
+            self.requests += 1
+
+    def note_retry(self):
+        with self._lock:
+            self.retries += 1
+
+    def note_timeout(self, kind: str):
+        with self._lock:
+            self.timeouts[kind] = self.timeouts.get(kind, 0) + 1
+
+    def note_failure(self):
+        with self._lock:
+            self.failures += 1
+        # 熔断器自带锁, 这里不在池锁里调, 免得两把锁嵌套。
+        self.breaker.record_failure()
+
+    def note_success(self):
+        self.breaker.record_success()
 
     def acquire(self) -> http.client.HTTPConnection:
         now = time.time()
@@ -2933,8 +3156,19 @@ class UpstreamPool:
 
     def stats(self) -> dict:
         with self._lock:
-            return {"idle": len(self._idle), "reused": self.reused,
-                    "created": self.created}
+            req = self.requests
+            return {
+                "idle": len(self._idle),
+                "reused": self.reused,
+                "created": self.created,
+                "requests": req,
+                "failures": self.failures,
+                "retries": self.retries,
+                "timeouts": dict(self.timeouts),
+                "reuse_rate": round(self.reused / req, 4) if req else 0.0,
+                "failure_rate": round(self.failures / req, 4) if req else 0.0,
+                "breaker": self.breaker.state(),
+            }
 
     def close(self):
         with self._lock:
@@ -3460,7 +3694,12 @@ class Store:
                 "supports_tools=excluded.supports_tools, supports_image=excluded.supports_image,"
                 "family=excluded.family, go_limit=excluded.go_limit, fetched_at=excluded.fetched_at",
                 rows)
-            self._mark_dirty()
+            # 必须立即提交: 面板的 /api/models 走的是独立的只读连接
+            # (mode=ro), 读不到未提交的事务。只 _mark_dirty 会让启动后
+            # 的模型下拉在一段时间内是空的, 直到下一个请求顺带 commit。
+            # 目录同步是低频操作 (启动一次 + 手动刷新), 这点提交成本可忽略。
+            self._conn.commit()
+            self._dirty = False
         return len(rows)
 
     def models(self) -> list:
@@ -4746,9 +4985,22 @@ async function tick(){
     ]);
     renderKeys(k);
     $('dot').classList.add('on');
+    const POOL = s.pool || {};
+    const breaker = POOL.breaker || {};
+    const poolChip = POOL.requests ? (
+      `<span class="chip" title="连接池: 复用率 / 失败率 / 超时分类 / 熔断状态`
+      + (POOL.timeouts ? ` &#10;超时: 建连${POOL.timeouts.connect||0} 首字${POOL.timeouts.ttft||0} 流内${POOL.timeouts.idle||0} 读体${POOL.timeouts.body||0}` : '')
+      + `">池 <b>${Math.round((POOL.reuse_rate||0)*100)}%</b> 复用`
+      + (POOL.failure_rate ? ` · <b class="err">${Math.round(POOL.failure_rate*100)}%</b> 失败` : '')
+      + (breaker.state && breaker.state !== 'closed'
+          ? ` · <b class="${breaker.state==='open'?'err':'warn'}">`
+            + (breaker.state==='open' ? '熔断中' : '半开') + `</b>` : '')
+      + `</span>`
+    ) : '';
     $('meta').innerHTML =
       `<span class="chip">成功 <b class="ok">${num(s.ok)}</b></span>`
     + `<span class="chip">失败 <b class="${s.failed?'err':'dim'}">${num(s.failed)}</b></span>`
+    + poolChip
     + `<span class="chip">库 <b>${(s.db_bytes/1048576).toFixed(2)}</b> MB</span>`
     + `<span class="chip">累计 <b>${num(s.rows_all_time)}</b> 条</span>`
     + `<span class="chip">${new Date().toLocaleTimeString('zh-CN',{hour12:false})}</span>`;
@@ -5214,7 +5466,8 @@ class Handler(BaseHTTPRequestHandler):
             self.registry.build_sig(_messages_view(body)),
             str(body.get("model") or ""),
             _affinity(self.headers))
-        up_key, _kid, _caller, key_err, _entry, key_status =             self._acquire_upstream(sid)
+        (up_key, _kid, _caller, key_err, _entry,
+         key_status) = self._acquire_upstream(sid)
         if not up_key:
             self._err(key_status or 401, key_err,
                       "authentication_error" if key_status == 401
@@ -5223,6 +5476,14 @@ class Handler(BaseHTTPRequestHandler):
 
         pool, base = self.route.get(PROTO_MESSAGES) or (self.pool, None)
         target = (base or pool.path).rstrip("/") + "/count_tokens"
+        # 熔断同样作用于数 token —— 它和 messages 打同一台上游, 上游挂了
+        # 没必要还去敲一次。
+        allowed, wait_s = pool.breaker.allow()
+        if not allowed:
+            self._err(503, "upstream circuit open: %s:%s, retry in %ds"
+                      % (pool.host, pool.port, int(max(1, round(wait_s)))),
+                      "upstream_unavailable")
+            return
         headers = {
             "Authorization": f"Bearer {up_key}",
             "Content-Type": "application/json",
@@ -5236,14 +5497,28 @@ class Handler(BaseHTTPRequestHandler):
         resp, conn, _acq, _reused, err = self._send_upstream(
             payload, headers, pool, target)
         if resp is None:
-            self._err(502, f"upstream unreachable: {err}")
+            timed_out = isinstance(err, TimeoutError)
+            stage = getattr(err, "kind", "") or "connect"
+            pool.note_failure()
+            self._err(504 if timed_out else 502,
+                      (f"upstream {stage} timeout: {err}" if timed_out
+                       else f"upstream unreachable: {err}"),
+                      "upstream_timeout" if timed_out else "upstream_error")
             return
+        # 读到一半失败时连接状态不确定, 只在这条路径完整走完后才复用。
+        ok_reuse = False
         try:
             status = resp.status
             ctype = resp.headers.get("Content-Type", "application/json")
             data = resp.read()
+            ok_reuse = _reusable(resp)
         finally:
-            pool.release(conn, ok=True)
+            pool.release(conn, ok=ok_reuse)
+        # 能拿到响应头就说明上游可达; 只有网关级错误才算失败。
+        if status in (502, 503, 504):
+            pool.note_failure()
+        else:
+            pool.note_success()
         self._send(status, data, ctype or "application/json")
 
     def _key_panel(self, hours: float) -> dict:
@@ -5343,6 +5618,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/summary":
             s = self.store.summary(self._f(qs, "hours", 24), qs.get("model", ""))
             s.update(self.registry.stats() if self.registry else {})
+            # 连接池指标: 复用率、失败率、超时分类、熔断状态。放在这里
+            # 而不是新开接口, 面板本来就每几秒拉一次 summary。
+            s["pool"] = self.pool.stats() if self.pool else {}
             self._json(200, s)
             return
 
@@ -5435,8 +5713,14 @@ class Handler(BaseHTTPRequestHandler):
                        path=None):
         """发一次 POST 到上游。返回 (resp, conn, acq_ms, was_reused, err)。
 
+        超时按阶段切换, 不再是一个 600s 的粗暴上限:
+          请求前     -> UPSTREAM_TIMEOUT_CONNECT  (建连 + 代理握手 + TLS)
+          请求/等头  -> UPSTREAM_TIMEOUT_TTFT     (上游"想清楚"的时间)
+          拿到头之后 -> 由调用方切: 非流式读 body / 流式逐块 idle
+        弱网下卡住时能在可解释的时间点失败, 而不是拖十分钟。
+
         只重试"确定请求体没送达"的失败 —— 详见 _do_POST 里那段说明。
-        resp 为 None 表示这一轮彻底失败, err 是原因。
+        resp 为 None 表示这一轮彻底失败, err 是原因 (可能是 _UpstreamTimeout)。
 
         pool 默认是 chat 端点那个。响应协议走同一个上游主机时复用同一个
         连接池 (连接只认 host:port, 不认 path), 只有主机真的不同才会传进来
@@ -5448,6 +5732,9 @@ class Handler(BaseHTTPRequestHandler):
         acq_ms = 0.0
         was_reused = False
         for attempt in (0, 1):
+            if attempt:
+                pool.note_retry()
+            pool.note_request()
             t_acq = time.perf_counter()
             c = pool.acquire()
             acq_ms = (time.perf_counter() - t_acq) * 1000
@@ -5455,7 +5742,16 @@ class Handler(BaseHTTPRequestHandler):
             # 这个问题, 而"每次都新建"正是 TLS 握手 370ms 的来源。
             was_reused = getattr(c, "_from_pool", False)
             sent = False
+            stage = "connect"
             try:
+                # 自己先 connect: 这样建连超时和首字超时能分开。交给
+                # request() 内部去连的话, 两段会共用同一个 timeout,
+                # 建连一旦慢就发现不了是被 DNS 还是被上游首字拖住的。
+                if c.sock is None:
+                    c.connect()
+                stage = "ttft"
+                if c.sock is not None:
+                    c.sock.settimeout(UPSTREAM_TIMEOUT_TTFT)
                 c.request("POST", path or pool.path, body=payload,
                           headers=headers)
                 sent = True          # 请求已写出, 此后失败一律不重试
@@ -5469,6 +5765,13 @@ class Handler(BaseHTTPRequestHandler):
                 # 放在下面那一条分支之后会被它先捕获, 这个分支就成了死代码。
                 pool.release(c, ok=False)
                 last_err = e
+                break
+            except (TimeoutError, socket.timeout) as e:
+                # 3.10+ socket.timeout 就是 TimeoutError; 两个都写是为了
+                # 兼容被替换过的 socket 实现, 成本为零。
+                pool.release(c, ok=False)
+                pool.note_timeout(stage)
+                last_err = _UpstreamTimeout(stage, str(e) or "timed out")
                 break
             except (BrokenPipeError, ConnectionResetError,
                     ConnectionAbortedError) as e:
@@ -5687,6 +5990,23 @@ class Handler(BaseHTTPRequestHandler):
         # 同主机时两者共用同一个连接池: HTTP/1.1 的复用只认 host:port,
         # 一条连接可以先后发不同 path, 没必要为另一个路径重开 TLS。
         up_pool, up_path = self.route.get(proto) or (self.pool, None)
+        # 熔断: 上游整体不可用时快速失败, 不让每个请求都排队撞满超时。
+        # 放在 key 已选定、rowid 已建之后 —— 面板能看到这条 503, 也能正确
+        # 归账到当时选中的 key。Retry-After 让守规矩的客户端自己退避。
+        allowed, wait_s = up_pool.breaker.allow()
+        if not allowed:
+            retry = int(max(1, round(wait_s)))
+            msg = ("upstream circuit open: %s:%s is failing, retry in %ds"
+                   % (up_pool.host, up_pool.port, retry))
+            self.store.finish(rowid, status=503,
+                              duration_ms=(time.perf_counter() - t0) * 1000,
+                              error=msg, key_id=key_id)
+            body = json.dumps(
+                {"error": {"type": "upstream_unavailable", "message": msg}},
+                ensure_ascii=False).encode("utf-8")
+            self._send(503, body, "application/json; charset=utf-8",
+                       {"Retry-After": str(retry)})
+            return
         while True:
             attempt += 1
             if key_entry is not None:
@@ -5712,16 +6032,26 @@ class Handler(BaseHTTPRequestHandler):
                 # 成功的这一下同时充当"待验证"的转正依据
                 if key_entry is not None and self.key_pool is not None:
                     self.key_pool.report(key_entry, status)
+                up_pool.note_success()
                 break
 
             # 非 2xx: 上游错误体通常是 JSON, 读完整个 body 后连接可复用
+            # (除非上游自己声明了 Connection: close)
             try:
                 detail = resp.read() or b"{}"
             except Exception:
                 detail = b"{}"
-            up_pool.release(conn, ok=True)
+            up_pool.release(conn, ok=_reusable(resp))
             conn = None
             err_txt = _extract_error(detail)
+            # 502/503/504 是"上游这台现在不行"的信号, 计入熔断。
+            # 其余状态码 (含 401/402/403/429 这类 key 问题) 说明上游进程
+            # 是活的、能回话 —— 重置连续失败计数, 否则一个 4xx 夹在几次
+            # 网络抖动之间, 会让熔断对一个其实还活着的上游误开。
+            if status in (502, 503, 504):
+                up_pool.note_failure()
+            else:
+                up_pool.note_success()
 
             if key_entry is not None and self.key_pool is not None:
                 state = self.key_pool.report(key_entry, status, err_txt)
@@ -5746,10 +6076,19 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if resp is None:
-            self.store.finish(rowid, status=502,
+            # 超时和"连不上"要分开: 504 让客户端知道是上游慢, 502 是打不通。
+            # 统一报 502 会把"等太久"伪装成"连不上", 排查时会往网络配置上跑。
+            timed_out = isinstance(last_err, TimeoutError)
+            stage = getattr(last_err, "kind", "") or "connect"
+            code = 504 if timed_out else 502
+            up_pool.note_failure()
+            msg = (f"upstream {stage} timeout: {last_err}" if timed_out
+                   else f"upstream unreachable: {last_err}")
+            self.store.finish(rowid, status=code,
                               duration_ms=(time.perf_counter() - t0) * 1000,
-                              error=str(last_err), key_id=key_id)
-            self._err(502, f"upstream unreachable: {last_err}")
+                              error=msg, key_id=key_id)
+            self._err(code, msg,
+                      "upstream_timeout" if timed_out else "upstream_error")
             return
 
         status = resp.status
@@ -5770,10 +6109,28 @@ class Handler(BaseHTTPRequestHandler):
 
         # -- 非流式 (或上游对 stream 请求回了 JSON) --
         if not stream or "event-stream" not in (ctype or ""):
+            # 读 body 仍用首字预算: 非流式响应通常不大, 但弱网下可能卡在
+            # 传输中途。超时后连接状态不确定, 绝不能放回池里重复使用。
+            if conn is not None and conn.sock is not None:
+                conn.sock.settimeout(UPSTREAM_TIMEOUT_TTFT)
             try:
                 data = resp.read()
-            finally:
-                up_pool.release(conn, ok=True)
+            except (TimeoutError, socket.timeout) as e:
+                up_pool.release(conn, ok=False)
+                up_pool.note_timeout("body")
+                up_pool.note_failure()
+                self.store.finish(rowid, status=504,
+                                  duration_ms=(time.perf_counter() - t0) * 1000,
+                                  error="upstream body timeout", key_id=key_id)
+                self._err(504, f"upstream body timeout: {e}",
+                          "upstream_timeout")
+                return
+            except Exception:
+                # 读 body 失败 (IncompleteRead 等): 连接状态不确定, 丢弃。
+                # 释放后再抛, 保持原有的异常语义, 只是不让坏连接回池。
+                up_pool.release(conn, ok=False)
+                raise
+            up_pool.release(conn, ok=_reusable(resp))
             el = (time.perf_counter() - t0) * 1000
             usage = _parse_usage_bytes(data, proto)
             # 非流式没有逐字输出, 无法分离首字与生成期。
@@ -5794,6 +6151,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Accel-Buffering", "no")
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
+
+        # 流式进入"逐块读取"阶段后, 超时语义从"等首字"换成"等下一块"。
+        # socket timeout 是每次 recv 独立计时, 设一次就自动是 idle 语义:
+        # 上游只要还在吐字, 就不会触发; 卡住超过这个间隔才判死。
+        if conn is not None and conn.sock is not None:
+            conn.sock.settimeout(UPSTREAM_TIMEOUT_IDLE)
 
         ttft = None
         tail = b""        # 只留尾部, 用于事后提取 usage
@@ -5848,10 +6211,13 @@ class Handler(BaseHTTPRequestHandler):
                               ttft_ms=ttft, error="client disconnected")
             return
         except TimeoutError:
-            # 读上游超时: 没拿到完整响应, 不能算成功
+            # 流内 idle 超时: 上游超过 UPSTREAM_TIMEOUT_IDLE 一个字节都没吐。
+            # 没拿到完整响应, 不能算成功; 也不能算客户端取消。
+            up_pool.note_timeout("idle")
+            up_pool.note_failure()
             self.store.finish(rowid, status=504,
                               duration_ms=(time.perf_counter() - t0) * 1000,
-                              ttft_ms=ttft, error="upstream stream timeout")
+                              ttft_ms=ttft, error="upstream stream idle timeout")
             return
         except Exception as e:
             self.store.finish(rowid, status=status,
@@ -5866,8 +6232,9 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
         finally:
-            # 流未正常读完 (客户端断开/异常) 时连接状态不确定, 直接丢弃
-            up_pool.release(conn, ok=conn_ok)
+            # 流未正常读完 (客户端断开/异常) 时连接状态不确定, 直接丢弃;
+            # 正常读完也要看上游是否声明了 Connection: close。
+            up_pool.release(conn, ok=conn_ok and _reusable(resp))
 
 
 # ================================================================ 解析
@@ -6071,6 +6438,10 @@ def _make_stdout_safe():
 def main():
     global UPSTREAM_PROVIDER, SEND_SESSION_HEADER, UPSTREAM_PROXY
     global UPSTREAM, UPSTREAM_RESPONSES, UPSTREAM_MESSAGES, UPSTREAM_MODELS
+    global UPSTREAM_TIMEOUT_CONNECT, UPSTREAM_TIMEOUT_TTFT
+    global UPSTREAM_TIMEOUT_IDLE, UPSTREAM_POOL_IDLE_SECONDS
+    global UPSTREAM_TCP_KEEPALIVE, UPSTREAM_BREAKER_THRESHOLD
+    global UPSTREAM_BREAKER_OPEN_SECONDS
     _make_stdout_safe()
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int,
@@ -6119,6 +6490,26 @@ def main():
                          "(覆盖 UPSTREAM_PROXY)")
     ap.add_argument("--no-upstream-proxy", action="store_true",
                     help="禁用上游代理, 覆盖环境变量与 --upstream-proxy")
+    ap.add_argument("--timeout-connect", type=float, metavar="SEC",
+                    default=UPSTREAM_TIMEOUT_CONNECT,
+                    help="上游建连超时 (秒, 默认 15): DNS + TCP + 代理握手 + TLS")
+    ap.add_argument("--timeout-ttft", type=float, metavar="SEC",
+                    default=UPSTREAM_TIMEOUT_TTFT,
+                    help="发出请求到收到响应头的超时 (秒, 默认 65)")
+    ap.add_argument("--timeout-idle", type=float, metavar="SEC",
+                    default=UPSTREAM_TIMEOUT_IDLE,
+                    help="流式响应两个 chunk 之间的最大间隔 (秒, 默认 35)")
+    ap.add_argument("--pool-idle", type=float, metavar="SEC",
+                    default=UPSTREAM_POOL_IDLE_SECONDS,
+                    help="连接池空闲连接回收时间 (秒, 默认 90)")
+    ap.add_argument("--no-keepalive", action="store_true",
+                    help="关闭上游连接的 TCP keepalive")
+    ap.add_argument("--breaker-threshold", type=int, metavar="N",
+                    default=UPSTREAM_BREAKER_THRESHOLD,
+                    help="连续失败多少次后熔断上游 (默认 5; 0 表示关闭熔断)")
+    ap.add_argument("--breaker-open", type=float, metavar="SEC",
+                    default=UPSTREAM_BREAKER_OPEN_SECONDS,
+                    help="熔断后快速失败持续秒数 (默认 15)")
     ap.add_argument("--access-key", action="append", default=None,
                     metavar="KEY",
                     help="启用下游访问鉴权, 客户端需带 Authorization: Bearer KEY。"
@@ -6170,6 +6561,18 @@ def main():
         UPSTREAM_PROXY = UpstreamProxy(args.upstream_proxy, True)
     if args.no_upstream_proxy and UPSTREAM_PROXY is not None:
         UPSTREAM_PROXY.enabled = False
+
+    # 稳定性参数: argparse 的 default 已经取过环境变量, 这里只需要把
+    # 命令行值写回模块级变量 (UpstreamPool 在创建时读它们)。
+    # 下限是为了挡住 0 / 负数 —— 一个 0 秒的超时会让每个请求立刻失败。
+    UPSTREAM_TIMEOUT_CONNECT = max(0.5, args.timeout_connect)
+    UPSTREAM_TIMEOUT_TTFT = max(0.5, args.timeout_ttft)
+    UPSTREAM_TIMEOUT_IDLE = max(0.5, args.timeout_idle)
+    UPSTREAM_POOL_IDLE_SECONDS = max(1.0, args.pool_idle)
+    if args.no_keepalive:
+        UPSTREAM_TCP_KEEPALIVE = False
+    UPSTREAM_BREAKER_THRESHOLD = max(0, args.breaker_threshold)
+    UPSTREAM_BREAKER_OPEN_SECONDS = max(0.1, args.breaker_open)
 
     # 上游 key 全部来自服务端: 客户端不自带, 所以不配就真的没有 key 可用。
     key = _env_first("UPSTREAM_API_KEY", "OPENCODE_API_KEY")
@@ -6357,6 +6760,16 @@ def main():
          if UPSTREAM_BASE else "[proxy] 上游base (未设, 用完整地址/老变量)"),
         f"[proxy] 上游     {UPSTREAM}",
         f"[proxy] 上游代理 {UPSTREAM_PROXY.label()}",
+        (f"[proxy] 超时     建连 {UPSTREAM_TIMEOUT_CONNECT:g}s / "
+         f"首字 {UPSTREAM_TIMEOUT_TTFT:g}s / "
+         f"流内 {UPSTREAM_TIMEOUT_IDLE:g}s"),
+        (f"[proxy] 连接     池空闲 {UPSTREAM_POOL_IDLE_SECONDS:g}s · "
+         f"TCP keepalive "
+         + ("开" if UPSTREAM_TCP_KEEPALIVE else "关")),
+        (f"[proxy] 熔断     "
+         + ("已关闭" if UPSTREAM_BREAKER_THRESHOLD <= 0 else
+            f"{UPSTREAM_BREAKER_THRESHOLD} 次连续失败 -> "
+            f"快速失败 {UPSTREAM_BREAKER_OPEN_SECONDS:g}s")),
         (f"[proxy] 上游key  n={len(key_pool)} mode={key_pool.mode} "
          f"available={sum(1 for k in key_pool.snapshot() if k['available'])}"
          if len(key_pool) else "[proxy] 上游key  n=0 (未配置, /v1 将返回 503)"),

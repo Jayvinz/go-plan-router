@@ -26,6 +26,7 @@ FILES = [
     "scripts/ci_gbk_stdout.py",
     "scripts/ci_access_key.py",
     "scripts/ci_upstream_proxy.py",
+    "scripts/ci_upstream_resilience.py",
     "scripts/ci_key_pool.py",
     "scripts/ci_logging.py",
     "scripts/ci_dotenv.py",

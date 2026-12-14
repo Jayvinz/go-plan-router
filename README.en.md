@@ -469,6 +469,39 @@ System `HTTP_PROXY` / `HTTPS_PROXY` are deliberately **not** inherited — that
 would route upstream traffic through whatever the host happens to be using.
 Set `UPSTREAM_PROXY` explicitly when you want a proxy.
 
+### Weak networks and upstream stability
+
+Four layers, all configurable.
+
+**Timeouts are split by phase.** There is no single 600-second cap anymore:
+
+| Phase | Variable | Default | Covers |
+|---|---|---|---|
+| connect | `UPSTREAM_TIMEOUT_CONNECT` | 15s | DNS + TCP + proxy handshake + TLS |
+| ttft | `UPSTREAM_TIMEOUT_TTFT` | 65s | request sent → response headers (also covers uploading a large body) |
+| idle | `UPSTREAM_TIMEOUT_IDLE` | 35s | gap between two streamed chunks |
+
+A timeout returns `504` and names the phase (`connect` / `ttft` / `idle` /
+`body`). Command line: `--timeout-connect`, `--timeout-ttft`, `--timeout-idle`.
+
+**Connection keepalive.** Connections enable `SO_KEEPALIVE` (with per-OS probe
+settings), so NAT or a firewall will not silently drop an idle connection.
+Disable with `UPSTREAM_TCP_KEEPALIVE=0` or `--no-keepalive`. Idle pool
+connections are recycled after 90s (`UPSTREAM_POOL_IDLE_SECONDS`, `--pool-idle`).
+
+**Upstream circuit breaker.** After 5 consecutive network errors / `502` /
+`503` / `504`, the breaker opens and returns `503` + `Retry-After` immediately
+for 15s without touching the upstream; it then admits a single probe and closes
+on success. `401/402/403/429` belong to keys and are handled by the key pool —
+they never trip the breaker, because one rate-limited key does not mean the
+whole upstream is down. Tune with `UPSTREAM_BREAKER_THRESHOLD` (0 disables) /
+`UPSTREAM_BREAKER_OPEN_SECONDS`, or `--breaker-threshold` / `--breaker-open`.
+
+**Pool metrics.** The panel header, `/api/summary`'s `pool` field and `/health`
+expose reuse rate, failure rate, the four timeout counters and the breaker
+state. When diagnosing a weak link, look here first: it separates "slow to
+connect" from "slow to stream".
+
 ---
 
 ## Troubleshooting
@@ -482,6 +515,8 @@ Set `UPSTREAM_PROXY` explicitly when you want a proxy.
 | cache hit rate stuck at 0% | volatile text at the start of the prompt | [cache notes](docs/reference.en.md#prompt-caching) |
 | generic upstream returns 400 about an unknown header | `x-opencode-session` is still being sent | set `UPSTREAM_PROVIDER=generic` |
 | upstream times out while local networking is fine | upstream needs a proxy | set `UPSTREAM_PROXY=http://127.0.0.1:7890` |
+| stream breaks mid-way, recorded as `504` | upstream went quiet past the idle timeout | raise `UPSTREAM_TIMEOUT_IDLE` |
+| every request `503` with `circuit open` | upstream failed repeatedly and tripped the breaker | wait `Retry-After`; investigate if it persists |
 | LAN client cannot connect | firewall prompt was declined | allow the port in the firewall |
 
 ---
@@ -497,6 +532,9 @@ Set `UPSTREAM_PROXY` explicitly when you want a proxy.
 - **`python3 scripts/ci_upstream_proxy.py`** — offline check of generic upstream
   config, HTTP/SOCKS5 proxying and the session-header switch (built-in fake
   upstream and fake proxies, no quota spent)
+- **`python3 scripts/ci_upstream_resilience.py`** — offline check of split
+  timeouts, TCP keepalive, the circuit breaker and pool metrics (fake upstream
+  can switch to slow-headers / stalled-stream / always-503)
 - **`python3 scripts/audit_cache_miss.py`** — why the cache missed: wasted
   tokens and spend by cause (reads `cache.log` and the metrics database)
 - **`python3 bench.py`** / **`bench_live.py`** — component and end-to-end

@@ -231,6 +231,9 @@ def _post(port, payload):
         return json.loads(r.read())
 
 
+_TMPDIR = tempfile.mkdtemp(prefix="ci_upstream_proxy_")
+
+
 def _start_proxy(extra_env, port):
     env = dict(os.environ)
     env.update({
@@ -239,6 +242,8 @@ def _start_proxy(extra_env, port):
         "PORT": str(port),
         "HOST": "127.0.0.1",
         "PYTHONUNBUFFERED": "1",
+        # 独立库, 不碰项目根目录的 metrics.db
+        "METRICS_DB": os.path.join(_TMPDIR, "m-%d.db" % port),
     })
     env.update(extra_env)
     proc = subprocess.Popen(

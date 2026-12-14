@@ -816,13 +816,84 @@ UPSTREAM_PROXY_ENABLED=0                      # temporarily off, URL kept
 - `--upstream-proxy` overrides the environment; `--no-upstream-proxy` forces a
   direct connection.
 
-The startup banner prints the effective provider and proxy:
+The startup banner prints the effective provider, proxy and stability settings:
 
 ```
 [proxy] 提供商   generic  会话头=不发
 [proxy] 上游     https://api.example.com/v1/chat/completions
 [proxy] 上游代理 http://127.0.0.1:7890
+[proxy] 超时     建连 15s / 首字 65s / 流内 35s
+[proxy] 连接     池空闲 90s · TCP keepalive 开
+[proxy] 熔断     5 次连续失败 -> 快速失败 15s
 ```
+
+### Timeouts are split by phase
+
+There used to be one 600-second socket timeout, which on a weak link means
+"stuck means wait ten minutes". It is now three stages, each configurable:
+
+| Phase | Variable | Default | From → to |
+|---|---|---|---|
+| connect | `UPSTREAM_TIMEOUT_CONNECT` | 15s | connect: DNS + TCP + proxy handshake + TLS |
+| ttft | `UPSTREAM_TIMEOUT_TTFT` | 65s | body sent → response headers (includes upload time) |
+| idle | `UPSTREAM_TIMEOUT_IDLE` | 35s | gap between two streamed chunks |
+
+- `idle` relies on the socket's per-`recv` timeout: it means "no new bytes for
+  this long", not "the whole stream took too long" — an upstream that keeps
+  emitting will never trip it.
+- A timeout returns `504` with `upstream <phase> timeout` in the body, and the
+  metrics count `connect / ttft / idle / body` separately.
+- A non-streaming body timeout is counted as `body`, and the connection is
+  **not returned to the pool** — a half-read connection cannot be safely reused.
+
+### Connection keepalive and the pool
+
+- Connections enable `SO_KEEPALIVE`: Linux uses `TCP_KEEPIDLE` / `TCP_KEEPINTVL`
+  / `TCP_KEEPCNT`, macOS uses `TCP_KEEPALIVE`, Windows uses
+  `SIO_KEEPALIVE_VALS` (60s idle, 10s interval, 3 probes by default). Disable
+  with `UPSTREAM_TCP_KEEPALIVE=0`.
+- Idle pool connections are dropped after `UPSTREAM_POOL_IDLE_SECONDS`
+  (default 90); at most `UPSTREAM_POOL_MAX_IDLE` (default 64) are kept.
+- Keepalive only covers "a middlebox silently dropped the connection". A peer
+  that closed cleanly is still handled by the one-shot retry on a fresh
+  connection after a send failure.
+
+### Upstream circuit breaker
+
+One breaker per upstream `host:port` (the three protocols share one when they
+land on the same gateway):
+
+```
+closed --N consecutive failures--> open --cooldown M seconds--> half_open
+        ^                                                        |
+        +------------------ probe succeeds -----------------------+
+                              (probe fails -> open again)
+```
+
+- Counted as failure: connect/read errors, timeouts, upstream `502 / 503 / 504`.
+- Not counted: `401 / 402 / 403 / 429` — those belong to keys, and the key pool
+  handles them. One rate-limited key does not mean the upstream is down.
+- While open, requests are **not sent at all**: the proxy answers `503` with
+  `Retry-After` and records a 503 row, visible in the panel.
+- `UPSTREAM_BREAKER_THRESHOLD=0` disables the breaker.
+
+### Pool metrics
+
+`/api/summary`'s `pool` field (also a chip in the panel header) and `/health`:
+
+| Field | Meaning |
+|---|---|
+| `requests` | upstream requests sent (retries included) |
+| `reused` / `created` | reused vs. new connections |
+| `reuse_rate` | `reused / requests`; far below 1 means pooling is not helping |
+| `failures` / `failure_rate` | upstream-layer failures (network / timeout / `502`-`504`) and their ratio |
+| `retries` | how many retries happened |
+| `timeouts` | `{connect, ttft, idle, body}` counters |
+| `breaker` | `{state, fails, open_left, opened}` |
+
+Diagnose a weak link in this order: `reuse_rate` (is every request doing a TLS
+handshake?), then which `timeouts` bucket grows (slow to connect vs. upstream
+silent), then `breaker`.
 
 ---
 
@@ -859,6 +930,13 @@ python proxy.py [options]
   --upstream-proxy URL  http://host:port or socks5://host:port
                         (overrides UPSTREAM_PROXY, upstream traffic only)
   --no-upstream-proxy   disable the upstream proxy
+  --timeout-connect SEC connect timeout (default 15; DNS/TCP/proxy/TLS)
+  --timeout-ttft SEC    request sent -> response headers (default 65)
+  --timeout-idle SEC    max gap between streamed chunks (default 35)
+  --pool-idle SEC       idle connection recycle time (default 90)
+  --no-keepalive        disable TCP keepalive on upstream connections
+  --breaker-threshold N consecutive failures before opening (default 5; 0 = off)
+  --breaker-open SEC    how long the breaker stays open (default 15)
   --access-key KEY      gate the proxy behind an access password (repeatable)
   --public              force the access gate off, overriding PROXY_ACCESS_KEYS
   --log-mode MODE       prod | debug                   (default prod)
@@ -886,6 +964,10 @@ python proxy.py [options]
 | `UPSTREAM_PROXY` | upstream proxy URL, `http://` or `socks5://` |
 | `UPSTREAM_PROXY_ENABLED` | `0` disables the proxy without deleting its URL |
 | `UPSTREAM_API_KEY`, `UPSTREAM_API_KEYS`, `UPSTREAM_KEY_MODE` | generic key configuration |
+| `UPSTREAM_TIMEOUT_CONNECT` / `UPSTREAM_TIMEOUT_TTFT` / `UPSTREAM_TIMEOUT_IDLE` | three timeouts in seconds, default 15 / 65 / 35 |
+| `UPSTREAM_POOL_IDLE_SECONDS`, `UPSTREAM_POOL_MAX_IDLE` | idle recycle time and idle capacity |
+| `UPSTREAM_TCP_KEEPALIVE` | `0` disables TCP keepalive, on by default |
+| `UPSTREAM_BREAKER_THRESHOLD`, `UPSTREAM_BREAKER_OPEN_SECONDS` | breaker threshold and cooldown; `0` disables |
 | `UPSTREAM_URL` | previous full-chat-URL alias; ignored when `UPSTREAM_BASE_URL` is set |
 | `OPENCODE_UPSTREAM`, `OPENCODE_UPSTREAM_MODELS`, other `OPENCODE_*` | legacy names, still honoured; generic names win on conflict |
 
@@ -938,6 +1020,7 @@ a key or network access:
 | `ci_autostart.py` | generated systemd unit / launchd plist / `.vbs` is well-formed |
 | `ci_dotenv.py` | `.env` loading lives inside `proxy.py`, not only the shell scripts |
 | `ci_upstream_proxy.py` | generic upstream config, HTTP/SOCKS5 proxy path, session-header switch (built-in fake upstream and proxies) |
+| `ci_upstream_resilience.py` | split timeouts (ttft/idle), SO_KEEPALIVE, breaker opening and recovery, pool metric fields |
 | `ci_gbk_stdout.py` | unencodable output on a GBK console does not kill the process (Windows only) |
 
 `ci_e2e_cache.py` starts the mock and the proxy itself, waits for the health
