@@ -212,7 +212,7 @@ Cline、Continue、LiteLLM、各种编辑器的 OpenAI 接入都能用。
 | `POST /v1/responses` | 同一套转发，走 OpenAI Responses 协议 |
 | `POST /v1/messages` | 同一套转发，走 Anthropic Messages 协议 |
 | `POST /v1/messages/count_tokens` | 上下文计数，透明转发、不记账 |
-| `GET /v1/models` | 透传模型列表 |
+| `GET /v1/models` | 拉上游模型列表并回写缓存；上游不可用或熔断时回本地缓存 |
 
 ### 只做同协议转发，不做协议互转
 
@@ -446,6 +446,9 @@ UPSTREAM_PROXY_ENABLED=1                    # 设 0 临时关掉，不必删地�
 超时统一记 `504`，错误信息里点名是哪一段（`connect` / `ttft` / `idle` / `body`）。
 命令行 `--timeout-connect` / `--timeout-ttft` / `--timeout-idle`。
 
+模型目录请求（`GET /v1/models` 和启动同步）用的是同一套超时：建连连不上不会
+干等 30 秒，超时后直接回本地缓存的目录。
+
 **连接保活。** 建连后打开 `SO_KEEPALIVE`（Linux / macOS / Windows 各自的探测参数
 都设了），让 NAT、防火墙别静默掐掉空闲连接。`UPSTREAM_TCP_KEEPALIVE=0` 或
 `--no-keepalive` 关闭；池内空闲连接默认 90 秒回收（`UPSTREAM_POOL_IDLE_SECONDS`，
@@ -456,6 +459,10 @@ UPSTREAM_PROXY_ENABLED=1                    # 设 0 临时关掉，不必删地�
 `401/402/403/429` 是 key 的问题，交给 key 池淘汰，不触发熔断 —— 一个号被限流
 不代表整台上游挂了。`UPSTREAM_BREAKER_THRESHOLD`（0 = 关闭）/
 `UPSTREAM_BREAKER_OPEN_SECONDS`，命令行 `--breaker-threshold` / `--breaker-open`。
+
+模型目录端点和 chat 落在同一台机器（同 `host:port`）时**共用同一个熔断器**：上游
+整体挂了，聊天快速失败，模型列表也不会每个请求都去撞一次超时 —— 熔断期间直接
+回本地缓存。模型目录单独指到别的机器时，它有自己的熔断器。
 
 **池指标。** 面板顶部、`/api/summary` 的 `pool` 字段和 `/health` 里都有：复用率、
 失败率（指上游层失败：网络 / 超时 / `502`-`504`）、四类超时计数、熔断状态。排查
@@ -489,7 +496,8 @@ UPSTREAM_PROXY_ENABLED=1                    # 设 0 临时关掉，不必删地�
 - **`python3 scripts/ci_upstream_proxy.py`** —— 离线验证通用上游配置、HTTP/SOCKS5
   代理与会话头开关 (内置假上游和假代理，不花额度)
 - **`python3 scripts/ci_upstream_resilience.py`** —— 离线验证超时分层、TCP 保活、
-  熔断与池指标 (假上游可切换"慢响应头/慢流/一直 503")
+  熔断与池指标，含模型目录的超时与熔断回退 (假上游可切换"慢响应头/慢流/
+  慢 GET/一直 503")
 - **`python3 scripts/audit_cache_miss.py`** —— 缓存 miss 归因: 按原因排白读的
   token 与额度 (读 `cache.log` + 指标库)
 - **`python3 bench.py`** / **`bench_live.py`** —— 组件级与端到端压测

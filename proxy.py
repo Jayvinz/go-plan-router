@@ -2922,16 +2922,40 @@ def _new_upstream_connection(url: str, timeout: float = None,
     return conn
 
 
-def _fetch_upstream_json(url: str, key: str, timeout: float = 30.0) -> bytes:
-    """走同一套代理配置发一次 GET (模型目录同步用)。
+class _UpstreamHTTPError(OSError):
+    """上游回了非 2xx。
+
+    单独一个类型是为了让调用方拿到 status: 只有 5xx 才算"这台上游不行",
+    4xx (尤其是 401/402/403/429) 是 key 或请求本身的问题, 拿去喂熔断器
+    会把一个还活着的上游误判成死的。
+    """
+
+    def __init__(self, status: int, detail: bytes):
+        self.status = status
+        self.detail = detail[:200].decode("utf-8", "replace")
+        super().__init__("HTTP %d: %s" % (status, self.detail))
+
+
+def _fetch_upstream_json(url: str, key: str, connect_timeout: float = None,
+                         read_timeout: float = None) -> bytes:
+    """走同一套代理配置发一次 GET (模型目录用)。
 
     不用 urllib.request.ProxyHandler: 它不认 socks5, 而且会让 GET 和 POST
     两套代码走不同的网络路径, 出问题时难排查。这里统一用上面的连接工厂。
+
+    超时和 POST 路径一样分两段: 建连用 connect 超时, 连上之后再切到 ttft
+    超时。原来只有一个 30s 值同时管两件事, 结果是 DNS 卡住要等满 30s 才
+    报错, 而弱网下建连失败恰恰是最常见的。
     """
-    conn = _new_upstream_connection(url, timeout=timeout, proxy=UPSTREAM_PROXY)
+    ct = UPSTREAM_TIMEOUT_CONNECT if connect_timeout is None else connect_timeout
+    rt = UPSTREAM_TIMEOUT_TTFT if read_timeout is None else read_timeout
+    conn = _new_upstream_connection(url, timeout=ct, proxy=UPSTREAM_PROXY)
     parts = urllib.parse.urlsplit(url)
     path = parts.path + (("?" + parts.query) if parts.query else "")
     try:
+        conn.connect()          # 这一段吃 connect 超时 (DNS + TCP + TLS)
+        if conn.sock is not None:
+            conn.sock.settimeout(rt)   # 往后是等上游回话, 用 ttft 超时
         conn.request("GET", path, headers={
             "Authorization": f"Bearer {key}",
             "User-Agent": UA,
@@ -2941,8 +2965,7 @@ def _fetch_upstream_json(url: str, key: str, timeout: float = 30.0) -> bytes:
         resp = conn.getresponse()
         data = resp.read()
         if not (200 <= resp.status < 300):
-            raise OSError("HTTP %d: %s" % (resp.status, data[:200].decode(
-                "utf-8", "replace")))
+            raise _UpstreamHTTPError(resp.status, data)
         return data
     finally:
         conn.close()
@@ -3180,17 +3203,44 @@ class UpstreamPool:
                 pass
 
 
+def _upstream_host_key(url: str) -> tuple:
+    """(host, port) 规范化成可比较的键。
+
+    port 缺省时按 scheme 补默认端口。只比 hostname 是不够的: 写
+    `https://h` 和 `http://h` 时 port 都是 None, 会被判成同一台机器而
+    复用 chat 的池 —— 但那个池的 https 标志来自 chat 的 scheme, 拿它去
+    连 http 端点要么 TLS 握手失败, 要么明文发到 443。补上默认端口就
+    分开了。
+    """
+    p = urllib.parse.urlsplit(url)
+    return ((p.hostname or "").lower(),
+            p.port or (443 if p.scheme == "https" else 80))
+
+
 def _upstream_route(chat_url: str, chat_pool, url: str):
     """给额外协议端点算 (pool, path)。
 
     同 host:port -> 复用 chat 那个池, 带一个 path 覆盖; 不同主机 ->
     单独开池。返回的 path 为 None 表示直接用池自己的 path。
     """
-    a = urllib.parse.urlsplit(chat_url)
     b = urllib.parse.urlsplit(url)
-    if (a.hostname, a.port) == (b.hostname, b.port):
+    if _upstream_host_key(chat_url) == _upstream_host_key(url):
         return chat_pool, (b.path + (("?" + b.query) if b.query else ""))
     return UpstreamPool(url), None
+
+
+def _endpoint_breaker(chat_url: str, chat_pool, url: str):
+    """给不经过连接池的端点 (模型目录) 找熔断器。
+
+    和 chat 同 host:port 就复用 chat 池里那个: 同一台机器挂了两条路径
+    都该快速失败, 各记一个 breaker 只会让两边都慢半拍才打开。不同主机
+    才单独发一个。
+    """
+    if (chat_pool is not None
+            and _upstream_host_key(chat_url) == _upstream_host_key(url)):
+        return chat_pool.breaker
+    return UpstreamBreaker(UPSTREAM_BREAKER_THRESHOLD,
+                           UPSTREAM_BREAKER_OPEN_SECONDS)
 
 
 # ================================================================ SQLite 存储
@@ -5191,6 +5241,10 @@ class Handler(BaseHTTPRequestHandler):
     # 只有主机真的不同才会各自开池。
     pool = None
     route = {}
+    # 模型目录端点 (/v1/models) 的熔断器。它不走连接池(一次 GET 用完即关),
+    # 但同样要受"上游整体挂了就快速失败"的保护。与 chat 同主机时直接指向
+    # 池里那个 breaker, 所以面板上看到的是同一份状态。
+    models_breaker = None
     debug = False
 
     def log_message(self, fmt, *a):
@@ -5683,16 +5737,36 @@ class Handler(BaseHTTPRequestHandler):
             # 鉴权通过后再谈上游 key。池子空 (或瞬时全部冷却) 时退化为本地
             # 缓存目录: 列模型不花钱, 没必要因为上游不可用就连模型列表都拿不到。
             # 真正花钱的 /v1/chat/completions 才会明确返回 503。
-            mk, _kid, _caller, _err, _entry, _code = self._acquire_upstream("")
+            #
+            # 熔断打开时同样直接回缓存, 不去撞上游: 上游挂了的话, 每个模型
+            # 列表请求都等满一次 connect/ttft 超时才回退, 客户端列表页会卡住,
+            # 而我们本来就有缓存可用。冷却到期后的第一个请求会放行做探测。
+            mb = self.models_breaker
+            allowed, _wait_s = mb.allow() if mb is not None else (True, 0.0)
+            mk = ""
+            if allowed:
+                mk, _kid, _caller, _err, _entry, _code = self._acquire_upstream("")
             if mk:
                 try:
                     data = _fetch_upstream_json(UPSTREAM_MODELS, mk)
                     self.store.upsert_models(json.loads(data).get("data") or [])
+                    if mb is not None:
+                        mb.record_success()
                     self._json(200, data)
                     return
+                except _UpstreamHTTPError as e:
+                    # 口径和 POST 路径一致: 5xx 说明这台上游现在不行, 计入
+                    # 熔断; 4xx (含 key 无效/限流) 说明它活着、能回话, 反而
+                    # 要重置连续失败, 否则一个 4xx 夹在几次抖动之间就会误开。
+                    if mb is not None:
+                        if e.status in (502, 503, 504):
+                            mb.record_failure()
+                        else:
+                            mb.record_success()
                 except Exception:
-                    # 上游不可达 / key 无权限 -> 落到本地缓存, 不阻断客户端
-                    pass
+                    # 连不上 / 超时 / 返回的不是 JSON -> 上游确实不健康
+                    if mb is not None:
+                        mb.record_failure()
             cached = self.store.models()
             self._json(200, {"object": "list", "data": cached})
             return
@@ -6661,6 +6735,10 @@ def main():
     for _proto, _url in ((PROTO_RESPONSES, UPSTREAM_RESPONSES),
                          (PROTO_MESSAGES, UPSTREAM_MESSAGES)):
         Handler.route[_proto] = _upstream_route(UPSTREAM, Handler.pool, _url)
+    # 模型目录不进池 (一次 GET 用完即关), 但熔断要和上面同口径: 同主机就
+    # 复用 chat 的 breaker, 这样上游挂了不会"聊天快速失败、列模型还在硬等"。
+    Handler.models_breaker = _endpoint_breaker(
+        UPSTREAM, Handler.pool, UPSTREAM_MODELS)
     Handler.cache_diag = CacheDiag()
     # 没有内存基线时回查库内上一轮 —— 否则重启后的第一条请求永远报"首轮",
     # 而它往往是"空闲太久, 上游缓存已经过期"。只读查询, 不参与决策。

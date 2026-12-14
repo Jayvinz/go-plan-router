@@ -749,6 +749,9 @@ UPSTREAM_PROXY_ENABLED=0                      # 临时关掉，地址保留
   `connect / ttft / idle / body` 分开计数。
 - 非流式读 body 的超时单独记为 `body`，且**连接不会归还池** —— 读到一半
   断掉的连接状态不确定，复用它会污染下一个请求。
+- 模型目录请求（`GET /v1/models` 与启动同步）也吃这两段超时：建连用
+  `connect`，连上后用 `ttft`。原来是一个写死的 30 秒，DNS 卡住时要干等
+  满才回退到缓存。
 
 ### 连接保活与连接池
 
@@ -763,7 +766,9 @@ UPSTREAM_PROXY_ENABLED=0                      # 临时关掉，地址保留
 
 ### 上游熔断
 
-按上游 `host:port` 各维护一个熔断器（三协议落在同一台网关则共用一个）：
+按上游 `host:port` 各维护一个熔断器：三协议落在同一台网关时共用一个；模型
+目录端点也算在内 —— 与 chat 同 `host:port` 就复用它那个，指到别的机器才有
+自己的熔断器。
 
 ```
 closed --连续 N 次失败--> open --冷却 M 秒--> half_open --探测成功--> closed
@@ -775,6 +780,8 @@ closed --连续 N 次失败--> open --冷却 M 秒--> half_open --探测成功--
   淘汰。一个号被限流不代表整台上游挂了，在这里记会误伤。
 - open 期间请求**根本不发出去**，直接回 `503` + `Retry-After`，写入一条
   状态 503 的记录，面板能看到。
+- 模型目录在 open 期间**直接回本地缓存**（`200` + 缓存目录，不写 503），
+  因为列表不花钱、缓存本来就在；缓存为空时返回空列表而不是错误。
 - `UPSTREAM_BREAKER_THRESHOLD=0` 关闭熔断。
 
 ### 池指标
@@ -916,7 +923,7 @@ CI 在 Linux 和 Windows 上跑这些脚本。你也可以直接跑 —— 都�
 | `ci_autostart.py` | 生成出来的 systemd unit / launchd plist / `.vbs` 格式正确 |
 | `ci_dotenv.py` | `.env` 的加载在 `proxy.py` 里，不只存在于 shell 脚本 |
 | `ci_upstream_proxy.py` | 通用上游配置、HTTP/SOCKS5 代理链路、会话头开关（内置假上游与假代理） |
-| `ci_upstream_resilience.py` | 超时分层（首字/流内）、SO_KEEPALIVE、熔断开启与恢复、池指标字段 |
+| `ci_upstream_resilience.py` | 超时分层（首字/流内）、SO_KEEPALIVE、熔断开启与恢复、池指标字段、模型目录的 ttft 超时与熔断回退、熔断器按 `host:port` 正确归属 |
 | `ci_gbk_stdout.py` | GBK 控制台下无法编码的输出不会让进程崩溃（仅 Windows） |
 
 `ci_e2e_cache.py` 会自己启动 mock 和代理，轮询健康接口而不是固定 sleep，结束时

@@ -845,6 +845,10 @@ There used to be one 600-second socket timeout, which on a weak link means
   metrics count `connect / ttft / idle / body` separately.
 - A non-streaming body timeout is counted as `body`, and the connection is
   **not returned to the pool** — a half-read connection cannot be safely reused.
+- Model catalog requests (`GET /v1/models` and the startup sync) use these two
+  stages too: `connect` for establishing, `ttft` for waiting on the response.
+  This used to be a hard-coded 30 seconds, so a DNS stall blocked the request
+  for the full 30s before falling back to the cache.
 
 ### Connection keepalive and the pool
 
@@ -860,8 +864,9 @@ There used to be one 600-second socket timeout, which on a weak link means
 
 ### Upstream circuit breaker
 
-One breaker per upstream `host:port` (the three protocols share one when they
-land on the same gateway):
+One breaker per upstream `host:port`: the three protocols share one when they
+land on the same gateway, and the model catalog endpoint joins in too — same
+`host:port` as chat means the same breaker, a different host gets its own.
 
 ```
 closed --N consecutive failures--> open --cooldown M seconds--> half_open
@@ -875,6 +880,9 @@ closed --N consecutive failures--> open --cooldown M seconds--> half_open
   handles them. One rate-limited key does not mean the upstream is down.
 - While open, requests are **not sent at all**: the proxy answers `503` with
   `Retry-After` and records a 503 row, visible in the panel.
+- The model catalog answers **straight from the local cache** while open
+  (`200` with the cached list, no 503 row) — listing is free and the cache is
+  already there; an empty cache yields an empty list rather than an error.
 - `UPSTREAM_BREAKER_THRESHOLD=0` disables the breaker.
 
 ### Pool metrics
@@ -1020,7 +1028,7 @@ a key or network access:
 | `ci_autostart.py` | generated systemd unit / launchd plist / `.vbs` is well-formed |
 | `ci_dotenv.py` | `.env` loading lives inside `proxy.py`, not only the shell scripts |
 | `ci_upstream_proxy.py` | generic upstream config, HTTP/SOCKS5 proxy path, session-header switch (built-in fake upstream and proxies) |
-| `ci_upstream_resilience.py` | split timeouts (ttft/idle), SO_KEEPALIVE, breaker opening and recovery, pool metric fields |
+| `ci_upstream_resilience.py` | split timeouts (ttft/idle), SO_KEEPALIVE, breaker opening and recovery, pool metric fields, model-catalog ttft timeout and breaker fallback, breaker wiring per `host:port` |
 | `ci_gbk_stdout.py` | unencodable output on a GBK console does not kill the process (Windows only) |
 
 `ci_e2e_cache.py` starts the mock and the proxy itself, waits for the health

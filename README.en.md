@@ -226,7 +226,7 @@ the two differ by ~1.9× and mixing them would mislead.
 | `POST /v1/responses` | same forwarding, OpenAI Responses protocol |
 | `POST /v1/messages` | same forwarding, Anthropic Messages protocol |
 | `POST /v1/messages/count_tokens` | context counting, forwarded, not accounted |
-| `GET /v1/models` | proxied model list |
+| `GET /v1/models` | fetches the upstream model list and refreshes the cache; falls back to the local cache when upstream is down or the breaker is open |
 
 ### Same-protocol forwarding only — no protocol translation
 
@@ -484,6 +484,10 @@ Four layers, all configurable.
 A timeout returns `504` and names the phase (`connect` / `ttft` / `idle` /
 `body`). Command line: `--timeout-connect`, `--timeout-ttft`, `--timeout-idle`.
 
+Model catalog requests (`GET /v1/models` and the startup sync) use the same
+timeouts: a dead upstream no longer costs a flat 30-second wait, and the proxy
+falls back to the locally cached catalog.
+
 **Connection keepalive.** Connections enable `SO_KEEPALIVE` (with per-OS probe
 settings), so NAT or a firewall will not silently drop an idle connection.
 Disable with `UPSTREAM_TCP_KEEPALIVE=0` or `--no-keepalive`. Idle pool
@@ -496,6 +500,11 @@ on success. `401/402/403/429` belong to keys and are handled by the key pool —
 they never trip the breaker, because one rate-limited key does not mean the
 whole upstream is down. Tune with `UPSTREAM_BREAKER_THRESHOLD` (0 disables) /
 `UPSTREAM_BREAKER_OPEN_SECONDS`, or `--breaker-threshold` / `--breaker-open`.
+
+When the model catalog lives on the same `host:port` as chat, they **share one
+breaker**: if the upstream is down, chat fails fast and the model list stops
+hammering it too — during an open breaker the list is served straight from the
+local cache. Point the catalog at a different host and it gets its own breaker.
 
 **Pool metrics.** The panel header, `/api/summary`'s `pool` field and `/health`
 expose reuse rate, failure rate, the four timeout counters and the breaker
@@ -533,8 +542,9 @@ connect" from "slow to stream".
   config, HTTP/SOCKS5 proxying and the session-header switch (built-in fake
   upstream and fake proxies, no quota spent)
 - **`python3 scripts/ci_upstream_resilience.py`** — offline check of split
-  timeouts, TCP keepalive, the circuit breaker and pool metrics (fake upstream
-  can switch to slow-headers / stalled-stream / always-503)
+  timeouts, TCP keepalive, the circuit breaker and pool metrics, including the
+  model catalog's timeout and breaker fallback (fake upstream can switch to
+  slow-headers / stalled-stream / slow-GET / always-503)
 - **`python3 scripts/audit_cache_miss.py`** — why the cache missed: wasted
   tokens and spend by cause (reads `cache.log` and the metrics database)
 - **`python3 bench.py`** / **`bench_live.py`** — component and end-to-end

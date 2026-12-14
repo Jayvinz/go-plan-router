@@ -6,6 +6,8 @@
   * slow_head   迟迟不回响应头    -> 首字 (ttft) 超时 -> 504
   * slow_stream 吐一个 chunk 后停 -> 流内 idle 超时 -> 504
   * fail503     一律 503          -> 触发熔断, 冷却期 503 + Retry-After
+  * slow_get    GET 迟迟不回      -> 模型目录的 ttft 超时 (不再是 30s 死等)
+  * fail_get    GET 一律 503      -> 模型目录失败计入熔断, 熔断期直接回缓存
 
 另有静态检查: 建连后 SO_KEEPALIVE 是否真的打开; /api/summary 的 pool
 指标字段是否齐全。
@@ -57,11 +59,26 @@ class FakeUpstream(BaseHTTPRequestHandler):
 
     protocol_version = "HTTP/1.1"
     mode = "normal"
+    # GET (模型目录) 的命中次数。用来断言"熔断打开后确实没再打上游",
+    # 光看响应快慢不够 —— 本地缓存本来也快。
+    get_hits = 0
+    _hit_lock = threading.Lock()
 
     def log_message(self, *a):
         pass
 
     def do_GET(self):
+        with type(self)._hit_lock:
+            type(self).get_hits += 1
+        mode = type(self).mode
+        if mode in ("fail503", "fail_get"):
+            self._reply_json({"error": {"message": "mock upstream down"}},
+                             status=503)
+            return
+        if mode == "slow_get":
+            time.sleep(3.0)
+            self._reply_json({"data": [{"id": "mock-m"}]})
+            return
         self._reply_json({"data": [{"id": "mock-m"}]})
 
     def do_POST(self):
@@ -420,6 +437,114 @@ def _check_connection_close(upstream_port):
         _stop(proc)
 
 
+def _get_models(port, timeout=20.0):
+    """GET /v1/models。返回 (status, body_dict, elapsed)。"""
+    t = time.time()
+    with urllib.request.urlopen(
+            "http://127.0.0.1:%d/v1/models" % port, timeout=timeout) as r:
+        return r.status, json.loads(r.read()), time.time() - t
+
+
+def _check_breaker_wiring():
+    """同 host:port 共享 breaker; 换 scheme 必须分开。
+
+    scheme 不分开的后果不是"慢一点", 而是拿 https 的池去连 http 端点
+    (池的 https 标志来自 chat 的 scheme), 要么握手失败, 要么明文发到 443。
+    """
+    env = dict(os.environ, PROXY_NO_DOTENV="1")
+    code = (
+        "import json, proxy\n"
+        "base = 'https://up.example/inference/go/openai/v1/chat/completions'\n"
+        "p = proxy.UpstreamPool(base)\n"
+        "same = proxy._endpoint_breaker(base, p, "
+        "'https://up.example/inference/go/v1/models')\n"
+        "other = proxy._endpoint_breaker(base, p, "
+        "'https://elsewhere.example/v1/models')\n"
+        "print(json.dumps({\n"
+        "  'same': same is p.breaker,\n"
+        "  'other': other is not p.breaker,\n"
+        "  'scheme_split': proxy._upstream_host_key('https://h/v1')\n"
+        "                  != proxy._upstream_host_key('http://h/v1'),\n"
+        "  'default_port': proxy._upstream_host_key('https://h/v1')\n"
+        "                  == proxy._upstream_host_key('https://h:443/x'),\n"
+        "}))\n")
+    out = subprocess.run([sys.executable, "-c", code], cwd=str(ROOT),
+                         env=env, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr[-2000:]
+    got = json.loads(out.stdout)
+    assert got["same"], "same host should share the chat breaker"
+    assert got["other"], "different host must get its own breaker"
+    assert got["scheme_split"], "http and https on one host must not collide"
+    assert got["default_port"], "implicit and explicit default ports must match"
+    print("ok - models breaker shares with chat on the same host:port")
+
+
+def _check_models_timeout(upstream_port):
+    """模型目录的 GET 也吃 ttft 超时, 不再是一个 30s 死等。"""
+    port = _free_port()
+    proc = _start_proxy({
+        "UPSTREAM_BASE_URL": "http://127.0.0.1:%d/v1" % upstream_port,
+        "UPSTREAM_API_KEY": "dummy",
+        "UPSTREAM_PROVIDER": "generic",
+    }, port, ["--timeout-connect", "2", "--timeout-ttft", "1"])
+    try:
+        FakeUpstream.mode = "slow_get"
+        status, body, elapsed = _get_models(port)
+        assert status == 200, "expected cached 200, got %s" % status
+        assert isinstance(body.get("data"), list), body
+        assert elapsed < 2.6, (
+            "models GET ignored the ttft timeout: %.2fs" % elapsed)
+        print("ok - /v1/models honours ttft timeout "
+              "(%.2fs, fell back to local cache)" % elapsed)
+    finally:
+        FakeUpstream.mode = "normal"
+        _stop(proc)
+
+
+def _check_models_breaker(upstream_port):
+    """模型目录与 chat 共用一个熔断器: 熔断打开后 GET 直接回缓存。"""
+    port = _free_port()
+    proc = _start_proxy({
+        "UPSTREAM_BASE_URL": "http://127.0.0.1:%d/v1" % upstream_port,
+        "UPSTREAM_API_KEY": "dummy",
+        "UPSTREAM_PROVIDER": "generic",
+    }, port, ["--timeout-connect", "2", "--timeout-ttft", "1",
+              "--breaker-threshold", "2", "--breaker-open", "3"])
+    payload = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+    try:
+        FakeUpstream.mode = "fail503"
+        s1, _b, _h = _post(port, payload)
+        s2, _b, _h = _post(port, payload)
+        assert s1 == 503 and s2 == 503, (s1, s2)
+
+        # POST 把熔断打开了, GET 应当被同一个 breaker 挡住: 不碰上游,
+        # 立刻回本地缓存 (空目录也是合法响应, 列表不花钱)。
+        before = FakeUpstream.get_hits
+        status, body, elapsed = _get_models(port)
+        assert status == 200, "models should fall back to cache, got %s" % status
+        assert isinstance(body.get("data"), list), body
+        assert FakeUpstream.get_hits == before, (
+            "breaker is open but GET still hit upstream (%d -> %d)"
+            % (before, FakeUpstream.get_hits))
+        assert elapsed < 1.0, (
+            "open breaker should answer instantly: %.2fs" % elapsed)
+        print("ok - open breaker short-circuits /v1/models to cache (%.2fs)"
+              % elapsed)
+
+        # 冷却后上游恢复 -> 探测成功, 熔断关闭, 目录拿到真实数据。
+        FakeUpstream.mode = "normal"
+        time.sleep(3.4)
+        status, body, _el = _get_models(port)
+        assert status == 200, status
+        assert body.get("data"), "expected upstream catalog after recovery"
+        br = (_summary(port).get("pool") or {}).get("breaker") or {}
+        assert br.get("state") == "closed", "breaker should re-close: %s" % br
+        print("ok - models GET probes and closes the shared breaker")
+    finally:
+        FakeUpstream.mode = "normal"
+        _stop(proc)
+
+
 def main():
     upstream_port = _free_port()
     srv = QuietHTTPServer(("127.0.0.1", upstream_port), FakeUpstream)
@@ -432,6 +557,9 @@ def main():
         _check_metrics(upstream_port)
         _check_catalog_commit(upstream_port)
         _check_connection_close(upstream_port)
+        _check_breaker_wiring()
+        _check_models_timeout(upstream_port)
+        _check_models_breaker(upstream_port)
     finally:
         srv.shutdown()
         srv.server_close()
