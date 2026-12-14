@@ -173,8 +173,8 @@ Rules, in order:
 3. If access gating is on, a valid password is required first; wrong or missing
    gets `401`.
 
-**The key format is never validated.** The upstream may be any
-OpenAI-compatible service, and the key format is defined by *that* service. A
+**The key format is never validated.** The upstream may be a different vendor,
+and the key format is defined by *that* service. A
 bad key reveals itself as the upstream's own `401`, passed through verbatim.
 
 > **Upgrading:** if clients were configured with their own `oc_sk_...` key (or
@@ -583,12 +583,14 @@ Work down this table first; each row links to the detail below.
 |---|---|---|
 | startup exits with code 1, `端口 ... 无法绑定` | port taken by another instance or program | [see below](#the-port-is-already-taken) |
 | every request `401` | gate is on, password missing or wrong | send `Authorization: Bearer <password>` |
-| every request `503`, mentions no key | pool is empty | set `OPENCODE_API_KEY` in `.env` |
+| every request `503`, mentions no key | pool is empty | set `UPSTREAM_API_KEY` (or `OPENCODE_API_KEY`) in `.env` |
 | `503`, per-key reasons | every key is cooling, exhausted or invalid | read the reason; wait or add a key |
 | cache hit rate stuck at 0% | volatile text at the start of the prompt | [Prompt caching](#prompt-caching) |
 | dashboard loads intermittently | two instances on one port (fixed in this version) | stop one instance |
 | LAN client cannot connect | OS firewall prompt was declined | allow the port in the firewall |
-| models list empty | startup sync skipped or upstream unreachable | check `--no-sync`, `OPENCODE_UPSTREAM` |
+| models list empty | startup sync skipped or upstream unreachable | check `--no-sync`, `UPSTREAM_BASE_URL` / `UPSTREAM_PROXY` |
+| generic upstream returns 400 about an unknown header | `x-opencode-session` still sent | set `UPSTREAM_PROVIDER=generic` |
+| upstream times out while local networking is fine | upstream needs a proxy | set `UPSTREAM_PROXY`, or use `--no-upstream-proxy` to check whether the proxy is the problem |
 
 ### The port is already taken
 
@@ -698,10 +700,14 @@ end-to-end. Both are self-contained.
 
 ## Limitations
 
-- **OpenCode Go only.** The upstream URL is OpenCode-specific. The proxy speaks
-  OpenAI format on both sides, so pointing `OPENCODE_UPSTREAM` at another
-  OpenAI-compatible service mostly works, but the model catalog and cost
-  accounting are tuned for OpenCode.
+- **Same-protocol forwarding only.** The proxy handles three endpoint protocols:
+  OpenAI Chat Completions, OpenAI Responses and Anthropic Messages.
+  `UPSTREAM_BASE_URL` and each `*_URL` can point at any upstream providing the
+  matching endpoint, but bodies are not rewritten and protocols are not converted.
+  `x-opencode-session` is decided by `auto`, see
+  [Upstream providers and network proxy](#upstream-providers-and-network-proxy).
+  The model catalog and cost accounting still follow OpenCode's shape — other
+  vendors may not return the same `usage` breakdown.
 - **Streaming is assumed.** Non-streaming works, but `usage` may be absent from
   some upstream responses; the proxy injects `stream_options.include_usage` for
   streaming requests so token counts are always available.
@@ -713,6 +719,110 @@ end-to-end. Both are self-contained.
   your OpenCode billing page as the source of truth.
 
 ---
+
+---
+
+## Upstream providers and network proxy
+
+### Generic and legacy names
+
+`UPSTREAM_*` is the recommended spelling; `OPENCODE_*` names remain as aliases
+for existing setups. When both are set, **the generic name wins**. Set only the
+old names and behaviour is exactly as before the upgrade.
+
+| Purpose | Generic name | Legacy name |
+|---|---|---|
+| Main base URL | `UPSTREAM_BASE_URL` | — |
+| Chat full URL | `UPSTREAM_CHAT_URL` | `UPSTREAM_URL` (previous name), `OPENCODE_UPSTREAM` |
+| Model catalog | `UPSTREAM_MODELS_URL` | `OPENCODE_UPSTREAM_MODELS` |
+| Responses endpoint | `UPSTREAM_RESPONSES_URL` | `OPENCODE_UPSTREAM_RESPONSES` |
+| Messages endpoint | `UPSTREAM_MESSAGES_URL` | `OPENCODE_UPSTREAM_MESSAGES` |
+| Single key | `UPSTREAM_API_KEY` | `OPENCODE_API_KEY` |
+| Multiple keys | `UPSTREAM_API_KEYS` | `OPENCODE_API_KEYS` |
+| Rotation mode | `UPSTREAM_KEY_MODE` | `OPENCODE_KEY_MODE` |
+
+One `UPSTREAM_BASE_URL` is enough: the program composes all four endpoints from
+a provider-specific template. A full URL for one protocol wins over composition;
+the two styles can be mixed and only the written protocol is overridden. Include
+the version segment (such as `/v1`) in the base:
+
+| Endpoint | `provider=generic` | `provider=opencode` |
+|---|---|---|
+| chat | `<base>/chat/completions` | `<base>/openai/v1/chat/completions` |
+| responses | `<base>/responses` | `<base>/openai/v1/responses` |
+| messages | `<base>/messages` | `<base>/anthropic/v1/messages` |
+| models | `<base>/models` | `<base>/v1/models` |
+
+The default base is `https://opencode.ai/inference/go`, which composes exactly
+the previous URLs. `auto` picks the OpenCode template for host `opencode.ai` or
+a path containing `/inference/go` (trailing slash optional); `--upstream-provider` overrides both the
+template and the session-header policy. Use `UPSTREAM_CHAT_URL`,
+`UPSTREAM_RESPONSES_URL`, `UPSTREAM_MESSAGES_URL` or `UPSTREAM_MODELS_URL` when
+an endpoint lives on a different host (and don't point Messages clients at it
+if none exists). `UPSTREAM_CHAT_URL` also works without a base, in which case the
+siblings follow the legacy derivation. Priority: **explicit `*_URL` > base
+composition**; for one protocol, a generic name beats a legacy one.
+
+The aliases `UPSTREAM_URL` and `OPENCODE_UPSTREAM` still mean a **full chat URL**
+and keep their old derivation rules — their paths are never rewritten. Feeding a
+full chat URL into `UPSTREAM_BASE_URL` strips the endpoint part and prints a
+notice in the startup banner.
+
+### When the session header is sent
+
+`x-opencode-session` decides both whether OpenCode serves the request and how
+the cache prefix is named. OpenCode needs it; generic services either ignore
+it or, in stricter implementations, reject it with a 400.
+
+`UPSTREAM_PROVIDER` (default `auto`) and `UPSTREAM_SEND_SESSION_HEADER`
+(default `auto`) combine like this:
+
+| Configuration | Result |
+|---|---|
+| `auto` and host is `opencode.ai` or path has `/inference/go` | `provider=opencode`, header sent |
+| `auto` and only the legacy `OPENCODE_UPSTREAM` is set | `provider=opencode`, header sent (upgrade compatibility) |
+| `auto` with any other address | `provider=generic`, header skipped |
+| `UPSTREAM_PROVIDER=opencode/generic` | overrides detection |
+| `UPSTREAM_SEND_SESSION_HEADER=1/0` | final say at the environment level |
+
+CLI `--session-header` / `--no-session-header` beat the environment. Note that
+with `generic`, upstream caching is no longer keyed by session — hit rates drop
+unless that upstream caches by content (the Messages protocol already does, via
+`cache_control` breakpoints).
+
+### How the proxy is applied
+
+`UPSTREAM_PROXY` affects only HTTP requests sent upstream: chat, responses,
+messages, count_tokens and model-catalog sync. The local listener, `/health`
+and the port-occupancy probe never go through it.
+
+```
+UPSTREAM_PROXY=http://127.0.0.1:7890          # HTTP CONNECT
+UPSTREAM_PROXY=socks5://127.0.0.1:7890        # SOCKS5, remote DNS
+UPSTREAM_PROXY=http://user:pass@host:port     # with credentials
+UPSTREAM_PROXY_ENABLED=0                      # temporarily off, URL kept
+```
+
+- HTTP proxies use the standard library's `set_tunnel()`: `CONNECT` first, with
+  `Host` and TLS SNI still pointing at the real target, so virtual-host routing
+  stays correct.
+- SOCKS5 uses a minimal built-in RFC 1928 implementation (no-auth / user-pass,
+  ATYP 1/3/4). No PySocks — the project stays dependency-free. Both `socks5://`
+  and `socks5h://` resolve domains remotely.
+- Connection pooling still works; a tunnel survives connection reuse.
+- System `HTTP_PROXY` / `HTTPS_PROXY` are deliberately **not** inherited — CI
+  runners and sandboxes often set their own, and silently routing upstream
+  traffic there is worse than failing loudly.
+- `--upstream-proxy` overrides the environment; `--no-upstream-proxy` forces a
+  direct connection.
+
+The startup banner prints the effective provider and proxy:
+
+```
+[proxy] 提供商   generic  会话头=不发
+[proxy] 上游     https://api.example.com/v1/chat/completions
+[proxy] 上游代理 http://127.0.0.1:7890
+```
 
 ---
 
@@ -738,9 +848,17 @@ python proxy.py [options]
   --no-strip            don't normalize volatile text in fingerprints
   --no-sync             skip model catalog sync at startup
   --api-keys KEY        server upstream key, repeatable; "[LABEL=]KEY"
-                        (overrides OPENCODE_API_KEYS)
+                        (overrides UPSTREAM_API_KEYS)
   --key-mode MODE       serial | balance               (default serial,
-                                                         env OPENCODE_KEY_MODE)
+                                                         env UPSTREAM_KEY_MODE)
+  --upstream-provider   auto | opencode | generic       (default auto)
+                        auto infers the provider; also selects the base URL
+                        template and the session-header policy
+  --session-header      force sending x-opencode-session
+  --no-session-header   force skipping x-opencode-session
+  --upstream-proxy URL  http://host:port or socks5://host:port
+                        (overrides UPSTREAM_PROXY, upstream traffic only)
+  --no-upstream-proxy   disable the upstream proxy
   --access-key KEY      gate the proxy behind an access password (repeatable)
   --public              force the access gate off, overriding PROXY_ACCESS_KEYS
   --log-mode MODE       prod | debug                   (default prod)
@@ -759,7 +877,17 @@ python proxy.py [options]
 | `METRICS_DB` | SQLite path |
 | `PROXY_LOG`, `PROXY_LOG_MODE` | log file and `prod` / `debug` |
 | `PROXY_SESSION_MODE` | same as `--session-mode`, default `conv` |
-| `OPENCODE_UPSTREAM`, `OPENCODE_UPSTREAM_MODELS` | override upstream endpoints |
+| `UPSTREAM_BASE_URL` | generic upstream base (recommended); endpoints are composed |
+| `UPSTREAM_CHAT_URL` | explicit chat URL, wins over base composition |
+| `UPSTREAM_MODELS_URL` | override the model catalog address |
+| `UPSTREAM_RESPONSES_URL`, `UPSTREAM_MESSAGES_URL` | generic Responses / Messages targets |
+| `UPSTREAM_PROVIDER` | `auto` / `opencode` / `generic`, default `auto` |
+| `UPSTREAM_SEND_SESSION_HEADER` | `auto` / `1` / `0`, default `auto` |
+| `UPSTREAM_PROXY` | upstream proxy URL, `http://` or `socks5://` |
+| `UPSTREAM_PROXY_ENABLED` | `0` disables the proxy without deleting its URL |
+| `UPSTREAM_API_KEY`, `UPSTREAM_API_KEYS`, `UPSTREAM_KEY_MODE` | generic key configuration |
+| `UPSTREAM_URL` | previous full-chat-URL alias; ignored when `UPSTREAM_BASE_URL` is set |
+| `OPENCODE_UPSTREAM`, `OPENCODE_UPSTREAM_MODELS`, other `OPENCODE_*` | legacy names, still honoured; generic names win on conflict |
 
 At least one upstream key is required for `/v1` to work — clients cannot supply
 one.
@@ -809,6 +937,7 @@ a key or network access:
 | `ci_money_format.py` | fixed-point costs; a paid request never renders as `0` |
 | `ci_autostart.py` | generated systemd unit / launchd plist / `.vbs` is well-formed |
 | `ci_dotenv.py` | `.env` loading lives inside `proxy.py`, not only the shell scripts |
+| `ci_upstream_proxy.py` | generic upstream config, HTTP/SOCKS5 proxy path, session-header switch (built-in fake upstream and proxies) |
 | `ci_gbk_stdout.py` | unencodable output on a GBK console does not kill the process (Windows only) |
 
 `ci_e2e_cache.py` starts the mock and the proxy itself, waits for the health

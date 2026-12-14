@@ -15,9 +15,19 @@ OpenCode Go -> OpenAI 兼容本地转发层  (v4)
       (未启用鉴权时直接忽略), 任何客户端头都不会被当作上游 key 转发
 
 启动
-    OPENCODE_API_KEY=oc_sk_xxx python proxy.py [--port 8787] [--db metrics.db]
-    OPENCODE_API_KEYS="main=oc_sk_a, backup=oc_sk_b" \
-        OPENCODE_KEY_MODE=balance python proxy.py
+    UPSTREAM_API_KEY=oc_sk_xxx python proxy.py [--port 8787] [--db metrics.db]
+    UPSTREAM_API_KEYS="main=oc_sk_a, backup=oc_sk_b" \
+        UPSTREAM_KEY_MODE=balance python proxy.py
+
+    # 指向别的上游服务 (只给 base, 各协议端点由程序拼接), 经 Clash 代理出网
+    UPSTREAM_BASE_URL=https://api.example.com/v1 \
+    UPSTREAM_API_KEY=sk-xxx UPSTREAM_PROVIDER=generic \
+    UPSTREAM_PROXY=socks5://127.0.0.1:7890 python proxy.py
+
+    # 某个协议另指完整 URL (优先于 base 拼接)
+    UPSTREAM_BASE_URL=https://api.example.com/v1 \
+    UPSTREAM_MESSAGES_URL=https://anthropic.example.com/v1/messages \
+    python proxy.py
 
 面板
     http://127.0.0.1:8787/
@@ -50,6 +60,7 @@ OpenCode Go -> OpenAI 兼容本地转发层  (v4)
 from __future__ import annotations
 
 import argparse
+import base64
 import csv
 import hashlib
 import hmac
@@ -62,6 +73,7 @@ import re
 import socket
 import sqlite3
 import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -132,15 +144,87 @@ def _load_dotenv(path=None):
     return loaded
 
 
-# 必须在下面读取 OPENCODE_UPSTREAM 之前执行。
+# 必须在下面读取上游地址之前执行。
 _DOTENV = _load_dotenv()
 
-UPSTREAM = os.environ.get(
-    "OPENCODE_UPSTREAM",
-    "https://opencode.ai/inference/go/openai/v1/chat/completions")
-UPSTREAM_MODELS = os.environ.get(
-    "OPENCODE_UPSTREAM_MODELS",
-    "https://opencode.ai/inference/go/v1/models")
+
+def _env_first(*names: str) -> str:
+    """返回第一个非空环境变量的值。
+
+    通用名 (UPSTREAM_*) 写在前面, 老名 (OPENCODE_*) 写在后面:
+    两者都配时以通用名为准; 老用户只设了 OPENCODE_* 时行为不变。
+    """
+    for name in names:
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+_DEFAULT_UPSTREAM = "https://opencode.ai/inference/go/openai/v1/chat/completions"
+_DEFAULT_MODELS = "https://opencode.ai/inference/go/v1/models"
+_DEFAULT_BASE = "https://opencode.ai/inference/go"
+
+# 从 base 拼端点时用的路径模板。OpenCode 网关的三套协议不在同一层:
+# chat/responses 在 openai/v1 下, messages 在 anthropic/v1 下, 模型目录在 v1 下。
+# 通用服务则假定 base 自带版本段 (如 https://api.example.com/v1), 端点直接接上。
+_ENDPOINT_PATHS = {
+    "opencode": {
+        "chat": "/openai/v1/chat/completions",
+        "responses": "/openai/v1/responses",
+        "messages": "/anthropic/v1/messages",
+        "models": "/v1/models",
+    },
+    "generic": {
+        "chat": "/chat/completions",
+        "responses": "/responses",
+        "messages": "/messages",
+        "models": "/models",
+    },
+}
+
+_ENDPOINT_OVERRIDES = {
+    # 显式完整 URL 优先于 base 拼接。chat 也给了新名: 只换某一个协议时
+    # 不必为了改 chat 而把另外三个端点也重配一遍。
+    "chat": _env_first("UPSTREAM_CHAT_URL"),
+    "responses": _env_first("UPSTREAM_RESPONSES_URL",
+                            "OPENCODE_UPSTREAM_RESPONSES"),
+    "messages": _env_first("UPSTREAM_MESSAGES_URL",
+                           "OPENCODE_UPSTREAM_MESSAGES"),
+    "models": _env_first("UPSTREAM_MODELS_URL",
+                         "OPENCODE_UPSTREAM_MODELS"),
+}
+
+
+def _normalize_base(url: str) -> tuple:
+    """误把完整 chat 地址填进 UPSTREAM_BASE_URL 时还原成 base。
+
+    返回 (base, 是否改写过)。老用户照着旧变量名复制过来是常见误操作,
+    静默拼出 .../v1/chat/completions/chat/completions 很难排查。
+    """
+    parts = urllib.parse.urlsplit((url or "").strip())
+    path = parts.path.rstrip("/")
+    changed = False
+    for suffix in ("/openai/v1/chat/completions", "/chat/completions",
+                   "/completions"):
+        if path.endswith(suffix):
+            path = path[:-len(suffix)]
+            changed = True
+            break
+    # OpenCode 完整地址剥掉叶子后还剩 openai/v1, 那层属于端点模板,
+    # 不剥会在拼接时重复一次。
+    if path.endswith("/openai/v1"):
+        path = path[:-len("/openai/v1")]
+        changed = True
+    return urllib.parse.urlunsplit(
+        (parts.scheme, parts.netloc, path.rstrip("/"), "", "")), changed
+
+
+def _endpoint_urls(base: str, provider: str) -> dict:
+    """按提供商从 base 拼出四个端点; 显式覆盖由调用方处理。"""
+    tpl = _ENDPOINT_PATHS.get(provider, _ENDPOINT_PATHS["generic"])
+    root = base.rstrip("/")
+    return {name: root + path for name, path in tpl.items()}
 
 
 def _sibling_url(url: str, leaf: str) -> str:
@@ -149,7 +233,7 @@ def _sibling_url(url: str, leaf: str) -> str:
     chat 端点的形状是 <prefix>/chat/completions, 响应端点是
     <prefix>/responses —— 注意少了 chat 这一段, 所以"只换最后一个叶子"
     会得到 /v1/chat/responses 这种不存在的路径。先按已知后缀整体替换,
-    认不出来才退回换叶子, 这样自定义前缀 (OPENCODE_UPSTREAM) 也不会失效。
+    认不出来才退回换叶子, 这样老变量里的自定义完整地址也不会失效。
     """
     parts = urllib.parse.urlsplit(url)
     path = parts.path.rstrip("/")
@@ -196,16 +280,166 @@ def _messages_url(url: str) -> str:
         (parts.scheme, parts.netloc, path, parts.query, parts.fragment))
 
 
+def _models_url(url: str) -> str:
+    """从 chat 端点推出同主机的模型目录端点。
+
+    通用 OpenAI 兼容服务的规律是 <prefix>/v1/chat/completions ->
+    <prefix>/v1/models。OpenCode 自己那套目录在 /inference/go/v1/models,
+    少一层 openai —— 那是它独有的结构, 所以只在完全没改地址时才用写死的
+    默认值, 一旦用户指向别的服务就按通用规律推, 免得启动同步打到
+    opencode.ai 去。
+    """
+    parts = urllib.parse.urlsplit(url)
+    path = parts.path.rstrip("/")
+    cut = 0
+    for suffix in ("/chat/completions", "/completions"):
+        if path.endswith(suffix):
+            cut = len(suffix)
+            break
+    path = (path[:-cut] if cut else path) + "/models"
+    return urllib.parse.urlunsplit(
+        (parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+
+
+def _is_truthy(raw: str) -> bool:
+    return (raw or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_falsy(raw: str) -> bool:
+    return (raw or "").strip().lower() in ("0", "false", "no", "off")
+
+
+def _resolve_provider(upstream_url: str, configured: str,
+                      legacy_hint: bool = None) -> str:
+    """auto 时按上游地址 (base 或完整 chat 地址) 推断, 否则返回显式值。
+
+    判断只看 host (和老网关的 /inference/go/ 路径特征), 不看 key 的形状 ——
+    自搭的网关可能用任何形式的 key, 用它猜会猜错。老用户只设了
+    OPENCODE_UPSTREAM 指向自搭地址时按 OpenCode 处理, 这样升级不改行为。
+    """
+    value = (configured or "auto").strip().lower()
+    if value in ("opencode", "generic"):
+        return value
+    legacy = _LEGACY_UPSTREAM if legacy_hint is None else legacy_hint
+    if legacy:
+        return "opencode"
+    parts = urllib.parse.urlsplit(upstream_url)
+    host = (parts.hostname or "").lower()
+    if host == "opencode.ai" or host.endswith(".opencode.ai"):
+        return "opencode"
+    # base 通常写到 /inference/go 就没有尾斜杠了, 完整 chat 地址则是
+    # /inference/go/openai/v1/chat/completions —— 两种都要认出来。
+    if ("/inference/go/" in parts.path
+            or parts.path.rstrip("/").endswith("/inference/go")):
+        return "opencode"
+    return "generic"
+
+
+class UpstreamProxy:
+    """上游请求走的网络代理 (仅影响打给上游的流量, 不影响本机监听)。
+
+    支持两种协议:
+
+      * http / https  -> http.client 的 set_tunnel(), 走 CONNECT;
+      * socks5 / socks5h -> 内置的最小 SOCKS5 握手, 域名交给代理解析
+        (socks5h 语义), 这样代理后面的服务可以只有内网名。
+
+    凭据从 URL 里读: http://user:pass@host:port。零第三方依赖 —— 项目承诺
+    过 stdlib only, 不能为一个代理引入 PySocks。
+    """
+
+    def __init__(self, url: str, enabled: bool = True):
+        parts = urllib.parse.urlsplit((url or "").strip())
+        scheme = (parts.scheme or "http").lower()
+        self.scheme = scheme
+        self.host = parts.hostname or ""
+        self.port = parts.port or (1080 if scheme.startswith("socks") else 80)
+        self.user = urllib.parse.unquote(parts.username or "")
+        self.password = urllib.parse.unquote(parts.password or "")
+        self.is_socks = scheme in ("socks5", "socks5h")
+        self.enabled = bool(enabled and self.host)
+
+    def auth_headers(self) -> dict:
+        if not (self.user or self.password):
+            return {}
+        token = base64.b64encode(
+            ("%s:%s" % (self.user, self.password)).encode("utf-8")).decode("ascii")
+        return {"Proxy-Authorization": "Basic " + token}
+
+    def label(self) -> str:
+        if not self.host:
+            return "未配置"
+        shown = "%s://%s:%d" % (self.scheme, self.host, self.port)
+        return shown if self.enabled else shown + " (已禁用)"
+
+
+def _proxy_from_env() -> UpstreamProxy:
+    raw = _env_first("UPSTREAM_PROXY")
+    flag = os.environ.get("UPSTREAM_PROXY_ENABLED", "")
+    enabled = False if _is_falsy(flag) else True
+    return UpstreamProxy(raw, enabled)
+
+
 # 有些模型在上游是走 OpenAI Responses 协议实现的 (例如 subq-savant 系列)。
 # 它们的 chat/completions 是靠网关同协议转换出来的, 而那层转换会破坏
 # 工具结果的形状, 导致任何带 tool 历史的请求都 400。原生 responses 端点
 # 把这类请求原样交给上游, 绕开转换。
-UPSTREAM_RESPONSES = os.environ.get(
-    "OPENCODE_UPSTREAM_RESPONSES", "") or _sibling_url(UPSTREAM, "responses")
-# Anthropic Messages 端点。Claude 系客户端 (Claude Code / 各类 SDK) 说的是
-# 这套协议, 上游同一个网关也有原生实现。
-UPSTREAM_MESSAGES = os.environ.get(
-    "OPENCODE_UPSTREAM_MESSAGES", "") or _messages_url(UPSTREAM)
+# 两种写法并存: UPSTREAM_BASE_URL 给一个 base, 四套地址由程序按 provider
+# 模板拼出来; 某个协议要另指, 就给它的 *_URL 完整地址 —— 显式值优先于
+# 拼接结果。UPSTREAM_URL 是上一版的名字, 语义是完整 chat 地址, 与
+# OPENCODE_UPSTREAM 一样走老推导路径, 自搭网关的怪路径不会被改写。
+UPSTREAM_BASE = _env_first("UPSTREAM_BASE_URL")
+_BASE_NORMALIZED = False
+if UPSTREAM_BASE:
+    UPSTREAM_BASE, _BASE_NORMALIZED = _normalize_base(UPSTREAM_BASE)
+_LEGACY_CHAT = _env_first("UPSTREAM_URL", "OPENCODE_UPSTREAM")
+
+# 只设了老地址变量、没设新写法 => 升级上来的老配置, auto 必须继续按
+# OpenCode 处理, 否则指向自搭网关时会突然丢掉 x-opencode-session。
+_LEGACY_UPSTREAM = bool(_env_first("OPENCODE_UPSTREAM")) and not bool(
+    _env_first("UPSTREAM_BASE_URL", "UPSTREAM_CHAT_URL", "UPSTREAM_URL"))
+UPSTREAM_PROVIDER = _resolve_provider(
+    (UPSTREAM_BASE or _ENDPOINT_OVERRIDES["chat"] or _LEGACY_CHAT
+     or _DEFAULT_BASE),
+    os.environ.get("UPSTREAM_PROVIDER", "auto"))
+
+if UPSTREAM_BASE:
+    _urls = _endpoint_urls(UPSTREAM_BASE, UPSTREAM_PROVIDER)
+    UPSTREAM = _urls["chat"]
+    _models = _urls["models"]
+    _responses = _urls["responses"]
+    _messages = _urls["messages"]
+else:
+    UPSTREAM = (_ENDPOINT_OVERRIDES["chat"] or _LEGACY_CHAT
+                or _DEFAULT_UPSTREAM)
+    _models = (_DEFAULT_MODELS if UPSTREAM == _DEFAULT_UPSTREAM
+               else _models_url(UPSTREAM))
+    _responses = _sibling_url(UPSTREAM, "responses")
+    # Anthropic Messages: 同网关原生实现, 通用服务不一定有对应端点。
+    _messages = _messages_url(UPSTREAM)
+
+# 显式完整 URL 永远盖掉拼接/推导出来的地址。
+UPSTREAM = _ENDPOINT_OVERRIDES["chat"] or UPSTREAM
+UPSTREAM_MODELS = _ENDPOINT_OVERRIDES["models"] or _models
+UPSTREAM_RESPONSES = _ENDPOINT_OVERRIDES["responses"] or _responses
+UPSTREAM_MESSAGES = _ENDPOINT_OVERRIDES["messages"] or _messages
+# x-opencode-session 决定上游缓存命名空间, OpenCode 必须带, 通用服务通常
+# 会忽略它 —— 但对严格校验请求头的上游就是 400。默认按 provider 决定,
+# UPSTREAM_SEND_SESSION_HEADER / --session-header 可显式覆盖。
+_SESSION_HEADER_RAW = os.environ.get("UPSTREAM_SEND_SESSION_HEADER", "auto")
+_SESSION_HEADER_AUTO = _SESSION_HEADER_RAW.strip().lower() in ("", "auto")
+if _SESSION_HEADER_AUTO:
+    SEND_SESSION_HEADER = (UPSTREAM_PROVIDER == "opencode")
+elif _is_truthy(_SESSION_HEADER_RAW):
+    SEND_SESSION_HEADER = True
+elif _is_falsy(_SESSION_HEADER_RAW):
+    SEND_SESSION_HEADER = False
+else:
+    print("[proxy] UPSTREAM_SEND_SESSION_HEADER=%r 无效 (应为 auto/1/0), "
+          "按 auto 处理" % _SESSION_HEADER_RAW)
+    SEND_SESSION_HEADER = (UPSTREAM_PROVIDER == "opencode")
+
+UPSTREAM_PROXY = _proxy_from_env()
 UA = "workbuddy-local-bridge/4.1"
 
 # 支持的下游端点 -> 协议名。协议名同时用于记账 (requests.protocol)
@@ -931,7 +1165,7 @@ def _looks_like_quota(msg: str) -> bool:
 
 
 def _split_key_specs(raw: str) -> list[tuple[str, str]]:
-    """把 OPENCODE_API_KEYS 拆成 [(label, key)]。
+    """把 UPSTREAM_API_KEYS（或老的 OPENCODE_API_KEYS）拆成 [(label, key)]。
 
     支持两种写法, 用逗号或换行分隔:
         oc_sk_aaaa, oc_sk_bbbb
@@ -966,8 +1200,8 @@ def _split_key_specs(raw: str) -> list[tuple[str, str]]:
 def build_key_pool(raw_multi: str, single_key: str, mode: str = "serial"):
     """把配置组装成 KeyPool。
 
-    优先级: OPENCODE_API_KEYS 里列了就用它; 没列才退回单个
-    OPENCODE_API_KEY。这样老配置 (单个 key) 的行为一字不变,
+    优先级: UPSTREAM_API_KEYS（或老名 OPENCODE_API_KEYS）里列了就用它;
+    没列才退回单个 UPSTREAM_API_KEY / OPENCODE_API_KEY。这样老配置 (单个 key) 的行为一字不变,
     新配置也不用为了多 key 去删老变量。
     """
     specs = _split_key_specs(raw_multi)
@@ -976,8 +1210,8 @@ def build_key_pool(raw_multi: str, single_key: str, mode: str = "serial"):
     if mode not in ("serial", "balance"):
         # 环境变量写错时不要静默变成 serial —— 用户以为在用负载均衡,
         # 实际所有流量压在一个 key 上, 从面板上看不出来。
-        print(f"[proxy] OPENCODE_KEY_MODE={mode!r} 无效 (应为 serial/balance), "
-              f"按 serial 处理")
+        print(f"[proxy] UPSTREAM_KEY_MODE={mode!r} 无效 "
+              f"(应为 serial/balance), 按 serial 处理")
         mode = "serial"
     entries, seen = [], set()
     for i, (label, key) in enumerate(specs, 1):
@@ -2459,6 +2693,173 @@ class OffRegistry(SessionRegistry):
         return "ses_" + _sha(str(time.time_ns()) + model, 32), 0
 
 
+# ================================================================ 上游连接 (含代理)
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    """SOCKS5 是长度前缀协议, 必须读满 n 字节才能继续解析。"""
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            break
+        buf += chunk
+    return buf
+
+
+def _socks5_connect(proxy: UpstreamProxy, host: str, port: int,
+                    timeout: float) -> socket.socket:
+    """最小 SOCKS5 CONNECT 握手, 域名交给代理解析 (remote DNS)。
+
+    只实现 RFC 1928 里本代理真正会用到的部分: no-auth / user-pass 两种
+    认证、ATYP 1/3/4 三种地址。握手失败一律关 socket 再抛错, 免得连接
+    被池子回收后拿着一个半通不通的 socket 发请求。
+    """
+    sock = socket.create_connection((proxy.host, proxy.port), timeout=timeout)
+    sock.settimeout(timeout)
+    try:
+        has_auth = bool(proxy.user or proxy.password)
+        greeting = b"\x05\x02\x00\x02" if has_auth else b"\x05\x01\x00"
+        sock.sendall(greeting)
+        reply = _recv_exact(sock, 2)
+        if len(reply) < 2 or reply[0] != 0x05:
+            raise OSError("SOCKS5: bad greeting")
+        method = reply[1]
+        if method == 0xFF:
+            raise OSError("SOCKS5: no acceptable auth method")
+        if method == 0x02:
+            user = proxy.user.encode("utf-8")[:255]
+            passwd = proxy.password.encode("utf-8")[:255]
+            sock.sendall(b"\x01" + bytes([len(user)]) + user
+                         + bytes([len(passwd)]) + passwd)
+            auth_reply = _recv_exact(sock, 2)
+            if len(auth_reply) < 2 or auth_reply[1] != 0:
+                raise OSError("SOCKS5: authentication failed")
+        try:
+            addr = b"\x01" + socket.inet_aton(host)
+        except OSError:
+            try:
+                addr = b"\x04" + socket.inet_pton(socket.AF_INET6, host)
+            except OSError:
+                hb = host.encode("idna", "replace")[:255]
+                addr = b"\x03" + bytes([len(hb)]) + hb
+        sock.sendall(b"\x05\x01\x00" + addr + struct.pack("!H", port))
+        head = _recv_exact(sock, 4)
+        if len(head) < 4 or head[0] != 0x05 or head[1] != 0x00:
+            raise OSError("SOCKS5: connect rejected (reply=%r)" % (head[:2],))
+        atyp = head[3]
+        if atyp == 0x01:
+            tail = 4
+        elif atyp == 0x03:
+            tail = _recv_exact(sock, 1)[0]
+        elif atyp == 0x04:
+            tail = 16
+        else:
+            raise OSError("SOCKS5: unknown address type %d" % atyp)
+        _recv_exact(sock, tail + 2)   # 绑得的地址 + 端口, 本代理用不到
+        return sock
+    except Exception:
+        try:
+            sock.close()
+        except Exception:
+            pass
+        raise
+
+
+class _SocksHTTPConnection(http.client.HTTPConnection):
+    """把 connect() 换成 SOCKS5 握手, 其余 (request/getresponse) 原样。"""
+
+    def __init__(self, host, port, proxy, timeout=600.0, **kwargs):
+        self._socks_proxy = proxy
+        self._socks_dest = (host, port)
+        super().__init__(host, port, timeout=timeout, **kwargs)
+
+    def connect(self):
+        if self.sock is not None:
+            return
+        self.sock = _socks5_connect(
+            self._socks_proxy, self._socks_dest[0], self._socks_dest[1],
+            self.timeout or 600.0)
+
+
+class _SocksHTTPSConnection(http.client.HTTPSConnection):
+    """SOCKS5 握手之后再包一层 TLS, SNI 仍是真正的目标主机。"""
+
+    def __init__(self, host, port, proxy, timeout=600.0, context=None, **kwargs):
+        self._socks_proxy = proxy
+        self._socks_dest = (host, port)
+        super().__init__(host, port, timeout=timeout, context=context, **kwargs)
+
+    def connect(self):
+        if self.sock is not None:
+            return
+        raw = _socks5_connect(
+            self._socks_proxy, self._socks_dest[0], self._socks_dest[1],
+            self.timeout or 600.0)
+        context = self._context or ssl.create_default_context()
+        self.sock = context.wrap_socket(raw, server_hostname=self._socks_dest[0])
+
+
+def _new_upstream_connection(url: str, timeout: float = 600.0,
+                             proxy: UpstreamProxy = None):
+    """按目标 URL 与代理配置造一条未连接的 http.client 连接。
+
+    HTTP 代理复用标准库的 set_tunnel(): 先 CONNECT 到目标, 之后 Host / SNI
+    仍是目标主机 —— 这一点很关键, 否则上游看到的是代理地址, 虚拟主机路由
+    会直接 404。SOCKS5 则用上面的两个子类。
+    """
+    parts = urllib.parse.urlsplit(url)
+    https = parts.scheme == "https"
+    host = parts.hostname or ""
+    port = parts.port or (443 if https else 80)
+    ctx = ssl.create_default_context() if https else None
+    px = proxy if (proxy is not None and proxy.enabled) else None
+
+    if px is None:
+        if https:
+            return http.client.HTTPSConnection(host, port, timeout=timeout,
+                                               context=ctx)
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+    if px.is_socks:
+        if https:
+            return _SocksHTTPSConnection(host, port, px, timeout=timeout,
+                                         context=ctx)
+        return _SocksHTTPConnection(host, port, px, timeout=timeout)
+    if https:
+        conn = http.client.HTTPSConnection(px.host, px.port, timeout=timeout,
+                                           context=ctx)
+    else:
+        conn = http.client.HTTPConnection(px.host, px.port, timeout=timeout)
+    conn.set_tunnel(host, port, headers=px.auth_headers() or None)
+    return conn
+
+
+def _fetch_upstream_json(url: str, key: str, timeout: float = 30.0) -> bytes:
+    """走同一套代理配置发一次 GET (模型目录同步用)。
+
+    不用 urllib.request.ProxyHandler: 它不认 socks5, 而且会让 GET 和 POST
+    两套代码走不同的网络路径, 出问题时难排查。这里统一用上面的连接工厂。
+    """
+    conn = _new_upstream_connection(url, timeout=timeout, proxy=UPSTREAM_PROXY)
+    parts = urllib.parse.urlsplit(url)
+    path = parts.path + (("?" + parts.query) if parts.query else "")
+    try:
+        conn.request("GET", path, headers={
+            "Authorization": f"Bearer {key}",
+            "User-Agent": UA,
+            "Accept-Encoding": "identity",
+            "Accept": "application/json",
+        })
+        resp = conn.getresponse()
+        data = resp.read()
+        if not (200 <= resp.status < 300):
+            raise OSError("HTTP %d: %s" % (resp.status, data[:200].decode(
+                "utf-8", "replace")))
+        return data
+    finally:
+        conn.close()
+
+
 # ================================================================ 上游连接池
 
 class UpstreamPool:
@@ -2471,6 +2872,7 @@ class UpstreamPool:
     """
 
     def __init__(self, url: str, idle_timeout: float = 90.0, max_idle: int = 64):
+        self.url = url
         p = urllib.parse.urlsplit(url)
         self.https = p.scheme == "https"
         self.host = p.hostname or ""
@@ -2484,12 +2886,9 @@ class UpstreamPool:
         self.created = 0
 
     def _new(self) -> http.client.HTTPConnection:
-        cls = (http.client.HTTPSConnection if self.https
-               else http.client.HTTPConnection)
-        c = cls(self.host, self.port, timeout=600)
-        if self.https:
-            ctx = ssl.create_default_context()
-            c = cls(self.host, self.port, timeout=600, context=ctx)
+        # 代理配置在运行时 (命令行) 可能改过, 所以这里读模块级变量而不是
+        # 在构造时快照 —— 池子是在解析完命令行之后才建的, 顺序刚好。
+        c = _new_upstream_connection(self.url, 600.0, UPSTREAM_PROXY)
         with self._lock:
             self.created += 1
         return c
@@ -3568,13 +3967,8 @@ class ModelCatalog:
         if not k:
             self.last_error = "no key"
             return 0
-        req = urllib.request.Request(UPSTREAM_MODELS, headers={
-            "Authorization": f"Bearer {k}",
-            "User-Agent": UA, "Accept-Encoding": "identity",
-        })
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
-                data = json.loads(r.read())
+            data = json.loads(_fetch_upstream_json(UPSTREAM_MODELS, k))
             items = data.get("data") or []
             n = self.store.upsert_models(items)
             self.last_sync = time.time()
@@ -4277,7 +4671,7 @@ function renderKeys(d){
     </tr>`;
   });
   $('rows-key').innerHTML = rows.length ? rows.join('')
-    : '<tr><td colspan="11" class="empty">未配置上游 key，请先在 .env 里设置 OPENCODE_API_KEYS</td></tr>';
+    : '<tr><td colspan="11" class="empty">未配置上游 key，请先在 .env 里设置 UPSTREAM_API_KEYS</td></tr>';
 }
 
 // 启用/停用走事件委托 —— 每次 tick 都会重画表格, 直接绑在按钮上会丢。
@@ -4788,8 +5182,8 @@ class Handler(BaseHTTPRequestHandler):
         pool = self.key_pool
         if pool is None or not len(pool):
             return "", "", caller, (
-                "server has no upstream key configured: set OPENCODE_API_KEYS "
-                "(or OPENCODE_API_KEY) in .env"), None, 503
+                "server has no upstream key configured: set UPSTREAM_API_KEYS "
+                "(or UPSTREAM_API_KEY / OPENCODE_API_KEYS) in .env"), None, 503
         entry = pool.pick(sid)
         if entry is None:
             return "", "", caller, pool.exhausted_message(), None, 503
@@ -4835,8 +5229,9 @@ class Handler(BaseHTTPRequestHandler):
             "Accept": "application/json",
             "Accept-Encoding": "identity",
             "User-Agent": UA,
-            "x-opencode-session": sid,
         }
+        if SEND_SESSION_HEADER:
+            headers["x-opencode-session"] = sid
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
         resp, conn, _acq, _reused, err = self._send_upstream(
             payload, headers, pool, target)
@@ -5013,11 +5408,7 @@ class Handler(BaseHTTPRequestHandler):
             mk, _kid, _caller, _err, _entry, _code = self._acquire_upstream("")
             if mk:
                 try:
-                    req = urllib.request.Request(UPSTREAM_MODELS, headers={
-                        "Authorization": f"Bearer {mk}",
-                        "User-Agent": UA, "Accept-Encoding": "identity"})
-                    with urllib.request.urlopen(req, timeout=30) as r:
-                        data = r.read()
+                    data = _fetch_upstream_json(UPSTREAM_MODELS, mk)
                     self.store.upsert_models(json.loads(data).get("data") or [])
                     self._json(200, data)
                     return
@@ -5307,8 +5698,11 @@ class Handler(BaseHTTPRequestHandler):
                            if stream else "application/json"),
                 "Accept-Encoding": "identity",
                 "User-Agent": UA,
-                "x-opencode-session": sid,
             }
+            # OpenCode 靠这个头给上游缓存命名空间; 通用服务商通常忽略它,
+            # 但严格校验未知头的上游会直接 400, 所以按 provider 决定发不发。
+            if SEND_SESSION_HEADER:
+                headers["x-opencode-session"] = sid
             resp, conn, acq_ms, was_reused, last_err = \
                 self._send_upstream(payload, headers, up_pool, up_path)
             if resp is None:
@@ -5675,6 +6069,8 @@ def _make_stdout_safe():
 
 
 def main():
+    global UPSTREAM_PROVIDER, SEND_SESSION_HEADER, UPSTREAM_PROXY
+    global UPSTREAM, UPSTREAM_RESPONSES, UPSTREAM_MESSAGES, UPSTREAM_MODELS
     _make_stdout_safe()
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int,
@@ -5701,11 +6097,28 @@ def main():
     ap.add_argument("--api-keys", action="append", default=None,
                     metavar="[LABEL=]KEY",
                     help="服务端上游 key, 可重复; 也可写 label=key 便于在面板区分。"
-                         "配置多个时按 --key-mode 轮换。覆盖 OPENCODE_API_KEYS")
+                         "配置多个时按 --key-mode 轮换。覆盖 UPSTREAM_API_KEYS")
     ap.add_argument("--key-mode", choices=["serial", "balance"],
-                    default=os.environ.get("OPENCODE_KEY_MODE", "serial"),
+                    default=(_env_first("UPSTREAM_KEY_MODE", "OPENCODE_KEY_MODE")
+                             or "serial"),
                     help="多 key 使用模式: serial=用完一个换下一个 (默认), "
                          "balance=按会话粘性分摊到各 key")
+    ap.add_argument("--upstream-provider",
+                    choices=["auto", "opencode", "generic"], default=None,
+                    help="上游提供商类型: auto=按 UPSTREAM_BASE_URL 推断 (默认), "
+                         "opencode=OpenCode 路径拼接+发会话头, "
+                         "generic=通用路径拼接+不发会话头")
+    ap.add_argument("--session-header", dest="session_header",
+                    action="store_true", default=None,
+                    help="强制向上游发送 x-opencode-session 头")
+    ap.add_argument("--no-session-header", dest="session_header",
+                    action="store_false",
+                    help="强制不发送 x-opencode-session 头")
+    ap.add_argument("--upstream-proxy", metavar="URL", default=None,
+                    help="上游网络代理: http://host:port 或 socks5://host:port "
+                         "(覆盖 UPSTREAM_PROXY)")
+    ap.add_argument("--no-upstream-proxy", action="store_true",
+                    help="禁用上游代理, 覆盖环境变量与 --upstream-proxy")
     ap.add_argument("--access-key", action="append", default=None,
                     metavar="KEY",
                     help="启用下游访问鉴权, 客户端需带 Authorization: Bearer KEY。"
@@ -5734,9 +6147,33 @@ def main():
     if args.debug:
         args.log_mode = "debug"
 
+    # 命令行 > 通用环境变量 > 老环境变量 > 默认。
+    # 会话头环境变量显式设了值时, 命令行 --upstream-provider 不再改它。
+    if args.upstream_provider:
+        UPSTREAM_PROVIDER = _resolve_provider(
+            UPSTREAM_BASE or UPSTREAM, args.upstream_provider)
+        # base 模式下端点模板跟着 provider 走, CLI 改了类型就得重新拼。
+        if UPSTREAM_BASE:
+            _urls = _endpoint_urls(UPSTREAM_BASE, UPSTREAM_PROVIDER)
+            UPSTREAM = _ENDPOINT_OVERRIDES["chat"] or _urls["chat"]
+            UPSTREAM_RESPONSES = (_ENDPOINT_OVERRIDES["responses"]
+                                  or _urls["responses"])
+            UPSTREAM_MESSAGES = (_ENDPOINT_OVERRIDES["messages"]
+                                 or _urls["messages"])
+            UPSTREAM_MODELS = (_ENDPOINT_OVERRIDES["models"]
+                               or _urls["models"])
+        if _SESSION_HEADER_AUTO:
+            SEND_SESSION_HEADER = (UPSTREAM_PROVIDER == "opencode")
+    if args.session_header is not None:
+        SEND_SESSION_HEADER = args.session_header
+    if args.upstream_proxy:
+        UPSTREAM_PROXY = UpstreamProxy(args.upstream_proxy, True)
+    if args.no_upstream_proxy and UPSTREAM_PROXY is not None:
+        UPSTREAM_PROXY.enabled = False
+
     # 上游 key 全部来自服务端: 客户端不自带, 所以不配就真的没有 key 可用。
-    key = os.environ.get("OPENCODE_API_KEY", "").strip()
-    raw_multi = os.environ.get("OPENCODE_API_KEYS", "")
+    key = _env_first("UPSTREAM_API_KEY", "OPENCODE_API_KEY")
+    raw_multi = _env_first("UPSTREAM_API_KEYS", "OPENCODE_API_KEYS")
     if args.api_keys:
         raw_multi = "\n".join(args.api_keys)
 
@@ -5755,7 +6192,7 @@ def main():
 
     if not len(key_pool):
         print("[proxy] !! 未配置上游 key: 所有 /v1 请求都会返回 503")
-        print("[proxy] !! 在 .env 里设置 OPENCODE_API_KEYS (或 OPENCODE_API_KEY)")
+        print("[proxy] !! 在 .env 里设置 UPSTREAM_API_KEYS (或 OPENCODE_API_KEYS)")
         print("[proxy] !! 客户端不能自带上游 key, 这一步必须由服务端配置")
     elif len(key_pool) == 1:
         print("[proxy] 已配置 1 个上游 key")
@@ -5913,6 +6350,13 @@ def main():
         f"[proxy] 面板     {shown}/",
         f"[proxy] 数据库   {args.db}",
         f"[proxy] 会话     mode={args.session_mode} max={args.max_sessions}",
+        (f"[proxy] 提供商   {UPSTREAM_PROVIDER}  会话头="
+         f"{'发送' if SEND_SESSION_HEADER else '不发'}"),
+        (f"[proxy] 上游base {UPSTREAM_BASE}"
+         + (" (已自动去掉误填的 chat 路径)" if _BASE_NORMALIZED else "")
+         if UPSTREAM_BASE else "[proxy] 上游base (未设, 用完整地址/老变量)"),
+        f"[proxy] 上游     {UPSTREAM}",
+        f"[proxy] 上游代理 {UPSTREAM_PROXY.label()}",
         (f"[proxy] 上游key  n={len(key_pool)} mode={key_pool.mode} "
          f"available={sum(1 for k in key_pool.snapshot() if k['available'])}"
          if len(key_pool) else "[proxy] 上游key  n=0 (未配置, /v1 将返回 503)"),

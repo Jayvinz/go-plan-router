@@ -18,10 +18,12 @@ on 2026-12-12 against `opencode.ai/inference/go`.
 | `POST /v1/messages` | `.../anthropic/v1/messages` | `messages` |
 | `POST /v1/messages/count_tokens` | `.../anthropic/v1/messages/count_tokens` | not recorded |
 
-Forwarding is **same-protocol only**; nothing is translated. Targets derive from
-`OPENCODE_UPSTREAM` and can be overridden per protocol with
-`OPENCODE_UPSTREAM_RESPONSES` / `OPENCODE_UPSTREAM_MESSAGES`; the same host
-shares one connection pool.
+Forwarding is **same-protocol only**; nothing is translated. Targets are
+composed from `UPSTREAM_BASE_URL` using the provider's template and can be
+overridden per protocol with `UPSTREAM_CHAT_URL` / `UPSTREAM_RESPONSES_URL` /
+`UPSTREAM_MESSAGES_URL` / `UPSTREAM_MODELS_URL` (explicit URLs win; the older
+`UPSTREAM_URL` / `OPENCODE_UPSTREAM*` names still work). The same host shares one connection pool, and `UPSTREAM_PROXY`
+controls proxying for all of them.
 
 ## 2. What happens to the request body
 

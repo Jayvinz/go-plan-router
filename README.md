@@ -93,9 +93,14 @@ python3 proxy.py --port 45104 --log-file cache.log
 正常会看到：
 
 ```
-[proxy] 监听     http://127.0.0.1:45104   (v4 / sqlite)
+[proxy] 监听     http://127.0.0.1:45104   (v5 / sqlite)
 [proxy] 面板     http://127.0.0.1:45104/
 [proxy] 数据库   ./metrics.db
+[proxy] 会话     mode=conv max=1024
+[proxy] 提供商   opencode  会话头=发送
+[proxy] 上游     https://opencode.ai/inference/go/openai/v1/chat/completions
+[proxy] 上游代理 未配置
+[proxy] 上游key  n=1 mode=serial available=1
 [proxy] 缓存诊断 已开启 -> cache.log
 ```
 
@@ -254,8 +259,9 @@ curl http://127.0.0.1:45104/v1/responses \
 ```
 
 会话头、key 池、记账与 chat 端点完全一致（面板明细里那一行会多一个 `resp` 标记），
-`requests.protocol` 记录走了哪套协议。落点默认由 `OPENCODE_UPSTREAM` 推同级路径，
-同主机时与 chat 端点共用连接池；要另指就设 `OPENCODE_UPSTREAM_RESPONSES=<url>`。
+`requests.protocol` 记录走了哪套协议。落点默认由 `UPSTREAM_BASE_URL` 按 provider
+模板拼出（通用服务是 `<base>/responses`），同主机时与 chat 端点共用连接池；要另指
+就设 `UPSTREAM_RESPONSES_URL=<url>`。
 
 ### Anthropic Messages 端点
 
@@ -278,9 +284,9 @@ curl http://127.0.0.1:45104/v1/messages \
 实测一条命中缓存的请求 `input=13 / cache_read=5411`，命中率 99.8%；直接拿
 `input_tokens` 当输入会算出 41623%。
 
-落点默认由 `OPENCODE_UPSTREAM` 推出（`openai/v1/chat/completions` →
-`anthropic/v1/messages`，provider 段和叶子都要换），可用
-`OPENCODE_UPSTREAM_MESSAGES` 覆盖；同主机共用连接池。
+落点默认由 `UPSTREAM_BASE_URL` 按 provider 模板拼出：OpenCode 的 base 是
+`.../inference/go`，拼出 `.../anthropic/v1/messages`；通用服务的 base 带 `/v1`，
+拼出 `<base>/messages`。可用 `UPSTREAM_MESSAGES_URL` 覆盖；同主机共用连接池。
 
 `POST /v1/messages/count_tokens` 也一并转发（Claude Code 每轮都会先问一次上下文
 长度）。它不生成、不计费，所以**不进指标库** —— 否则面板会多出一堆 `prompt=0`
@@ -351,6 +357,80 @@ OPENCODE_KEY_MODE=serial          # 或 balance
 就静默丢了。淘汰由上游判决（`402` / `429` / `401`），冷却时间逐次翻倍，状态重启
 不丢 —— [完整规则](docs/reference.md#上游-api-key)。
 
+### 其它上游提供商
+
+不只有 OpenCode 能接。代理转发三套端点：OpenAI Chat Completions
+（`/v1/chat/completions`）、OpenAI Responses（`/v1/responses`）和 Anthropic
+Messages（`/v1/messages`）；请求体原样转发，不做协议互转。指向提供这些端点的
+上游即可。两种写法可以混用：给一个 base 让程序拼出四个端点；某个协议要另指
+时给它写完整 URL，**显式 URL 优先于拼接结果**。新配置用通用名 `UPSTREAM_*`；
+老的 `OPENCODE_*` 变量继续有效，**两者都填时通用名优先**。
+
+```bash
+UPSTREAM_BASE_URL=https://api.example.com/v1
+UPSTREAM_API_KEY=sk-xxx
+UPSTREAM_PROVIDER=auto          # auto / opencode / generic，默认 auto
+```
+
+端点拼接规则（`/v1` 这类版本段要写进 base）：
+
+| 端点 | `provider=generic` | `provider=opencode` |
+|---|---|---|
+| chat | `<base>/chat/completions` | `<base>/openai/v1/chat/completions` |
+| responses | `<base>/responses` | `<base>/openai/v1/responses` |
+| messages | `<base>/messages` | `<base>/anthropic/v1/messages` |
+| models | `<base>/models` | `<base>/v1/models` |
+
+默认 base 是 `https://opencode.ai/inference/go`，拼出来与升级前逐字一致。
+`auto` 按 host 和路径推断 provider：host 是 `opencode.ai` 或路径含
+`/inference/go`（尾斜杠可有可无）就用 OpenCode 模板，否则用通用模板。
+`UPSTREAM_CHAT_URL` / `UPSTREAM_RESPONSES_URL` / `UPSTREAM_MESSAGES_URL` /
+`UPSTREAM_MODELS_URL` 可分别写完整 URL 覆盖拼出来的地址 —— 只覆盖写了的那一个，
+其余仍从 base 推导。只写 `UPSTREAM_CHAT_URL` 而不给 base 也可以，其余端点按老规则
+从它推导。优先级：**显式 `*_URL` > base 拼接**；同一协议通用名 > 老名。
+
+> `UPSTREAM_URL` 是上一版的名字，仍作为**完整 chat 地址**的兼容别名保留；
+> `OPENCODE_UPSTREAM` 也照旧按完整地址处理，路径不会被改写。
+> `UPSTREAM_BASE_URL` 填成完整 chat 地址时会自动剥掉端点路径并在横幅提示。
+
+**会话头按提供商决定。** `x-opencode-session` 是 OpenCode 用来命名缓存前缀的，
+必须带；通用服务商大多忽略这个头，但也有严格校验未知请求头、直接回 400 的。
+`auto` 按地址推断：host 是 `opencode.ai` 或路径含 `/inference/go` 就发，否则不发。
+显式设置 `UPSTREAM_PROVIDER=opencode|generic` 或
+`UPSTREAM_SEND_SESSION_HEADER=1|0` 可覆盖，命令行对应 `--session-header` /
+`--no-session-header`。
+
+> 只设了老变量（`OPENCODE_UPSTREAM` 等）指向自搭网关时，`auto` 仍按 OpenCode
+> 处理 —— 升级不会突然丢掉这个头。
+
+| 用途 | 通用名 | 老名（仍兼容） |
+|---|---|---|
+| 主地址 (base) | `UPSTREAM_BASE_URL` | — |
+| chat 完整 URL | `UPSTREAM_CHAT_URL` | `UPSTREAM_URL`（旧别名）/ `OPENCODE_UPSTREAM` |
+| 模型目录 | `UPSTREAM_MODELS_URL` | `OPENCODE_UPSTREAM_MODELS` |
+| Responses / Messages | `UPSTREAM_RESPONSES_URL` / `UPSTREAM_MESSAGES_URL` | `OPENCODE_UPSTREAM_RESPONSES` / `OPENCODE_UPSTREAM_MESSAGES` |
+| Key | `UPSTREAM_API_KEY` / `UPSTREAM_API_KEYS` | `OPENCODE_API_KEY` / `OPENCODE_API_KEYS` |
+| Key 轮换模式 | `UPSTREAM_KEY_MODE` | `OPENCODE_KEY_MODE` |
+
+### 上游网络代理
+
+上游需要经 Clash 等代理才能访问时，设 `UPSTREAM_PROXY`。它是**上游专用**的 ——
+不影响本机监听端口，本机健康检查也不会走代理。
+
+```bash
+UPSTREAM_PROXY=http://127.0.0.1:7890        # 或 socks5://127.0.0.1:7890
+UPSTREAM_PROXY_ENABLED=1                    # 设 0 临时关掉，不必删地址
+```
+
+支持 `http://` 与 `socks5://`（域名交给代理解析），带认证写
+`http://user:pass@host:port`。Clash Verge 的 mixed 端口两种协议都通，任选一种。
+聊天、Responses、Messages、模型目录同步共用这一份配置，连接池照常复用。
+命令行可用 `--upstream-proxy socks5://127.0.0.1:7890` 临时覆盖，
+`--no-upstream-proxy` 临时关闭。
+
+注意：系统的 `HTTP_PROXY` / `HTTPS_PROXY` **不会**被自动沿用 —— 免得把本机
+环境里的代理误用到上游。要走代理就显式设 `UPSTREAM_PROXY`。
+
 ---
 
 ## 故障排查
@@ -362,6 +442,8 @@ OPENCODE_KEY_MODE=serial          # 或 balance
 | 所有请求 `503`，提示没有 key | 池子是空的 | 在 `.env` 里配 `OPENCODE_API_KEY` |
 | `503`，带每个 key 的原因 | 所有 key 都在冷却 / 耗尽 / 无效 | 按原因处理，等待或再加一个 key |
 | 缓存命中率一直是 0% | prompt 开头有易变文本 | [缓存说明](docs/reference.md#提示词缓存) |
+| 通用上游返回 400，提示未知请求头 | `x-opencode-session` 还在发 | 设 `UPSTREAM_PROVIDER=generic` |
+| 上游超时 / 连不上，但本机网络正常 | 上游需要代理 | 设 `UPSTREAM_PROXY=http://127.0.0.1:7890` |
 | 局域网连不上 | 防火墙询问时点了拒绝 | 在防火墙里放行该端口 |
 
 ---
@@ -372,6 +454,8 @@ OPENCODE_KEY_MODE=serial          # 或 balance
   与环境变量、key 池规则、安全说明、性能数据、已知限制、测试体系
 - **[三协议对照](docs/protocols.md)** —— chat / responses / messages 的落点、
   用量字段映射、缓存归属与上游限制，一页看完（含实测数字）
+- **`python3 scripts/ci_upstream_proxy.py`** —— 离线验证通用上游配置、HTTP/SOCKS5
+  代理与会话头开关 (内置假上游和假代理，不花额度)
 - **`python3 scripts/audit_cache_miss.py`** —— 缓存 miss 归因: 按原因排白读的
   token 与额度 (读 `cache.log` + 指标库)
 - **`python3 bench.py`** / **`bench_live.py`** —— 组件级与端到端压测

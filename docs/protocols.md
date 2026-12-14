@@ -17,8 +17,11 @@
 | `POST /v1/messages` | `.../anthropic/v1/messages` | `messages` |
 | `POST /v1/messages/count_tokens` | `.../anthropic/v1/messages/count_tokens` | 不记账 |
 
-只做**同协议**转发，不互转。落点由 `OPENCODE_UPSTREAM` 推导，可分别用
-`OPENCODE_UPSTREAM_RESPONSES` / `OPENCODE_UPSTREAM_MESSAGES` 覆盖；同主机共用一个连接池。
+只做**同协议**转发，不互转。落点由 `UPSTREAM_BASE_URL` 按 provider 模板拼接，
+可用 `UPSTREAM_CHAT_URL` / `UPSTREAM_RESPONSES_URL` / `UPSTREAM_MESSAGES_URL` /
+`UPSTREAM_MODELS_URL` 分别写完整 URL 覆盖（显式值优先；老的 `UPSTREAM_URL` /
+`OPENCODE_UPSTREAM*` 仍兼容）；同主机共用一个连接池，
+代理由 `UPSTREAM_PROXY` 统一控制。
 
 ## 2. 请求体改了什么
 

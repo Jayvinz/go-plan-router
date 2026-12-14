@@ -153,7 +153,7 @@ python3 proxy.py --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
    状态码也如实体现这一点。
 3. 如果开了访问鉴权，先要过口令这一关；错误或缺失返回 `401`。
 
-**这里从不校验 key 的格式。** 上游可能是任意 OpenAI 兼容服务，key 长什么样由
+**这里从不校验 key 的格式。** 上游可能是别的服务商，key 长什么样由
 **那个服务**决定，在这里判断只会产生假阴性。key 不对就是上游返回 `401`，
 代理如实透传，你看到的是上游的原话。
 
@@ -516,12 +516,14 @@ python3 scripts/audit_cache_miss.py --days 2
 |---|---|---|
 | 启动即退出（退出码 1），`端口 ... 无法绑定` | 端口被别的实例或别的程序占着 | [见下](#端口被占用时) |
 | 所有请求 `401` | 开了鉴权，口令没带或不对 | 带 `Authorization: Bearer <口令>` |
-| 所有请求 `503`，提示没有 key | 池子是空的 | 在 `.env` 里配 `OPENCODE_API_KEY` |
+| 所有请求 `503`，提示没有 key | 池子是空的 | 在 `.env` 里配 `UPSTREAM_API_KEY`（或 `OPENCODE_API_KEY`） |
 | `503`，带每个 key 的原因 | 所有 key 都在冷却 / 耗尽 / 无效 | 按原因处理，等待或再加一个 key |
 | 缓存命中率一直是 0% | prompt 开头有易变文本 | [提示词缓存](#提示词缓存) |
 | 面板时好时坏 | 两个实例共用一个端口（本版本已修复为启动即报错） | 结束其中一个 |
 | 局域网连不上 | Windows 防火墙询问时点了拒绝 | 在防火墙里放行该端口 |
-| 模型列表为空 | 跳过了启动同步，或上游不通 | 检查 `--no-sync`、`OPENCODE_UPSTREAM` |
+| 模型列表为空 | 跳过了启动同步，或上游不通 | 检查 `--no-sync`、`UPSTREAM_BASE_URL` / `UPSTREAM_PROXY` |
+| 通用上游 `400`，提示未知请求头 | `x-opencode-session` 还在发 | 设 `UPSTREAM_PROVIDER=generic` |
+| 上游超时，本机网络正常 | 上游需要代理但没配 | 设 `UPSTREAM_PROXY`，或用 `--no-upstream-proxy` 验证是否代理反而拖慢 |
 
 ### 端口被占用时
 
@@ -619,9 +621,12 @@ python3 scripts/audit_cache_miss.py --days 2
 
 ## 已知限制
 
-- **只面向 OpenCode Go。** 上游地址是 OpenCode 专用的。两端都走 OpenAI 格式，
-  所以把 `OPENCODE_UPSTREAM` 指向别的兼容服务大多也能用，但模型目录和费用
-  口径是按 OpenCode 调的。
+- **协议格式只做同协议转发。** 代理支持三套端点：OpenAI Chat Completions、
+  OpenAI Responses、Anthropic Messages。`UPSTREAM_BASE_URL` 和各个 `*_URL`
+  可以指向任何提供相应端点的上游，但请求体不改写、协议不互转；`x-opencode-session`
+  默认按 `auto` 决定发不发，
+  见[上游提供商与网络代理](#上游提供商与网络代理)。模型目录与费用口径仍按
+  OpenCode 的形态设计 —— 别的商家不一定在响应里带同样的 `usage` 明细。
 - **默认按流式设计。** 非流式也能用，但部分上游的非流式响应不带 `usage`；
   对流式请求代理会自动注入 `stream_options.include_usage`，保证拿得到 token 数。
 - **不改写工具调用。** 消息逐字节转发。模型不支持的能力，代理不会伪造。
@@ -629,6 +634,100 @@ python3 scripts/audit_cache_miss.py --days 2
 - **费用是估算。** 来自上游 `usage` 字段。以 OpenCode 账单页为准。
 
 ---
+
+---
+
+## 上游提供商与网络代理
+
+### 通用名与老名的对应
+
+`UPSTREAM_*` 是推荐写法，`OPENCODE_*` 是为老配置保留的等价名。两组都填时
+**通用名优先**，只填老名时行为与升级前完全一致。
+
+| 用途 | 通用名 | 老名 |
+|---|---|---|
+| 主地址 (base) | `UPSTREAM_BASE_URL` | — |
+| chat 完整 URL | `UPSTREAM_CHAT_URL` | `UPSTREAM_URL`（旧别名）、`OPENCODE_UPSTREAM` |
+| 模型目录 | `UPSTREAM_MODELS_URL` | `OPENCODE_UPSTREAM_MODELS` |
+| Responses 端点 | `UPSTREAM_RESPONSES_URL` | `OPENCODE_UPSTREAM_RESPONSES` |
+| Messages 端点 | `UPSTREAM_MESSAGES_URL` | `OPENCODE_UPSTREAM_MESSAGES` |
+| 单个 key | `UPSTREAM_API_KEY` | `OPENCODE_API_KEY` |
+| 多 key | `UPSTREAM_API_KEYS` | `OPENCODE_API_KEYS` |
+| 轮换模式 | `UPSTREAM_KEY_MODE` | `OPENCODE_KEY_MODE` |
+
+只需给一个 `UPSTREAM_BASE_URL`，四个端点在程序里按 provider 模板拼出来。
+也可以给某个协议写完整 URL，显式值优先；两种写法可混用，只覆盖写了的那个。
+版本段（如 `/v1`）要写进 base：
+
+| 端点 | `provider=generic` | `provider=opencode` |
+|---|---|---|
+| chat | `<base>/chat/completions` | `<base>/openai/v1/chat/completions` |
+| responses | `<base>/responses` | `<base>/openai/v1/responses` |
+| messages | `<base>/messages` | `<base>/anthropic/v1/messages` |
+| models | `<base>/models` | `<base>/v1/models` |
+
+默认 base 是 `https://opencode.ai/inference/go`，拼出的四个地址与升级前逐字
+一致。`auto` 按 host（`opencode.ai`）或路径（`/inference/go`，尾斜杠可有可无）选模板，
+命令行 `--upstream-provider` 会同时改会话头策略和拼接模板。
+某个端点在别的主机上时，用 `UPSTREAM_CHAT_URL` / `UPSTREAM_RESPONSES_URL` /
+`UPSTREAM_MESSAGES_URL` / `UPSTREAM_MODELS_URL` 写完整 URL 单独覆盖（没有
+messages 端点就别配 messages 客户端）。只写 `UPSTREAM_CHAT_URL` 而不给 base
+也可以，其余端点按老规则从它推导。优先级：**显式 `*_URL` > base 拼接**；
+同一协议的通用名 > 老名。
+
+兼容别名 `UPSTREAM_URL` 与 `OPENCODE_UPSTREAM` 的语义是**完整 chat 地址**，
+仍按老规则逐字推导，路径不会被重新拼接。若把完整 chat 地址填进
+`UPSTREAM_BASE_URL`，程序会剥掉端点路径并在启动横幅提示。
+
+### 会话头什么时候发
+
+`x-opencode-session` 同时决定上游是否服务请求、以及缓存前缀的命名空间。
+OpenCode 必须带，通用服务商则分两种：多数忽略，少数严格校验请求头会直接 400。
+
+`UPSTREAM_PROVIDER`（默认 `auto`）与 `UPSTREAM_SEND_SESSION_HEADER`（默认
+`auto`）共同决定：
+
+| 配置 | 结果 |
+|---|---|
+| `auto` + host 是 `opencode.ai` 或路径含 `/inference/go` | `provider=opencode`，发 |
+| `auto` + 只设了老变量 `OPENCODE_UPSTREAM` | `provider=opencode`，发（升级兼容） |
+| `auto` + 其它地址 | `provider=generic`，不发 |
+| `UPSTREAM_PROVIDER=opencode/generic` | 按指定值，覆盖自动推断 |
+| `UPSTREAM_SEND_SESSION_HEADER=1/0` | 最终决定发不发，优先级最高（环境变量层面） |
+
+命令行 `--session-header` / `--no-session-header` 又高于环境变量。注意开了
+`generic` 以后 chat / responses 的上游缓存不再按会话命名 —— 命中率会掉，
+除非那个上游本身按内容缓存（messages 协议本来就按 `cache_control` 断点走）。
+
+### 代理怎么走
+
+`UPSTREAM_PROXY` 只作用于发给上游的 HTTP 请求：chat、responses、messages、
+count_tokens 和模型目录同步。本机监听、`/health`、端口占用探测都不走代理。
+
+```
+UPSTREAM_PROXY=http://127.0.0.1:7890          # HTTP CONNECT
+UPSTREAM_PROXY=socks5://127.0.0.1:7890        # SOCKS5，域名交给代理解析
+UPSTREAM_PROXY=http://user:pass@host:port     # 带认证
+UPSTREAM_PROXY_ENABLED=0                      # 临时关掉，地址保留
+```
+
+- HTTP 代理走标准库的 `set_tunnel()`：先 `CONNECT`，之后的 `Host` 与 TLS SNI
+  仍是真正的目标主机，虚拟主机的路由不会因此错乱。
+- SOCKS5 是内置的最小 RFC 1928 实现（no-auth / user-pass，ATYP 1/3/4），
+  没有引入 PySocks —— 项目仍然是零依赖。`socks5://` 与 `socks5h://` 都按
+  remote DNS 处理。
+- 连接池照常复用；代理隧道在连接归还后继续有效。
+- 系统里的 `HTTP_PROXY` / `HTTPS_PROXY` **不会**被沿用。这是刻意的：CI 与沙箱
+  常自带一个内置代理，自动继承会把上游流量悄悄打到那里去。
+- 命令行 `--upstream-proxy` 覆盖环境变量，`--no-upstream-proxy` 强制直连。
+
+启动横幅会打印最终生效的提供商与代理状态：
+
+```
+[proxy] 提供商   generic  会话头=不发
+[proxy] 上游     https://api.example.com/v1/chat/completions
+[proxy] 上游代理 http://127.0.0.1:7890
+```
 
 ---
 
@@ -654,9 +753,16 @@ python proxy.py [选项]
   --no-strip            指纹中不归一化易变文本
   --no-sync             启动时不拉模型目录
   --api-keys KEY        服务端上游 key, 可重复; 支持 "[LABEL=]KEY"
-                        (覆盖 OPENCODE_API_KEYS)
+                        (覆盖 UPSTREAM_API_KEYS)
   --key-mode MODE       serial | balance        (默认 serial,
-                                                  环境变量 OPENCODE_KEY_MODE)
+                                                  环境变量 UPSTREAM_KEY_MODE)
+  --upstream-provider   auto | opencode | generic (默认 auto)
+                        auto 按上游地址推断; 同时决定 base 的拼接模板与会话头
+  --session-header      强制发 x-opencode-session 头
+  --no-session-header   强制不发 x-opencode-session 头
+  --upstream-proxy URL  http://host:port 或 socks5://host:port
+                        (覆盖 UPSTREAM_PROXY, 只影响上游流量)
+  --no-upstream-proxy   禁用上游代理
   --access-key KEY      启用下游访问鉴权, 客户端需带该口令 (可重复)
   --public              强制关闭访问鉴权, 覆盖 PROXY_ACCESS_KEYS
   --log-mode MODE       prod | debug            (默认 prod)
@@ -675,7 +781,17 @@ python proxy.py [选项]
 | `METRICS_DB` | SQLite 路径 |
 | `PROXY_LOG`、`PROXY_LOG_MODE` | 日志文件与 `prod` / `debug` |
 | `PROXY_SESSION_MODE` | 同 `--session-mode`，默认 `conv` |
-| `OPENCODE_UPSTREAM`、`OPENCODE_UPSTREAM_MODELS` | 覆盖上游地址 |
+| `UPSTREAM_BASE_URL` | 通用上游 base 地址（推荐），端点由程序拼接 |
+| `UPSTREAM_CHAT_URL` | 显式 chat 完整地址，优先于 base 拼接 |
+| `UPSTREAM_MODELS_URL` | 单独覆盖模型目录地址 |
+| `UPSTREAM_RESPONSES_URL`、`UPSTREAM_MESSAGES_URL` | 通用 Responses / Messages 落点 |
+| `UPSTREAM_PROVIDER` | `auto` / `opencode` / `generic`，默认 `auto` |
+| `UPSTREAM_SEND_SESSION_HEADER` | `auto` / `1` / `0`，默认 `auto` |
+| `UPSTREAM_PROXY` | 上游代理 URL，`http://` 或 `socks5://` |
+| `UPSTREAM_PROXY_ENABLED` | `0` 可临时关掉代理，地址保留 |
+| `UPSTREAM_API_KEY`、`UPSTREAM_API_KEYS`、`UPSTREAM_KEY_MODE` | 通用 key 配置 |
+| `UPSTREAM_URL` | 上一版的完整 chat 地址别名，仍兼容；有 `UPSTREAM_BASE_URL` 时忽略 |
+| `OPENCODE_UPSTREAM`、`OPENCODE_UPSTREAM_MODELS` 等 `OPENCODE_*` | 老名，仍兼容；与通用名冲突时通用名优先 |
 
 至少配一个上游 key，否则 `/v1` 不可用 —— 客户端不能自带。
 
@@ -723,6 +839,7 @@ CI 在 Linux 和 Windows 上跑这些脚本。你也可以直接跑 —— 都�
 | `ci_money_format.py` | 定点格式化；付费请求不会显示成 `0` |
 | `ci_autostart.py` | 生成出来的 systemd unit / launchd plist / `.vbs` 格式正确 |
 | `ci_dotenv.py` | `.env` 的加载在 `proxy.py` 里，不只存在于 shell 脚本 |
+| `ci_upstream_proxy.py` | 通用上游配置、HTTP/SOCKS5 代理链路、会话头开关（内置假上游与假代理） |
 | `ci_gbk_stdout.py` | GBK 控制台下无法编码的输出不会让进程崩溃（仅 Windows） |
 
 `ci_e2e_cache.py` 会自己启动 mock 和代理，轮询健康接口而不是固定 sleep，结束时

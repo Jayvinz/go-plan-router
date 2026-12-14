@@ -49,7 +49,8 @@ jobs:
             scripts/ci_port_busy.py scripts/ci_money_format.py \
             scripts/ci_cache_diag.py scripts/ci_key_pool.py \
             scripts/ci_speed_metric.py scripts/ci_responses_protocol.py \
-            scripts/ci_messages_protocol.py scripts/ci_idle_restart.py
+            scripts/ci_messages_protocol.py scripts/ci_idle_restart.py \
+            scripts/ci_upstream_proxy.py
 
       # The Python 3.8 leg of the matrix is real, not decorative: PEP 585
       # annotations like `dict[str, int]` raise TypeError at definition time
@@ -219,6 +220,10 @@ jobs:
       - name: .env loading is self-contained
         shell: bash
         run: python scripts/ci_dotenv.py
+
+      - name: Upstream provider and network proxy
+        shell: bash
+        run: python scripts/ci_upstream_proxy.py
 
       - name: Unicode output on GBK console
         if: runner.os == 'Windows'

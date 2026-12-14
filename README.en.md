@@ -101,9 +101,14 @@ python3 proxy.py --port 45104 --log-file cache.log
 You should see (the console output is Chinese; the structure is the point):
 
 ```
-[proxy] 监听     http://127.0.0.1:45104   (v4 / sqlite)
+[proxy] 监听     http://127.0.0.1:45104   (v5 / sqlite)
 [proxy] 面板     http://127.0.0.1:45104/
 [proxy] 数据库   ./metrics.db
+[proxy] 会话     mode=conv max=1024
+[proxy] 提供商   opencode  会话头=发送
+[proxy] 上游     https://opencode.ai/inference/go/openai/v1/chat/completions
+[proxy] 上游代理 未配置
+[proxy] 上游key  n=1 mode=serial available=1
 [proxy] 缓存诊断 已开启 -> cache.log
 ```
 
@@ -278,9 +283,9 @@ curl http://127.0.0.1:45104/v1/responses \
 
 Session headers, key pool and accounting are identical to the chat endpoint (the
 dashboard row gets a `resp` marker), and `requests.protocol` records which
-protocol was used. The target defaults to the sibling path of
-`OPENCODE_UPSTREAM` — same host means a shared connection pool; override with
-`OPENCODE_UPSTREAM_RESPONSES=<url>`.
+protocol was used. The target is composed from `UPSTREAM_BASE_URL` using the
+provider's path template (`<base>/responses` for generic upstreams) — same host
+means a shared connection pool; override with `UPSTREAM_RESPONSES_URL=<url>`.
 
 ### The Anthropic Messages endpoint
 
@@ -306,10 +311,10 @@ hit rate use that sum — a measured cached request reports `input=13 /
 cache_read=5411`, i.e. a 99.8% hit rate; storing `input_tokens` as the prompt
 size would print 41623%.
 
-The target is derived from `OPENCODE_UPSTREAM`
-(`openai/v1/chat/completions` → `anthropic/v1/messages`; both the provider
-segment and the leaf change), overridable with `OPENCODE_UPSTREAM_MESSAGES`.
-Same host means a shared connection pool.
+The target is composed from `UPSTREAM_BASE_URL` using the provider's template:
+OpenCode's base is `.../inference/go` and yields `.../anthropic/v1/messages`;
+a generic base carries `/v1` and yields `<base>/messages`. Override with
+`UPSTREAM_MESSAGES_URL`. Same host means a shared connection pool.
 
 `POST /v1/messages/count_tokens` is forwarded too — Claude Code asks for the
 context size every turn. It produces no tokens and costs nothing, so it stays
@@ -380,6 +385,90 @@ Eviction is decided by the upstream (`402` / `429` / `401`) with doubling
 cooldowns, and state survives restarts —
 [full rules](docs/reference.en.md#upstream-api-keys).
 
+### Other upstream providers
+
+The project started with OpenCode Go, but it forwards three endpoint protocols
+verbatim: OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses
+(`/v1/responses`) and Anthropic Messages (`/v1/messages`). Bodies are never
+rewritten and protocols are never translated. Both styles can be mixed: give a
+base URL and the program composes all four endpoints, or write a full URL for a
+single protocol — **an explicit URL wins over composition**. New config uses
+the generic `UPSTREAM_*` names; the old `OPENCODE_*` variables still work. When
+both are set, the generic name wins.
+
+```bash
+UPSTREAM_BASE_URL=https://api.example.com/v1
+UPSTREAM_API_KEY=sk-xxx
+UPSTREAM_PROVIDER=auto          # auto / opencode / generic; default auto
+```
+
+Endpoint templates (include the version segment such as `/v1` in the base):
+
+| Endpoint | `provider=generic` | `provider=opencode` |
+|---|---|---|
+| chat | `<base>/chat/completions` | `<base>/openai/v1/chat/completions` |
+| responses | `<base>/responses` | `<base>/openai/v1/responses` |
+| messages | `<base>/messages` | `<base>/anthropic/v1/messages` |
+| models | `<base>/models` | `<base>/v1/models` |
+
+The default base is `https://opencode.ai/inference/go`, which composes exactly
+the same URLs as before. `auto` picks the OpenCode template when the host is
+`opencode.ai` or the path contains `/inference/go` (with or without a trailing
+slash), and the generic template
+otherwise. `UPSTREAM_CHAT_URL`, `UPSTREAM_RESPONSES_URL`,
+`UPSTREAM_MESSAGES_URL` and `UPSTREAM_MODELS_URL` each override one result;
+the others still come from the base. `UPSTREAM_CHAT_URL` also works alone,
+in which case the siblings follow the legacy derivation. Priority is
+**explicit `*_URL` > base composition**; for the same protocol, a generic name
+beats a legacy one.
+
+> `UPSTREAM_URL` is the previous name and is still accepted as a **full chat
+> URL** alias, as is `OPENCODE_UPSTREAM`; their paths are kept verbatim.
+> If `UPSTREAM_BASE_URL` accidentally contains a chat URL, the endpoint part is
+> stripped and the startup banner says so.
+
+**The session header follows the provider.** `x-opencode-session` names the
+upstream cache prefix, so OpenCode needs it. Generic services usually ignore
+it, but some reject unknown headers with a 400. `auto` (the default) sends it
+when the host is `opencode.ai` or the path contains `/inference/go`, and
+skips it otherwise. Override with `UPSTREAM_PROVIDER=opencode|generic` or
+`UPSTREAM_SEND_SESSION_HEADER=1|0`; the CLI equivalents are `--session-header`
+and `--no-session-header`.
+
+> A legacy setup that only sets `OPENCODE_UPSTREAM` to a self-hosted gateway
+> is still treated as OpenCode, so upgrading never silently drops the header.
+
+| Purpose | Generic name | Legacy name (still supported) |
+|---|---|---|
+| Main base URL | `UPSTREAM_BASE_URL` | — |
+| Chat full URL | `UPSTREAM_CHAT_URL` | `UPSTREAM_URL` (old alias) / `OPENCODE_UPSTREAM` |
+| Model catalog | `UPSTREAM_MODELS_URL` | `OPENCODE_UPSTREAM_MODELS` |
+| Responses / Messages | `UPSTREAM_RESPONSES_URL` / `UPSTREAM_MESSAGES_URL` | `OPENCODE_UPSTREAM_RESPONSES` / `OPENCODE_UPSTREAM_MESSAGES` |
+| Keys | `UPSTREAM_API_KEY` / `UPSTREAM_API_KEYS` | `OPENCODE_API_KEY` / `OPENCODE_API_KEYS` |
+| Key rotation | `UPSTREAM_KEY_MODE` | `OPENCODE_KEY_MODE` |
+
+### Upstream network proxy
+
+For upstreams only reachable through Clash or another proxy, set
+`UPSTREAM_PROXY`. It applies **only to upstream traffic** — the local listener
+and its health check are never proxied.
+
+```bash
+UPSTREAM_PROXY=http://127.0.0.1:7890        # or socks5://127.0.0.1:7890
+UPSTREAM_PROXY_ENABLED=1                    # set 0 to disable without deleting the URL
+```
+
+Both `http://` and `socks5://` are supported (with remote DNS resolution);
+credentials go in the URL as `http://user:pass@host:port`. Clash Verge's mixed
+port speaks both protocols, so either form works. Chat, Responses, Messages
+and the model-catalog sync all share this one configuration, and connection
+pooling still applies. Use `--upstream-proxy` to override on the command line
+and `--no-upstream-proxy` to turn it off temporarily.
+
+System `HTTP_PROXY` / `HTTPS_PROXY` are deliberately **not** inherited — that
+would route upstream traffic through whatever the host happens to be using.
+Set `UPSTREAM_PROXY` explicitly when you want a proxy.
+
 ---
 
 ## Troubleshooting
@@ -391,6 +480,8 @@ cooldowns, and state survives restarts —
 | every request `503`, mentions no key | pool is empty | set `OPENCODE_API_KEY` in `.env` |
 | `503`, per-key reasons | all keys cooling / exhausted / invalid | read the reason, wait or add a key |
 | cache hit rate stuck at 0% | volatile text at the start of the prompt | [cache notes](docs/reference.en.md#prompt-caching) |
+| generic upstream returns 400 about an unknown header | `x-opencode-session` is still being sent | set `UPSTREAM_PROVIDER=generic` |
+| upstream times out while local networking is fine | upstream needs a proxy | set `UPSTREAM_PROXY=http://127.0.0.1:7890` |
 | LAN client cannot connect | firewall prompt was declined | allow the port in the firewall |
 
 ---
@@ -403,6 +494,9 @@ cooldowns, and state survives restarts —
 - **[Protocol comparison](docs/protocols.en.md)** — where each of chat / responses /
   messages is forwarded, how usage maps, where the cache lives, and the upstream
   limits, on one page with measured numbers
+- **`python3 scripts/ci_upstream_proxy.py`** — offline check of generic upstream
+  config, HTTP/SOCKS5 proxying and the session-header switch (built-in fake
+  upstream and fake proxies, no quota spent)
 - **`python3 scripts/audit_cache_miss.py`** — why the cache missed: wasted
   tokens and spend by cause (reads `cache.log` and the metrics database)
 - **`python3 bench.py`** / **`bench_live.py`** — component and end-to-end
