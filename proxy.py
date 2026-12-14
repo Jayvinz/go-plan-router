@@ -6118,6 +6118,14 @@ class Handler(BaseHTTPRequestHandler):
             up_pool.release(conn, ok=_reusable(resp))
             conn = None
             err_txt = _extract_error(detail)
+            # 上游 4xx 的文案基本通用 ("check the request parameters"),
+            # 只看错误信息定位不到是哪个字段。补一行请求体形状 —— 只记
+            # 字段名与类型、不记内容, 用来区分"哪个字段的类型不对"。
+            # 5xx 是上游自己的问题, 打这个没有意义, 所以只对 4xx 打。
+            if 400 <= status < 500:
+                self._emit(
+                    f"[BODY] {rid} status={status} {_body_shape(body)}",
+                    level="warn")
             # 502/503/504 是"上游这台现在不行"的信号, 计入熔断。
             # 其余状态码 (含 401/402/403/429 这类 key 问题) 说明上游进程
             # 是活的、能回话 —— 重置连续失败计数, 否则一个 4xx 夹在几次
@@ -6312,6 +6320,48 @@ class Handler(BaseHTTPRequestHandler):
 
 
 # ================================================================ 解析
+
+def _body_shape(body: dict, max_msgs: int = 5, max_keys: int = 12) -> str:
+    """把请求体的"形状"压成一行: 顶层字段类型 + 每条消息的 role/content 类型。
+
+    为什么需要: 上游回 4xx 时给的是 "The request is invalid. Please check
+    the request parameters." 这种通用文案, 到底哪个字段不对完全看不出来。
+    实测下来最常见的两类是"数值字段被客户端写成字符串" (max_tokens="32")
+    和"content 不是字符串" (dict / list / 数字), 这一行足以定位。
+
+    只记字段名与类型、不记内容 —— 所以可以默认开着, 不会把 prompt 写进日志。
+    """
+    parts = []
+    for k, v in list(body.items())[:max_keys]:
+        parts.append("%s:%s" % (k, "null" if v is None else type(v).__name__))
+    if len(body) > max_keys:
+        parts.append("+%d" % (len(body) - max_keys))
+
+    shape = []
+    msgs = body.get("messages")
+    if isinstance(msgs, list):
+        for m in msgs[:max_msgs]:
+            if not isinstance(m, dict):
+                shape.append(type(m).__name__)
+                continue
+            c = m.get("content")
+            if isinstance(c, str):
+                ct = "str(%d)" % len(c)
+            elif isinstance(c, list):
+                ct = "list(%d)" % len(c)
+            elif c is None:
+                ct = "null"
+            else:
+                ct = type(c).__name__
+            shape.append("%s:%s%s" % (m.get("role"), ct,
+                                      "+tools" if m.get("tool_calls") else ""))
+        if len(msgs) > max_msgs:
+            shape.append("+%d" % (len(msgs) - max_msgs))
+    elif msgs is not None:
+        shape.append("not-a-list:%s" % type(msgs).__name__)
+
+    return "keys={%s} msgs=[%s]" % (", ".join(parts), ", ".join(shape))
+
 
 def _extract_error(detail: bytes) -> str:
     try:
