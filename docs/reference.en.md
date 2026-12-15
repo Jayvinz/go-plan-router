@@ -423,7 +423,7 @@ so in four lines:
 [proxy] !! 只想本机用 -> 改回 --host 127.0.0.1
 ```
 
-`scripts/autostart.py install --host 0.0.0.0` goes further and **refuses to
+`opencode-go-proxy autostart install --host 0.0.0.0` goes further and **refuses to
 install** unless `PROXY_ACCESS_KEYS` is in `.env` — it will not leave behind a
 service that only becomes exposed at the next logon.
 
@@ -528,8 +528,8 @@ What it does instead:
 |---|---|
 | `init` | first turn or prompt ≤ 1k tokens — a miss is expected physics, not a bug |
 | `ok` | cache reused |
-| `back` | conversation rewound / history truncated: this turn is a **complete prefix** of the previous one, just shorter. The absolute cached count necessarily drops, but the prefix is intact, so it is not a miss — `audit_cache_miss.py` counts it separately |
-| `compact` | client-side in-place compaction: the diverging message is a `compact-summary` block, so the history was replaced while the session id stayed the same. Bytes before the cut still hit (33.5k in both measured cases), the rest is recomputed. The content genuinely changed, so no key can help and it is not a bug — `audit_cache_miss.py` counts it separately |
+| `back` | conversation rewound / history truncated: this turn is a **complete prefix** of the previous one, just shorter. The absolute cached count necessarily drops, but the prefix is intact, so it is not a miss — `analyze-cache` counts it separately |
+| `compact` | client-side in-place compaction: the diverging message is a `compact-summary` block, so the history was replaced while the session id stayed the same. Bytes before the cut still hit (33.5k in both measured cases), the rest is recomputed. The content genuinely changed, so no key can help and it is not a bug — `analyze-cache` counts it separately |
 | `idle` | idle expiry: the previous turn was tens of minutes ago (30-minute threshold), content and key are unchanged, no message in the prefix was edited, and the upstream simply dropped the cache. The gap comes from the live in-memory baseline when there is one, otherwise from looking the previous turn up in the database — without this class the turn gets filed as "first turn" or "prefix broken", drowning the real problems. Shown as `闲 45m` on the dashboard, `空闲min` in the CSV; `audit_cache_miss.py` counts it separately |
 | `MISS!` | cache dropped or was broken — this is a real problem, with the culprit message |
 
@@ -726,18 +726,18 @@ to be.** On a real workload (48 requests, 1.14M prompt tokens) the upstream TTFT
 p50 was **1812 ms** while the proxy's own per-request overhead was **0.03 ms** —
 99.97% of its life is spent waiting on the network.
 
-The Go rewrite pushes that further (microseconds of CPU for the same work), but
-that is not why the rewrite happened. The reasons are engineering ones:
+The proxy's own overhead is in microseconds. The real cost is the shape of the
+thing, and that shape is a deliberate choice:
 
-| | Python version | Go version |
+| Dimension | What this version does | What it buys |
 |---|---|---|
-| Distribution | needs Python 3.8+ and a source tree | one executable |
-| Startup | ~120 ms interpreter + imports | ~15 ms |
-| Concurrency | threads + the GIL | goroutines; signature hashing no longer competes for one GIL |
-| Failure surface | runtime + site-packages | statically linked, no runtime |
-| Cross-platform artifacts | source tarballs | real binaries (see release) |
+| Distribution | one executable | no runtime to install, no virtualenv, no dependency conflicts |
+| Startup | ~15 ms | cheap enough to autostart and restart freely |
+| Concurrency | goroutines | signature hashing never blocks forwarding; concurrent requests don't queue |
+| Failure surface | statically linked, no runtime | won't break because something in the environment got upgraded |
+| Cross-platform artifacts | binaries for three platforms (see release) | download and run |
 
-The optimizations that actually mattered are the same in both:
+The optimizations that actually mattered are all here:
 
 | Problem | Fix |
 |---|---|
@@ -1195,10 +1195,9 @@ opencode-go-proxy-v1.2.3-darwin-arm64.tar.gz
 SHA256SUMS.txt
 ```
 
-This is the opposite of the Python version, which could only ship source
-packages (a binary needed PyInstaller, code signing and a per-platform build
-matrix). Here **the build artifact is the product**: `CGO_ENABLED=0`, SQLite
-implemented in pure Go, no runtime dependency. Each archive carries the binary,
+**The build artifact is the product**: `CGO_ENABLED=0`, SQLite implemented in
+pure Go, no runtime dependency — no extra packer, no signing chain, no
+per-platform build matrix. Each archive carries the binary,
 the README, `.env.example` and the start scripts.
 
 ---

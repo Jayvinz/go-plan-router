@@ -22,9 +22,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # 跟着 go.mod 走, 不写 `go-version: stable`。go.mod 声明的版本比 stable
+      # 新时, 运行器会靠 GOTOOLCHAIN 现场下载工具链 —— 每步多几十秒, 还会偶发
+      # 下载失败, 红叉和代码毫无关系。
       - uses: actions/setup-go@v5
         with:
-          go-version: stable
+          go-version-file: go.mod
           cache: true
 
       - name: gofmt
@@ -69,7 +72,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: stable
+          go-version-file: go.mod
           cache: true
 
       - name: Build

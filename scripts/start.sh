@@ -26,7 +26,7 @@ if [ ! -x "$BIN" ]; then
         go build -o opencode-go-proxy ./cmd/opencode-go-proxy
     else
         echo "错误: 找不到 $BIN, 也没有 go 可用" >&2
-        echo "      请先安装 Go 1.22+ 并执行:" >&2
+        echo "      请先安装 Go 1.26+ 并执行:" >&2
         echo "      go build -o opencode-go-proxy ./cmd/opencode-go-proxy" >&2
         exit 1
     fi

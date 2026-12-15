@@ -20,7 +20,7 @@ if exist "%PROXY_BIN%" goto run
 where go >nul 2>nul
 if errorlevel 1 (
     echo 错误: 找不到 %PROXY_BIN%
-    echo       请先安装 Go 1.22+ 并执行:
+    echo       请先安装 Go 1.26+ 并执行:
     echo       go build -o opencode-go-proxy.exe .\cmd\opencode-go-proxy
     pause
     exit /b 1

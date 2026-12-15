@@ -28,7 +28,7 @@ controls proxying for all of them.
 ## 2. What happens to the request body
 
 Except for the two items below, the body is forwarded byte for byte (the
-`scripts/ci_*_protocol.py` tests assert whole-body equality):
+tests in `internal/server/server_test.go` assert whole-body equality):
 
 - `session` / `session_id` is consumed as a session override and stripped (a
   proxy extension)
