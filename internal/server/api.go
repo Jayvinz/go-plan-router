@@ -117,6 +117,16 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 		model := r.URL.Query().Get("model")
 		status := r.URL.Query().Get("status")
 		keyID := r.URL.Query().Get("key")
+		// 只认 ok / err。别的值（比如有人想当然写成 status=200）必须报错 ——
+		// 静默忽略会让人拿到"没过滤的全量数据"却以为过滤器坏了，比报错难查得多。
+		switch status {
+		case "", "ok", "err":
+		default:
+			s.writeErr(w, 400,
+				"status 只接受 ok / err（留空表示不过滤），收到: "+status,
+				"invalid_request_error")
+			return
+		}
 		rows := s.store.Requests(limit, model, status, keyID, hours, offset)
 		total := s.store.CountRequests(model, status, keyID, hours)
 		s.writeJSON(w, 200, rows, map[string]string{"X-Total-Count": strconv.Itoa(total)})

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -97,6 +98,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.writeErr(w, 500, fmt.Sprintf("internal error: %v", rec), "server_error")
 		}
 	}()
+	// 早退路径（404 / 415 / 401）不读请求体，于是连接带着未读数据被关掉。
+	// 在 Windows 上那会发 RST 而不是 FIN，客户端有可能连响应都没收到就报
+	// ECONNRESET —— 表现成"代理没回话"，而 curl 手测却一切正常（谁先到谁赢
+	// 的竞态）。排空再走，成本是一次最多 1MB 的读。
+	defer func() { drainBody(r.Body) }()
+
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
 		s.handleGet(w, r)
@@ -105,6 +112,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		s.writeErr(w, 405, "method not allowed", "invalid_request_error")
 	}
+}
+
+// drainBody 丢弃请求体剩余内容。上限 1MB：真有人往错路径灌几百 MB 时，
+// 不值得为了让连接干净而复读到超时。
+func drainBody(body io.Reader) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 1<<20))
 }
 
 // ---- 鉴权 ----
