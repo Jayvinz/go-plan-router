@@ -525,6 +525,11 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 	tail := make([]byte, 0, 16384)
 	probe := make([]byte, 0, 4096)
 	seen := false
+	// 最后一个"有内容"的行到达的时刻。解码速度的分母用它，而不是请求结束的
+	// 时刻：结尾的 finish/[DONE] 帧、下游写阻塞、尾帧合并的 200ms 宽限都不该
+	// 算成"模型在吐字"。只到一个内容帧时首尾同刻，解码速度按不可测处理 ——
+	// 那种情况上游是把整段攒完一次下发，根本没有可测的吐字窗口。
+	lastContentMs := 0.0
 	writeErr := error(nil)
 	deliveredFinish := false
 
@@ -539,34 +544,52 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 		return upScan.feed(chunk)
 	}
 
+	// genMs 是"模型吐字"的实测窗口：首条内容行到末条内容行的间隔。
+	// 用结束时刻做终点会把尾帧合并的 200ms 宽限、下游写阻塞都算成生成时间，
+	// 而用总耗时减首字又会把 finish/[DONE] 的收尾算进去。只到一个内容帧时
+	// 返回 0：上游把整段攒完一次性下发，没有可测的吐字窗口。
+	genMs := func() float64 {
+		if ttft == nil || lastContentMs <= *ttft {
+			return 0
+		}
+		return lastContentMs - *ttft
+	}
+
 	streamErr := s.client.StreamCoalesced(resp.Body, s.opts.TimeoutIdle,
 		finishCoalesceGrace, classify, func(chunk []byte) error {
-			if !seen {
-				probe = append(probe, chunk...)
-				for {
-					idx := indexByte(probe, '\n')
-					if idx < 0 {
-						break
-					}
-					line := probe[:idx]
-					probe = probe[idx+1:]
-					if usage.SSEHasContent(line, proto) {
-						v := msSince(t0)
-						ttft = &v
-						seen = true
-						break
-					}
+			// 每一块都切行判定"有没有内容"，而不是只在第一块算一次：
+			// 首字要第一条有内容的行，末字要最后一条，两者之间的间隔才是
+			// 模型真正在吐字的那段时间。
+			probe = append(probe, chunk...)
+			for {
+				idx := indexByte(probe, '\n')
+				if idx < 0 {
+					break
 				}
-				// 有些实现一整个响应就是一行（没有换行）：超大探针就认定已开始，
-				// 免得为了等换行把 TTFT 算到流结束。
-				if !seen && len(probe) > (1<<20) {
-					v := msSince(t0)
-					ttft = &v
+				line := probe[:idx]
+				probe = probe[idx+1:]
+				if usage.SSEHasContent(line, proto) {
+					now := msSince(t0)
+					if ttft == nil {
+						v := now
+						ttft = &v
+					}
+					lastContentMs = now
 					seen = true
 				}
-				if seen {
-					probe = probe[:0]
+			}
+			// 有些实现一整个响应就是一行（没有换行）：超大未闭合行就认定已开始，
+			// 免得为了等换行把 TTFT 算到流结束；同时清掉缓冲免得无上限增长。
+			// 不清 probe 的正常分支是有意的：一行 JSON 可能跨块到达，半行开头没有
+			// "data:"，下一块续上时若不保留前半段就会被判成"没内容"。
+			if len(probe) > (1 << 20) {
+				if !seen {
+					v := msSince(t0)
+					ttft = &v
+					lastContentMs = v
+					seen = true
 				}
+				probe = probe[:0]
 			}
 			if _, err := w.Write(chunk); err != nil {
 				writeErr = err
@@ -594,13 +617,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 		// 若仍记 499，成功率被污染且 usage/tokens 会丢成 0。
 		if deliveredFinish {
 			endMs := msSince(t0)
-			gen := endMs
-			if ttft != nil {
-				gen = endMs - *ttft
-			}
-			if gen < 0 {
-				gen = 0
-			}
+			gen := genMs()
 			u := usage.ScanUsage(tail, proto)
 			s.store.Finish(rowid, store.FinishArgs{Status: resp.Status,
 				DurationMs: endMs, TTFTms: ttft, GenMs: &gen, Usage: u, KeyID: acq.Kid})
@@ -641,16 +658,10 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 	}
 
 	endMs := msSince(t0)
-	// 流式: 纯生成耗时 = 总耗时 - 首字耗时，这才是解码速度的真实分母。
+	// 流式: 解码速度的分母是"首条内容行到末条内容行"的实测窗口（见 genMs）。
 	// 不钳位: 除以 0 的风险已经在 Finish 里按 minGenMsForTPS 处理，如实记录
 	// 让 0.4ms 在数据里就长得像 0.4ms。
-	gen := endMs
-	if ttft != nil {
-		gen = endMs - *ttft
-	}
-	if gen < 0 {
-		gen = 0
-	}
+	gen := genMs()
 	u := usage.ScanUsage(tail, proto)
 	s.store.Finish(rowid, store.FinishArgs{Status: resp.Status,
 		DurationMs: endMs, TTFTms: ttft, GenMs: &gen, Usage: u, KeyID: acq.Kid})

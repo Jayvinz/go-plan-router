@@ -6,6 +6,7 @@ import (
 
 	"github.com/Jayvinz/simple-llm-router/internal/cachediag"
 	"github.com/Jayvinz/simple-llm-router/internal/logx"
+	"github.com/Jayvinz/simple-llm-router/internal/store"
 	"github.com/Jayvinz/simple-llm-router/internal/usage"
 )
 
@@ -132,21 +133,28 @@ func (s *Server) logTiming(rid string, u usage.Usage, ttft *float64,
 	}
 	gen := durMs
 	approx := "~"
-	if t.genMs != nil && *t.genMs > 0 {
+	// genMs 由转发层给：nil 表示没测（例如非流式按总耗时近似），而 0 表示
+	// "只到一个内容帧" —— 上游把整段攒完一次下发，没有可测的吐字窗口。
+	// 这两种都不能回退成 total：那样算出来的就是端到端速度，冒充解码速度。
+	if t.genMs != nil {
 		gen = *t.genMs
 		approx = ""
 	}
 	tps := 0.0
-	if gen > 0 && u.OutputTokens > 0 {
+	if gen >= 6 && u.OutputTokens > 0 {
 		tps = float64(u.OutputTokens) / (gen / 1000.0)
 	}
 	ttftMs := -1.0
 	if ttft != nil {
 		ttftMs = *ttft
 	}
+	dec := fmt.Sprintf("decode=%s%.1ftok/s", approx, tps)
+	if gen < 6 || tps > store.MaxDecodeTPS {
+		dec = "decode=n/a(未逐步下发)"
+	}
 	s.log.Emit(fmt.Sprintf("[TIME] %s prep=%.1f acq=%.1f hdr=%.1f ttft=%.1f "+
-		"gen=%.1f total=%.1fms | in=%d cached=%d out=%d decode=%s%.1ftok/s",
+		"gen=%.1f total=%.1fms | in=%d cached=%d out=%d %s",
 		rid, t.prepMs, t.acqMs, t.hdrMs, ttftMs, gen, durMs,
-		u.PromptTokens, u.CachedTokens, u.OutputTokens, approx, tps),
+		u.PromptTokens, u.CachedTokens, u.OutputTokens, dec),
 		logx.LevelDebug)
 }

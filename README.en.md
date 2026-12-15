@@ -238,6 +238,12 @@ Two throughput figures are shown side by side and never mixed:
 | **decode t/s** | output ÷ generation time | model's token emission rate, excluding first-token wait |
 | **end-to-end t/s** | output ÷ total time | what you actually waited for |
 
+Generation time spans the first content-bearing SSE line to the last one — it excludes
+first-token wait, the trailing `finish_reason`/`[DONE]`, and time spent blocked writing
+to a slow client. When upstream buffers the whole answer and delivers it in one burst
+(common for short replies), there is no emission window to measure: the decode column
+shows `—` with a hover hint, while end-to-end is still reported.
+
 ---
 
 ## Configuration highlights

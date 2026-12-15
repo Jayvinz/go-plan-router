@@ -141,6 +141,16 @@ CREATE TABLE IF NOT EXISTS models (
 // 属测量盲区，宁可不报，也不要报一个假数。
 const minGenMsForTPS = 6.0
 
+// MaxDecodeTPS 是"可信解码速度"的上限，超过它就不再记录 speed_tps。
+//
+// 为什么需要这道闸：short 回复常被上游攒到最后一次性下发，首字到末字只有
+// 150~400ms 却吐了上百 token，算出 500~900 t/s；短到极致（54 token / 23ms）
+// 甚至算出 2354 t/s。而同一网关同一模型的长回复稳定在 180~200 t/s —— 500
+// 相当于每 token 2ms，任何真实模型单流都做不到。超过就意味着分母只是"下发
+// 时长"而不是"吐字时长"，这个数不是解码速度，宁可不存。
+// 面板的 TPS_MAX 与聚合 SQL 里的 500 必须和这里保持一致。
+const MaxDecodeTPS = 500.0
+
 // SID_WINDOW_DAYS 是"首轮"判定的取数窗口。只认最近这么多天出现过的会话：
 // 标签只对活跃会话有意义，而 requests 表是只增不减的（实测 ~4200 行/天），
 // 全量 DISTINCT 会让启动耗时和内存随时间线性上涨。
@@ -526,8 +536,13 @@ func (s *Store) Finish(rowid int64, a FinishArgs) {
 			gen = *a.GenMs
 		}
 		if gen >= minGenMsForTPS {
-			sets = append(sets, "speed_tps=?")
-			vals = append(vals, float64(a.Usage.OutputTokens)/(gen/1000.0))
+			tps := float64(a.Usage.OutputTokens) / (gen / 1000.0)
+			// 超过物理上限的"解码速度"只说明上游一次性下发，不是模型吐字速度，
+			// 存下来只会污染平均值，留空由面板显示 —。
+			if tps <= MaxDecodeTPS {
+				sets = append(sets, "speed_tps=?")
+				vals = append(vals, tps)
+			}
 		}
 	}
 	vals = append(vals, rowid)

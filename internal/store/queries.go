@@ -206,14 +206,17 @@ func (s *Store) Summary(hours float64, model string) Summary {
 		  / NULLIF(SUM(CASE WHEN status BETWEEN 200 AND 299 AND output_tokens > 0
 		                     AND duration_ms >= 6 THEN duration_ms ELSE 0 END) / 1000.0, 0) tps_e2e,
 		-- 解码吞吐: 输出 token / (总耗时 - 首字), 反映模型吐字能力。
+		-- 500 (store.MaxDecodeTPS) 是可信上限: 超过它的行是上游一次性下发攒出来的
+		-- "下发时长速度", 不是模型吐字速度, 存的时候就没写 speed_tps; 老库里的
+		-- 这种值也在这里一起滤掉, 否则平均值会被几百上千 t/s 的样本拉高。
 		SUM(CASE WHEN status BETWEEN 200 AND 299 AND gen_ms >= 6
-		          AND speed_tps IS NOT NULL AND speed_tps < 5000
+		          AND speed_tps IS NOT NULL AND speed_tps <= 500
 		         THEN output_tokens ELSE 0 END)
 		  / NULLIF(SUM(CASE WHEN status BETWEEN 200 AND 299 AND gen_ms >= 6
-		                     AND speed_tps IS NOT NULL AND speed_tps < 5000
+		                     AND speed_tps IS NOT NULL AND speed_tps <= 500
 		                    THEN gen_ms ELSE 0 END) / 1000.0, 0) tps_dec,
 		AVG(CASE WHEN status BETWEEN 200 AND 299 AND speed_tps IS NOT NULL
-		         AND speed_tps < 5000 THEN speed_tps END) tps_avg,
+		         AND speed_tps <= 500 THEN speed_tps END) tps_avg,
 		SUM(CASE WHEN status BETWEEN 200 AND 299 AND stream=1 THEN 1 ELSE 0 END) streams,
 		SUM(CASE WHEN status BETWEEN 200 AND 299 THEN cost_usd ELSE 0 END) cost,
 		SUM(CASE WHEN status BETWEEN 200 AND 299 THEN list_cost_usd ELSE 0 END) list_cost,
@@ -291,28 +294,36 @@ type BreakdownRow struct {
 }
 
 // Breakdown 按模型聚合。
+//
+// token / 命中率 / 速度只统计 2xx: 请求数与成功率是全量口径(要能看出失败),
+// 但把失败行的 token 也算进模型分母, 会让命中率与速度无缘无故变低 —— 与
+// Summary 的口径必须一致, 否则同一段时间两处数字对不上。
 func (s *Store) Breakdown(hours float64) []BreakdownRow {
 	since := float64(time.Now().UnixNano())/1e9 - hours*3600
 	rows, err := s.r.Query(`SELECT model,
 		COUNT(*) total,
 		SUM(CASE WHEN status BETWEEN 200 AND 299 THEN 1 ELSE 0 END) ok,
-		SUM(prompt_tokens) prompt,
-		SUM(cached_tokens) cached,
-		SUM(output_tokens) output,
-		SUM(image_count) images,
-		AVG(ttft_ms) ttft,
-		AVG(duration_ms) dur,
-		SUM(CASE WHEN output_tokens > 0 AND duration_ms >= 6
+		SUM(CASE WHEN status BETWEEN 200 AND 299 THEN prompt_tokens ELSE 0 END) prompt,
+		SUM(CASE WHEN status BETWEEN 200 AND 299 THEN cached_tokens ELSE 0 END) cached,
+		SUM(CASE WHEN status BETWEEN 200 AND 299 THEN output_tokens ELSE 0 END) output,
+		SUM(CASE WHEN status BETWEEN 200 AND 299 THEN image_count ELSE 0 END) images,
+		AVG(CASE WHEN status BETWEEN 200 AND 299 THEN ttft_ms END) ttft,
+		AVG(CASE WHEN status BETWEEN 200 AND 299 THEN duration_ms END) dur,
+		SUM(CASE WHEN status BETWEEN 200 AND 299 AND output_tokens > 0
+		          AND duration_ms >= 6 THEN output_tokens ELSE 0 END) / NULLIF(
+		  SUM(CASE WHEN status BETWEEN 200 AND 299 AND output_tokens > 0
+		           AND duration_ms >= 6 THEN duration_ms ELSE 0 END) / 1000.0, 0) tps_e2e,
+		SUM(CASE WHEN status BETWEEN 200 AND 299 AND gen_ms >= 6
+		          AND speed_tps IS NOT NULL AND speed_tps <= 500
 		         THEN output_tokens ELSE 0 END) / NULLIF(
-		  SUM(CASE WHEN output_tokens > 0 AND duration_ms >= 6
-		           THEN duration_ms ELSE 0 END) / 1000.0, 0) tps_e2e,
-		SUM(CASE WHEN gen_ms >= 6 AND speed_tps IS NOT NULL AND speed_tps < 5000
-		         THEN output_tokens ELSE 0 END) / NULLIF(
-		  SUM(CASE WHEN gen_ms >= 6 AND speed_tps IS NOT NULL AND speed_tps < 5000
-		           THEN gen_ms ELSE 0 END) / 1000.0, 0) tps_dec,
-		AVG(CASE WHEN speed_tps < 5000 THEN speed_tps END) tps_avg,
-		SUM(cost_usd) cost, SUM(list_cost_usd) list_cost,
-		SUM(allowance_usd) allowance
+		  SUM(CASE WHEN status BETWEEN 200 AND 299 AND gen_ms >= 6
+		           AND speed_tps IS NOT NULL AND speed_tps <= 500
+		          THEN gen_ms ELSE 0 END) / 1000.0, 0) tps_dec,
+		AVG(CASE WHEN status BETWEEN 200 AND 299 AND speed_tps <= 500
+		         THEN speed_tps END) tps_avg,
+		SUM(CASE WHEN status BETWEEN 200 AND 299 THEN cost_usd ELSE 0 END) cost,
+		SUM(CASE WHEN status BETWEEN 200 AND 299 THEN list_cost_usd ELSE 0 END) list_cost,
+		SUM(CASE WHEN status BETWEEN 200 AND 299 THEN allowance_usd ELSE 0 END) allowance
 		FROM requests WHERE ts >= ? GROUP BY model ORDER BY total DESC`, since)
 	if err != nil {
 		return []BreakdownRow{}
