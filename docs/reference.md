@@ -113,7 +113,7 @@ label 就是面板上显示的名字，只能是 1–32 个字母、数字、`_`
 也可以在命令行上给，可重复：
 
 ```bash
-opencode-go-proxy --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
+llm-passthrough --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
                   --api-keys spare=oc_sk_cccc
 ```
 
@@ -248,8 +248,8 @@ opencode-go-proxy --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
 两者都可以配置，命令行 > 环境变量 > 默认值：
 
 ```bash
-opencode-go-proxy --port 45104 --host 127.0.0.1     # 命令行
-PORT=45104 HOST=127.0.0.1 opencode-go-proxy         # 环境变量（.env 里也行）
+llm-passthrough --port 45104 --host 127.0.0.1     # 命令行
+PORT=45104 HOST=127.0.0.1 llm-passthrough         # 环境变量（.env 里也行）
 ```
 
 | `--host` | 谁能访问 | 说明 |
@@ -269,7 +269,7 @@ PORT=45104 HOST=127.0.0.1 opencode-go-proxy         # 环境变量（.env 里也
 ```
 [proxy] 监听     http://192.168.5.13:45104   (v6.0.0 / sqlite)
 [proxy] 绑定     0.0.0.0:45104 (对外可访问)
-[proxy] 实例     work · /home/me/opencode-go-proxy
+[proxy] 实例     work · /home/me/llm-passthrough
 ```
 
 ### 多实例：一个目录一个实例
@@ -295,13 +295,13 @@ PORT=45104 HOST=127.0.0.1 opencode-go-proxy         # 环境变量（.env 里也
 
 ```bash
 # 实例 A：接正式账号，端口 45104
-cd ~/svc/opencode-proxy && opencode-go-proxy --name prod
+cd ~/svc/opencode-proxy && llm-passthrough --name prod
 
 # 实例 B：另一个目录、另一套 key、另一个端口
-cd ~/svc/opencode-proxy-test && opencode-go-proxy --name test --port 45204
+cd ~/svc/opencode-proxy-test && llm-passthrough --name test --port 45204
 
 # 也可以显式指定目录，不必 cd
-opencode-go-proxy --dir ~/svc/opencode-proxy-test --port 45204
+llm-passthrough --dir ~/svc/opencode-proxy-test --port 45204
 ```
 
 两个实例在面板上不会认错：`/health` 的 `instance` 字段、`/api/summary` 的
@@ -317,8 +317,8 @@ opencode-go-proxy --dir ~/svc/opencode-proxy-test --port 45204
 端口被占用时默认是失败退出（并报出占用者）。想让它自己找：
 
 ```bash
-opencode-go-proxy --auto-port                    # 从 --port 起向上找
-opencode-go-proxy --auto-port --auto-port-span 50
+llm-passthrough --auto-port                    # 从 --port 起向上找
+llm-passthrough --auto-port --auto-port-span 50
 ```
 
 实际使用的端口会写进 `.instance.json`，横幅上也会打印
@@ -334,9 +334,9 @@ opencode-go-proxy --auto-port --auto-port-span 50
 127.0.0.1 以外（`--host 0.0.0.0`）时必须打开这一层：
 
 ```bash
-opencode-go-proxy --access-key my-secret-token
+llm-passthrough --access-key my-secret-token
 # 等价地：
-PROXY_ACCESS_KEYS=my-secret-token opencode-go-proxy
+PROXY_ACCESS_KEYS=my-secret-token llm-passthrough
 ```
 
 之后每个客户端都必须带 `Authorization: Bearer my-secret-token`。支持多个
@@ -379,7 +379,7 @@ PROXY_ACCESS_KEYS=my-secret-token opencode-go-proxy
 [proxy] !! 只想本机用 -> 改回 --host 127.0.0.1
 ```
 
-`opencode-go-proxy autostart install --host 0.0.0.0` 比这更严格：`.env` 里没有
+`llm-passthrough autostart install --host 0.0.0.0` 比这更严格：`.env` 里没有
 `PROXY_ACCESS_KEYS` 时它**直接拒绝安装**，不会留一个「下次登录才暴露」的隐患。
 
 > 防火墙另说。Windows 首次监听新端口会弹「是否允许访问网络」，不点允许则只有
@@ -492,7 +492,7 @@ curl http://127.0.0.1:45104/api/callers?hours=24
 排查「慢在哪一段」时切到 **debug**：
 
 ```bash
-opencode-go-proxy --log-mode debug --log-file app.log
+llm-passthrough --log-mode debug --log-file app.log
 ```
 
 ```
@@ -534,7 +534,7 @@ opencode-go-proxy --log-mode debug --log-file app.log
 ### 轮转
 
 ```bash
-opencode-go-proxy --log-file app.log --log-max-mb 8 --log-backups 3
+llm-passthrough --log-file app.log --log-max-mb 8 --log-backups 3
 ```
 
 达到 `8MB` 时 `app.log` → `app.log.1`，旧的 `.1` → `.2`，超出的最旧一份删除，
@@ -550,7 +550,7 @@ opencode-go-proxy --log-file app.log --log-max-mb 8 --log-backups 3
 ### 离线报告
 
 ```bash
-opencode-go-proxy analyze-cache --hours 24
+llm-passthrough analyze-cache --hours 24
 ```
 
 ```
@@ -617,10 +617,10 @@ grep 'MISS!' cache.log | tail -20
 [proxy]   实例目录 /home/me/svc/opencode-proxy
 [proxy]   数据库   /home/me/svc/opencode-proxy/metrics.db
 [proxy]   PID      28820
-[proxy]   进程     opencode-go-proxy
-[proxy]   路径     /home/me/bin/opencode-go-proxy
+[proxy]   进程     llm-passthrough
+[proxy]   路径     /home/me/bin/llm-passthrough
 [proxy]   启动于   2026-12-10 21:25:11
-[proxy]   命令行   opencode-go-proxy --dir /home/me/svc/opencode-proxy --port 45104
+[proxy]   命令行   llm-passthrough --dir /home/me/svc/opencode-proxy --port 45104
 [proxy]   结束它   kill -9 28820
 [proxy] 处理: 先结束上面那个实例再启动; 或在另一个目录用另一个端口起一个新实例
 ```
@@ -682,8 +682,8 @@ go test -bench . ./...            # 全部
 额度：
 
 ```bash
-opencode-go-proxy mock --addr 127.0.0.1:45999 &
-opencode-go-proxy --dir ./bench --port 45104 --no-sync &
+llm-passthrough mock --addr 127.0.0.1:45999 &
+llm-passthrough --dir ./bench --port 45104 --no-sync &
 hey -n 200 -c 20 -m POST -T application/json \
   -d '{"model":"m","messages":[{"role":"user","content":"hi"}]}' \
   http://127.0.0.1:45104/v1/chat/completions
@@ -909,11 +909,11 @@ closed --连续 N 次失败--> open --冷却 M 秒--> half_open --探测成功--
 ## 命令行与环境变量
 
 ```
-opencode-go-proxy [选项]
-opencode-go-proxy autostart install|status|uninstall [选项]
-opencode-go-proxy analyze-cache [--hours N] [--csv out.csv]
-opencode-go-proxy mock [--addr 127.0.0.1:45999]
-opencode-go-proxy version
+llm-passthrough [选项]
+llm-passthrough autostart install|status|uninstall [选项]
+llm-passthrough analyze-cache [--hours N] [--csv out.csv]
+llm-passthrough mock [--addr 127.0.0.1:45999]
+llm-passthrough version
 
   --dir PATH            实例目录 (.env / metrics.db / .instance.json)
                                                   (默认当前目录, 环境变量 PROXY_DIR)
@@ -1009,17 +1009,17 @@ Go 的 `flag` 包同时接受 `-port` 和 `--port`，两种写法都对。
 
 ```bash
 # 起假上游（缓存命中 900、输出 7 个 token）
-opencode-go-proxy mock --addr 127.0.0.1:45999
+llm-passthrough mock --addr 127.0.0.1:45999
 
 # 模拟慢首字 / 慢吐字 / 上游整体 503
-opencode-go-proxy mock --ttft-delay 2s
-opencode-go-proxy mock --chunk-delay 300ms
-opencode-go-proxy mock --status 503
+llm-passthrough mock --ttft-delay 2s
+llm-passthrough mock --chunk-delay 300ms
+llm-passthrough mock --status 503
 
 # 把代理指向它（不花额度）
 UPSTREAM_BASE_URL=http://127.0.0.1:45999/v1 \
 UPSTREAM_PROVIDER=generic UPSTREAM_API_KEY=dummy \
-opencode-go-proxy --dir ./dev --port 8792 --no-sync --log-file dev.log
+llm-passthrough --dir ./dev --port 8792 --no-sync --log-file dev.log
 ```
 
 假上游还会记录收到的每一个请求（路径 / 模型 / 是否流式 / Authorization /
@@ -1086,11 +1086,11 @@ gofmt -l .                    # 应为空
 再把**编译好的二进制**挂到 GitHub Release：
 
 ```
-opencode-go-proxy-v1.2.3-windows-amd64.zip
-opencode-go-proxy-v1.2.3-linux-amd64.tar.gz
-opencode-go-proxy-v1.2.3-linux-arm64.tar.gz
-opencode-go-proxy-v1.2.3-darwin-amd64.tar.gz
-opencode-go-proxy-v1.2.3-darwin-arm64.tar.gz
+llm-passthrough-v1.2.3-windows-amd64.zip
+llm-passthrough-v1.2.3-linux-amd64.tar.gz
+llm-passthrough-v1.2.3-linux-arm64.tar.gz
+llm-passthrough-v1.2.3-darwin-amd64.tar.gz
+llm-passthrough-v1.2.3-darwin-arm64.tar.gz
 SHA256SUMS.txt
 ```
 

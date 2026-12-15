@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Jayvinz/opencode-go-proxy/internal/session"
-	"github.com/Jayvinz/opencode-go-proxy/internal/usage"
+	"github.com/Jayvinz/llm-passthrough/internal/session"
+	"github.com/Jayvinz/llm-passthrough/internal/usage"
 )
 
 // PrevRecord 是库里上一轮的记录（给“丢基线后回查”用）。

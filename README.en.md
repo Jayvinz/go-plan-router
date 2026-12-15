@@ -1,18 +1,22 @@
-# opencode-go-proxy
+# llm-passthrough
 
 [简体中文](README.md) · **English**
 
-Forwards OpenCode Go's three protocols verbatim — OpenAI chat, OpenAI Responses,
-Anthropic Messages, each to its own native endpoint, with no protocol
-translation — adds the `x-opencode-session` header that client forms have no
-field for, and ships a local dashboard for tokens, cost, latency and prompt-cache
-hit rate.
+A local three-protocol passthrough: OpenAI chat, OpenAI Responses and Anthropic
+Messages are forwarded **verbatim** to their own native upstream endpoints — no
+protocol translation, no body rewriting — adding only the headers a client form
+has no field for. Ships a local dashboard for tokens, latency and prompt-cache hit
+rate with miss attribution.
+
+Works against any OpenAI / Anthropic compatible upstream. OpenCode Go is one
+built-in preset (it gets `x-opencode-session` automatically; other upstreams are
+never sent that header).
 
 **Single Go binary · zero runtime dependencies · one directory per instance**
 
 ```
 your client ──▶ /v1/chat/completions ─┐
-            ──▶ /v1/responses        ─┼──▶ opencode.ai
+            ──▶ /v1/responses        ─┼──▶ upstream (OpenCode Go or any compatible gateway)
             ──▶ /v1/messages         ─┘
                         │
                         ├─ dashboard  http://127.0.0.1:45104/
@@ -60,16 +64,16 @@ automatically since `GOTOOLCHAIN=auto` is the default). No cgo — SQLite is a
 pure-Go implementation — so cross-compiling is one flag:
 
 ```bash
-git clone https://github.com/Jayvinz/opencode-go-proxy.git
-cd opencode-go-proxy
+git clone https://github.com/Jayvinz/llm-passthrough.git
+cd llm-passthrough
 
-go build -o opencode-go-proxy ./cmd/opencode-go-proxy
+go build -o llm-passthrough ./cmd/llm-passthrough
 # or
-go install ./cmd/opencode-go-proxy
+go install ./cmd/llm-passthrough
 ```
 
 Prebuilt single files (Windows / Linux / macOS, amd64 and arm64) are on the
-[releases page](https://github.com/Jayvinz/opencode-go-proxy/releases).
+[releases page](https://github.com/Jayvinz/llm-passthrough/releases).
 
 ### 2. Get an API key
 
@@ -96,7 +100,7 @@ same way.
 ### 4. Run
 
 ```bash
-./opencode-go-proxy            # the current directory is the instance
+./llm-passthrough            # the current directory is the instance
 ```
 
 ```
@@ -130,9 +134,9 @@ travels through the client.
 ### 6. Optional: start at boot
 
 ```bash
-./opencode-go-proxy autostart install     # registers current dir + port
-./opencode-go-proxy autostart status
-./opencode-go-proxy autostart uninstall
+./llm-passthrough autostart install     # registers current dir + port
+./llm-passthrough autostart status
+./llm-passthrough autostart uninstall
 ```
 
 No admin rights: a systemd user unit on Linux, a launchd agent on macOS, a `.vbs`
@@ -150,9 +154,9 @@ port.
 
 ```bash
 # production account
-cd ~/svc/opencode-proxy      && ./opencode-go-proxy --name prod
+cd ~/svc/opencode-proxy      && ./llm-passthrough --name prod
 # second account / staging
-cd ~/svc/opencode-proxy-test && ./opencode-go-proxy --name test --port 45204
+cd ~/svc/opencode-proxy-test && ./llm-passthrough --name test --port 45204
 ```
 
 | Concern | How it is handled |
@@ -164,7 +168,7 @@ cd ~/svc/opencode-proxy-test && ./opencode-go-proxy --name test --port 45204
 | Accidental second instance in one dir | start-up reads `.instance.json` and refuses (exit 1) |
 
 ```bash
-./opencode-go-proxy --dir ~/svc/opencode-proxy-test --port 45204
+./llm-passthrough --dir ~/svc/opencode-proxy-test --port 45204
 ```
 
 > The directory defaults to the **current working directory**, not the binary's
@@ -231,8 +235,8 @@ Two throughput figures are shown side by side and never mixed:
 Flags > environment > `.env` > defaults:
 
 ```bash
-./opencode-go-proxy --port 45104 --host 127.0.0.1
-PORT=45104 HOST=127.0.0.1 ./opencode-go-proxy
+./llm-passthrough --port 45104 --host 127.0.0.1
+PORT=45104 HOST=127.0.0.1 ./llm-passthrough
 ```
 
 Default port **45104** is deliberately obscure — `8000` / `8080` / `3000` are
@@ -245,7 +249,7 @@ Every request spends **your** quota, so anyone who can reach the port is spendin
 your money. Before binding beyond `127.0.0.1`:
 
 ```bash
-./opencode-go-proxy --access-key my-secret-token
+./llm-passthrough --access-key my-secret-token
 ```
 
 Clients must then send `Authorization: Bearer my-secret-token`. Everything except
@@ -350,9 +354,9 @@ per-stage timeout counts and breaker state.
   performance numbers, testing
 - **[Protocol comparison](docs/protocols.en.md)** — endpoints, usage-field
   mapping, cache ownership per protocol, upstream quirks (measured numbers)
-- **`opencode-go-proxy analyze-cache --hours 24`** — cache-miss attribution from
+- **`llm-passthrough analyze-cache --hours 24`** — cache-miss attribution from
   the metrics database
-- **`opencode-go-proxy mock`** — fake upstream for development and load testing,
+- **`llm-passthrough mock`** — fake upstream for development and load testing,
   costs nothing
 - **`go test ./...`** — full suite including end-to-end (builds the real binary,
   runs two instances from two directories on two ports);

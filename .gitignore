@@ -19,8 +19,8 @@ metrics.db*
 .instance.json.tmp
 
 # ---- 构建产物 ----
-/opencode-go-proxy
-/opencode-go-proxy.exe
+/llm-passthrough
+/llm-passthrough.exe
 /ogp
 /ogp.exe
 /ogp~

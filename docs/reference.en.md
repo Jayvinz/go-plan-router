@@ -125,7 +125,7 @@ label, what follows is long enough to be a key, and does not itself start with
 Or on the command line, repeatable:
 
 ```bash
-opencode-go-proxy --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
+llm-passthrough --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
                  --api-keys spare=oc_sk_cccc
 ```
 
@@ -277,8 +277,8 @@ investigated as a bug.
 Both are configurable. Precedence is command line > environment > default:
 
 ```bash
-opencode-go-proxy --port 45104 --host 127.0.0.1     # flags
-PORT=45104 HOST=127.0.0.1 opencode-go-proxy         # environment (or .env)
+llm-passthrough --port 45104 --host 127.0.0.1     # flags
+PORT=45104 HOST=127.0.0.1 llm-passthrough         # environment (or .env)
 ```
 
 | `--host` | Who can reach it | When to use |
@@ -301,7 +301,7 @@ so you can copy it straight into a client:
 ```
 [proxy] 监听     http://192.168.5.13:45104   (v6.0.0 / sqlite)
 [proxy] 绑定     0.0.0.0:45104 (对外可访问)
-[proxy] 实例     work · /home/me/opencode-go-proxy
+[proxy] 实例     work · /home/me/llm-passthrough
 ```
 
 ### Multiple instances: one directory each
@@ -329,13 +329,13 @@ which pid and port. `--force` overrides when you really do want a shared databas
 
 ```bash
 # instance A: production account, port 45104
-cd ~/svc/opencode-proxy && opencode-go-proxy --name prod
+cd ~/svc/opencode-proxy && llm-passthrough --name prod
 
 # instance B: another directory, another key set, another port
-cd ~/svc/opencode-proxy-test && opencode-go-proxy --name test --port 45204
+cd ~/svc/opencode-proxy-test && llm-passthrough --name test --port 45204
 
 # or point at a directory without cd-ing
-opencode-go-proxy --dir ~/svc/opencode-proxy-test --port 45204
+llm-passthrough --dir ~/svc/opencode-proxy-test --port 45204
 ```
 
 Dashboards cannot be confused: `/health` carries an `instance` object,
@@ -354,8 +354,8 @@ A busy port is a hard failure by default (with an owner report). To let it walk
 upward instead:
 
 ```bash
-opencode-go-proxy --auto-port                    # from --port upward
-opencode-go-proxy --auto-port --auto-port-span 50
+llm-passthrough --auto-port                    # from --port upward
+llm-passthrough --auto-port --auto-port-span 50
 ```
 
 The actual port is written to `.instance.json` and printed in the banner
@@ -374,9 +374,9 @@ spending it. If the proxy listens on anything other than localhost
 (`--host 0.0.0.0`), turn on the gate:
 
 ```bash
-opencode-go-proxy --access-key my-secret-token
+llm-passthrough --access-key my-secret-token
 # or, equivalently:
-PROXY_ACCESS_KEYS=my-secret-token opencode-go-proxy
+PROXY_ACCESS_KEYS=my-secret-token llm-passthrough
 ```
 
 Now every client must send `Authorization: Bearer my-secret-token`. Multiple
@@ -423,7 +423,7 @@ so in four lines:
 [proxy] !! 只想本机用 -> 改回 --host 127.0.0.1
 ```
 
-`opencode-go-proxy autostart install --host 0.0.0.0` goes further and **refuses to
+`llm-passthrough autostart install --host 0.0.0.0` goes further and **refuses to
 install** unless `PROXY_ACCESS_KEYS` is in `.env` — it will not leave behind a
 service that only becomes exposed at the next logon.
 
@@ -548,7 +548,7 @@ thousand lines, and `grep MISS!` tells you which turns went wrong.
 Switch to **debug** when you need to know *which stage* is slow:
 
 ```bash
-opencode-go-proxy --log-mode debug --log-file app.log
+llm-passthrough --log-mode debug --log-file app.log
 ```
 
 ```
@@ -595,7 +595,7 @@ give "why did this turn miss the cache" one more hard signal.
 ### Rotation
 
 ```bash
-opencode-go-proxy --log-file app.log --log-max-mb 8 --log-backups 3
+llm-passthrough --log-file app.log --log-max-mb 8 --log-backups 3
 ```
 
 At `8MB`, `app.log` becomes `app.log.1`, the old `.1` becomes `.2`, and the
@@ -614,7 +614,7 @@ valuable part.
 ### Offline report
 
 ```bash
-opencode-go-proxy analyze-cache --hours 24
+llm-passthrough analyze-cache --hours 24
 ```
 
 ```
@@ -680,17 +680,17 @@ decode:
 ```
 [proxy] 启动失败: 端口 127.0.0.1:45104 无法绑定 (...)
 [proxy] 端口 45104 上已经有一个本程序的实例在运行
-[proxy]   数据库 /home/me/opencode-go-proxy/metrics.db
+[proxy]   数据库 /home/me/llm-passthrough/metrics.db
 [proxy]   会话数 1
 [proxy]   PID      28820
 [proxy]   实例名   prod
 [proxy]   实例目录 /home/me/svc/opencode-proxy
 [proxy]   数据库   /home/me/svc/opencode-proxy/metrics.db
 [proxy]   PID      28820
-[proxy]   进程     opencode-go-proxy
-[proxy]   路径     /home/me/bin/opencode-go-proxy
+[proxy]   进程     llm-passthrough
+[proxy]   路径     /home/me/bin/llm-passthrough
 [proxy]   启动于   2026-12-10 21:25:11
-[proxy]   命令行   opencode-go-proxy --dir /home/me/svc/opencode-proxy --port 45104
+[proxy]   命令行   llm-passthrough --dir /home/me/svc/opencode-proxy --port 45104
 [proxy]   结束它   kill -9 28820
 [proxy] 处理: 先结束上面那个实例再启动; 或在另一个目录用另一个端口起一个新实例
 ```
@@ -756,8 +756,8 @@ For end-to-end load, start the fake upstream and point any HTTP load tool at the
 proxy — it costs nothing:
 
 ```bash
-opencode-go-proxy mock --addr 127.0.0.1:45999 &
-opencode-go-proxy --dir ./bench --port 45104 --no-sync &
+llm-passthrough mock --addr 127.0.0.1:45999 &
+llm-passthrough --dir ./bench --port 45104 --no-sync &
 hey -n 200 -c 20 -m POST -T application/json \
   -d '{"model":"m","messages":[{"role":"user","content":"hi"}]}' \
   http://127.0.0.1:45104/v1/chat/completions
@@ -1006,11 +1006,11 @@ silent), then `breaker`.
 ## CLI and environment
 
 ```
-opencode-go-proxy [options]
-opencode-go-proxy autostart install|status|uninstall [options]
-opencode-go-proxy analyze-cache [--hours N] [--csv out.csv]
-opencode-go-proxy mock [--addr 127.0.0.1:45999]
-opencode-go-proxy version
+llm-passthrough [options]
+llm-passthrough autostart install|status|uninstall [options]
+llm-passthrough analyze-cache [--hours N] [--csv out.csv]
+llm-passthrough mock [--addr 127.0.0.1:45999]
+llm-passthrough version
 
   --dir PATH            instance directory (.env / metrics.db / .instance.json)
                                                   (default: cwd, env PROXY_DIR)
@@ -1109,17 +1109,17 @@ non-streaming, with injectable delays and failures.
 
 ```bash
 # fake upstream (900 cached tokens, 7 output tokens)
-opencode-go-proxy mock --addr 127.0.0.1:45999
+llm-passthrough mock --addr 127.0.0.1:45999
 
 # slow first byte / slow chunks / upstream-wide 503
-opencode-go-proxy mock --ttft-delay 2s
-opencode-go-proxy mock --chunk-delay 300ms
-opencode-go-proxy mock --status 503
+llm-passthrough mock --ttft-delay 2s
+llm-passthrough mock --chunk-delay 300ms
+llm-passthrough mock --status 503
 
 # point the proxy at it (costs nothing)
 UPSTREAM_BASE_URL=http://127.0.0.1:45999/v1 \
 UPSTREAM_PROVIDER=generic UPSTREAM_API_KEY=dummy \
-opencode-go-proxy --dir ./dev --port 8792 --no-sync --log-file dev.log
+llm-passthrough --dir ./dev --port 8792 --no-sync --log-file dev.log
 ```
 
 The fake upstream also records every request it receives (path, model, stream
@@ -1187,11 +1187,11 @@ path ended up in the wrong file, that build fails.
 tests, then attaches **compiled binaries** to a GitHub Release:
 
 ```
-opencode-go-proxy-v1.2.3-windows-amd64.zip
-opencode-go-proxy-v1.2.3-linux-amd64.tar.gz
-opencode-go-proxy-v1.2.3-linux-arm64.tar.gz
-opencode-go-proxy-v1.2.3-darwin-amd64.tar.gz
-opencode-go-proxy-v1.2.3-darwin-arm64.tar.gz
+llm-passthrough-v1.2.3-windows-amd64.zip
+llm-passthrough-v1.2.3-linux-amd64.tar.gz
+llm-passthrough-v1.2.3-linux-arm64.tar.gz
+llm-passthrough-v1.2.3-darwin-amd64.tar.gz
+llm-passthrough-v1.2.3-darwin-arm64.tar.gz
 SHA256SUMS.txt
 ```
 

@@ -9,14 +9,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Jayvinz/opencode-go-proxy/internal/cachediag"
-	"github.com/Jayvinz/opencode-go-proxy/internal/config"
-	"github.com/Jayvinz/opencode-go-proxy/internal/keypool"
-	"github.com/Jayvinz/opencode-go-proxy/internal/logx"
-	"github.com/Jayvinz/opencode-go-proxy/internal/session"
-	"github.com/Jayvinz/opencode-go-proxy/internal/store"
-	"github.com/Jayvinz/opencode-go-proxy/internal/upstream"
-	"github.com/Jayvinz/opencode-go-proxy/internal/usage"
+	"github.com/Jayvinz/llm-passthrough/internal/cachediag"
+	"github.com/Jayvinz/llm-passthrough/internal/config"
+	"github.com/Jayvinz/llm-passthrough/internal/keypool"
+	"github.com/Jayvinz/llm-passthrough/internal/logx"
+	"github.com/Jayvinz/llm-passthrough/internal/session"
+	"github.com/Jayvinz/llm-passthrough/internal/store"
+	"github.com/Jayvinz/llm-passthrough/internal/upstream"
+	"github.com/Jayvinz/llm-passthrough/internal/usage"
 )
 
 // acquireResult 是"这次用哪个上游 key"的结果。

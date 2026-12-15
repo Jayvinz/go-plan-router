@@ -1,11 +1,11 @@
 @echo off
 REM ============================================================
-REM  opencode-go-proxy 一键启动 (Windows)
+REM  llm-passthrough 一键启动 (Windows)
 REM
 REM  用法: 双击本文件, 或在命令行执行 scripts\start.bat
 REM
 REM  首次使用先构建:
-REM      go build -o opencode-go-proxy.exe .\cmd\opencode-go-proxy
+REM      go build -o llm-passthrough.exe .\cmd\llm-passthrough
 REM  再在实例目录放一份 .env, 内容参考 .env.example
 REM
 REM  这个脚本只负责找到 exe 并原样转发参数。读 .env、解析默认值、绑端口
@@ -14,19 +14,19 @@ REM ============================================================
 setlocal
 cd /d "%~dp0.."
 
-if "%PROXY_BIN%"=="" set "PROXY_BIN=%~dp0..\opencode-go-proxy.exe"
+if "%PROXY_BIN%"=="" set "PROXY_BIN=%~dp0..\llm-passthrough.exe"
 
 if exist "%PROXY_BIN%" goto run
 where go >nul 2>nul
 if errorlevel 1 (
     echo 错误: 找不到 %PROXY_BIN%
     echo       请先安装 Go 1.26+ 并执行:
-    echo       go build -o opencode-go-proxy.exe .\cmd\opencode-go-proxy
+    echo       go build -o llm-passthrough.exe .\cmd\llm-passthrough
     pause
     exit /b 1
 )
 echo [info] 没有找到 %PROXY_BIN%, 正在构建...
-go build -o opencode-go-proxy.exe .\cmd\opencode-go-proxy
+go build -o llm-passthrough.exe .\cmd\llm-passthrough
 if errorlevel 1 (
     echo 构建失败, 请检查上面的输出
     pause
@@ -35,7 +35,7 @@ if errorlevel 1 (
 
 :run
 echo.
-echo 正在启动 opencode-go-proxy ...
+echo 正在启动 llm-passthrough ...
 echo   实例目录: %CD%
 echo   本窗口需保持开启; 关闭窗口即停止服务。
 echo   真实的监听地址与端口见下面横幅 (端口可能来自 .env 或 --port)。

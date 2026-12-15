@@ -20,10 +20,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Jayvinz/opencode-go-proxy/internal/cachediag"
-	"github.com/Jayvinz/opencode-go-proxy/internal/keypool"
-	"github.com/Jayvinz/opencode-go-proxy/internal/session"
-	"github.com/Jayvinz/opencode-go-proxy/internal/usage"
+	"github.com/Jayvinz/llm-passthrough/internal/cachediag"
+	"github.com/Jayvinz/llm-passthrough/internal/keypool"
+	"github.com/Jayvinz/llm-passthrough/internal/session"
+	"github.com/Jayvinz/llm-passthrough/internal/usage"
 
 	"modernc.org/sqlite"
 )

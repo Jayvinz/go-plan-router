@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Jayvinz/opencode-go-proxy/internal/config"
-	"github.com/Jayvinz/opencode-go-proxy/internal/store"
+	"github.com/Jayvinz/llm-passthrough/internal/config"
+	"github.com/Jayvinz/llm-passthrough/internal/store"
 )
 
 // analyzeMain 是"缓存 miss 归因"命令行。

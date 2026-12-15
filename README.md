@@ -1,16 +1,19 @@
-# opencode-go-proxy
+# llm-passthrough
 
 **简体中文** · [English](README.en.md)
 
-把 OpenCode Go 的三套协议原样转发出去 —— OpenAI chat、OpenAI Responses、
-Anthropic Messages，各走各的原生端点，不做协议互转 —— 补上客户端表单填不进去的
-`x-opencode-session`，并附一个本地看板：token、费用、延迟、提示词缓存命中率。
+本地三协议转发层：把 OpenAI chat、OpenAI Responses、Anthropic Messages
+**原样**送到上游各自的原生端点，不做协议互转、不改请求体，只补上客户端表单填不进
+去的请求头，并附一个本地看板 —— token、延迟、提示词缓存命中率与 miss 归因。
+
+对任意 OpenAI / Anthropic 兼容上游都能用；OpenCode Go 是开箱预设之一（它会自动
+补 `x-opencode-session`，其余上游不会被塞这个头）。
 
 **Go 单二进制 · 零运行时依赖 · 一个进程一个目录一份数据**
 
 ```
 你的客户端 ──▶ /v1/chat/completions ─┐
-           ──▶ /v1/responses        ─┼──▶ opencode.ai
+           ──▶ /v1/responses        ─┼──▶ 上游（OpenCode Go 或任意兼容网关）
            ──▶ /v1/messages         ─┘
                         │
                         ├─ 看板     http://127.0.0.1:45104/
@@ -55,16 +58,16 @@ Anthropic Messages，各走各的原生端点，不做协议互转 —— 补上
 需要 **Go 1.26+**（`go.mod` 里写明的版本；更旧的 Go 会自动下载对应工具链，`GOTOOLCHAIN=auto` 是默认值）。项目不依赖 cgo，SQLite 用纯 Go 实现，所以交叉编译只要几行：
 
 ```bash
-git clone https://github.com/Jayvinz/opencode-go-proxy.git
-cd opencode-go-proxy
+git clone https://github.com/Jayvinz/llm-passthrough.git
+cd llm-passthrough
 
-go build -o opencode-go-proxy ./cmd/opencode-go-proxy
+go build -o llm-passthrough ./cmd/llm-passthrough
 
 # 或者装到 $GOBIN
-go install ./cmd/opencode-go-proxy
+go install ./cmd/llm-passthrough
 ```
 
-也可以直接从 [Releases](https://github.com/Jayvinz/opencode-go-proxy/releases)
+也可以直接从 [Releases](https://github.com/Jayvinz/llm-passthrough/releases)
 下编译好的单文件（Windows / Linux / macOS，amd64 与 arm64）。
 
 ### 2. 拿到 API Key
@@ -90,7 +93,7 @@ cp /path/to/repo/.env.example .env      # Windows 用 copy
 ### 4. 启动
 
 ```bash
-./opencode-go-proxy                # 当前目录就是实例目录
+./llm-passthrough                # 当前目录就是实例目录
 ```
 
 正常会看到：
@@ -135,9 +138,9 @@ curl http://127.0.0.1:45104/v1/chat/completions \
 ### 6. 可选：开机自启
 
 ```bash
-./opencode-go-proxy autostart install     # 注册（写进当前目录与端口）
-./opencode-go-proxy autostart status      # 查看是否已注册 / 在跑
-./opencode-go-proxy autostart uninstall   # 移除
+./llm-passthrough autostart install     # 注册（写进当前目录与端口）
+./llm-passthrough autostart status      # 查看是否已注册 / 在跑
+./llm-passthrough autostart uninstall   # 移除
 ```
 
 不需要管理员权限：Linux 写 systemd 用户单元，macOS 写 launchd agent，Windows 写
@@ -154,9 +157,9 @@ curl http://127.0.0.1:45104/v1/chat/completions \
 
 ```bash
 # 正式账号
-cd ~/svc/opencode-proxy      && ./opencode-go-proxy --name prod
+cd ~/svc/opencode-proxy      && ./llm-passthrough --name prod
 # 另一个账号 / 测试环境
-cd ~/svc/opencode-proxy-test && ./opencode-go-proxy --name test --port 45204
+cd ~/svc/opencode-proxy-test && ./llm-passthrough --name test --port 45204
 ```
 
 | 关注点 | 怎么解决 |
@@ -168,7 +171,7 @@ cd ~/svc/opencode-proxy-test && ./opencode-go-proxy --name test --port 45204
 | 同目录手滑起第二个 | 启动时读 `.instance.json`，发现同目录有活实例就拒绝（退出码 1） |
 
 ```bash
-./opencode-go-proxy --dir ~/svc/opencode-proxy-test --port 45204
+./llm-passthrough --dir ~/svc/opencode-proxy-test --port 45204
 ```
 
 > 目录默认是**当前工作目录**，不是二进制所在目录 —— 否则把同一个二进制放进 PATH，
@@ -350,8 +353,8 @@ curl http://127.0.0.1:45104/v1/messages \
 命令行 > 环境变量 > `.env` > 默认值：
 
 ```bash
-./opencode-go-proxy --port 45104 --host 127.0.0.1
-PORT=45104 HOST=127.0.0.1 ./opencode-go-proxy
+./llm-passthrough --port 45104 --host 127.0.0.1
+PORT=45104 HOST=127.0.0.1 ./llm-passthrough
 ```
 
 | `--host` | 谁能访问 |
@@ -370,7 +373,7 @@ PORT=45104 HOST=127.0.0.1 ./opencode-go-proxy
 以外之前，先把这一层打开：
 
 ```bash
-./opencode-go-proxy --access-key my-secret-token
+./llm-passthrough --access-key my-secret-token
 ```
 
 之后客户端必须带 `Authorization: Bearer my-secret-token`。除 `/`（页面本身）和
@@ -522,9 +525,9 @@ UPSTREAM_PROXY_ENABLED=1                    # 设 0 临时关掉，不必删地�
   与环境变量、多实例、key 池规则、安全说明、性能数据、已知限制、测试体系
 - **[三协议对照](docs/protocols.md)** —— chat / responses / messages 的落点、
   用量字段映射、缓存归属与上游限制，一页看完（含实测数字）
-- **`opencode-go-proxy analyze-cache --hours 24`** —— 从指标库出缓存 miss 归因：
+- **`llm-passthrough analyze-cache --hours 24`** —— 从指标库出缓存 miss 归因：
   按原因分类，指出白读了多少 token
-- **`opencode-go-proxy mock`** —— 假上游，不花额度做开发与压测
+- **`llm-passthrough mock`** —— 假上游，不花额度做开发与压测
 - **`go test ./...`** —— 全部测试（含端到端：真的构建二进制、两个目录两个端口
   并行跑）；`go test -short ./...` 跳过端到端
 

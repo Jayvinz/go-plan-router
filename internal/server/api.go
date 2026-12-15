@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Jayvinz/opencode-go-proxy/internal/config"
+	"github.com/Jayvinz/llm-passthrough/internal/config"
 )
 
 // floatQuery 读一个浮点查询参数，坏了就用默认值。
