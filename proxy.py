@@ -2973,6 +2973,13 @@ def _fetch_upstream_json(url: str, key: str, connect_timeout: float = None,
 
 # ================================================================ 上游连接池
 
+# 3.10 之前 socket.timeout 和 TimeoutError 是两个独立的类 (都继承 OSError),
+# 3.10 起前者才变成后者的别名。所以 `except TimeoutError` 在 3.8 上抓不到
+# socket 超时 —— CI 的 py3.8 job 就是这样把"流内 idle 超时"漏进通用分支,
+# 结果 504 没记、超时计数为 0。所有超时判断统一走这个元组。
+_TIMEOUT_ERRORS = (TimeoutError, socket.timeout)
+
+
 class _UpstreamTimeout(TimeoutError):
     """上游在某一段超时。kind 区分 connect / ttft / idle / body。
 
@@ -4054,7 +4061,8 @@ class Store:
         } for r in rs]
 
     def requests(self, limit: int = 200, model: str = "",
-                 status: str = "", key_id: str = "") -> list:
+                 status: str = "", key_id: str = "",
+                 hours: float = 0.0, offset: int = 0) -> list:
         """最近的逐请求明细, 面板表格用。
 
         这个方法是面板 /api/requests 的唯一数据来源。它曾经在一次重构中
@@ -4072,15 +4080,20 @@ class Store:
 
         key_id 过滤: 传具体 kid 精确匹配。老库里可能还有 `caller_*` 的
         历史行 (旧版允许客户端自带上游 key), 现在只可能被"全部 Key"包含。
+
+        分页: offset 配合 limit 翻页。面板默认 50 条一页 —— 只有 limit 时
+        早期记录会被最近几百条挤出去(实际踩过: eco 模型的 19 条记录全在
+        最近 200 条之外, 看起来像"没记录")。
         """
-        clause, params = self._request_filter(model, status, key_id)
+        clause, params = self._request_filter(model, status, key_id, hours)
         sql = "SELECT * FROM requests"
         if clause:
             sql += " WHERE " + clause
-        sql += " ORDER BY id DESC LIMIT ?"
+        sql += " ORDER BY id DESC LIMIT ? OFFSET ?"
         # 上限 2000: 面板一次最多画这么多行, 再多也没人看, 但请求体
-        # 会线性变大, 而这里没有分页 —— 直接夹住比信任客户端更省事。
+        # 会线性变大。
         params.append(max(1, min(2000, limit)))
+        params.append(max(0, offset))
         self.flush()
         rs = self._reader().execute(sql, params).fetchall()
         out = []
@@ -4101,10 +4114,29 @@ class Store:
             out.append(d)
         return out
 
+    def count_requests(self, model: str = "", status: str = "",
+                       key_id: str = "", hours: float = 0.0) -> int:
+        """同一套筛选条件下的总条数, 给面板分页用。
+
+        必须和 requests() 共用 _request_filter: 两边条件一旦不一致,
+        页码就会和实际行数对不上, 表现成"翻到第 3 页是空的"这种怪事。
+        """
+        clause, params = self._request_filter(model, status, key_id, hours)
+        sql = "SELECT COUNT(*) FROM requests"
+        if clause:
+            sql += " WHERE " + clause
+        self.flush()
+        row = self._reader().execute(sql, params).fetchone()
+        return int(row[0] or 0)
+
     @staticmethod
     def _request_filter(model: str = "", status: str = "",
-                        key_id: str = "") -> tuple[str, list]:
-        """把面板的三个筛选条件翻译成 SQL。明细和 CSV 共用, 免得两处口径漂移。"""
+                        key_id: str = "", hours: float = 0.0) -> tuple[str, list]:
+        """把面板的筛选条件翻译成 SQL。明细、总数和 CSV 共用, 免得口径漂移。
+
+        hours > 0 才加时间条件: 0 表示"不限时间", 这样老的调用方
+        (不传 hours) 行为一字不变。
+        """
         where, params = [], []
         if model:
             where.append("model = ?")
@@ -4116,6 +4148,9 @@ class Store:
         if key_id:
             where.append("key_id = ?")
             params.append(key_id)
+        if hours and hours > 0:
+            where.append("ts >= ?")
+            params.append(time.time() - hours * 3600.0)
         return " AND ".join(where), params
 
     def key_stats(self, hours: float = 24.0) -> list:
@@ -4403,6 +4438,12 @@ h2 .h2btn{display:flex;flex:1 1 auto;align-items:baseline;gap:8px;min-width:0;
   margin:0;padding:0;border:0;background:none;color:inherit;font:inherit;
   letter-spacing:inherit;text-transform:inherit;text-align:left;cursor:pointer}
 h2 .h2btn:hover{color:var(--fg)}
+.pager{margin-left:auto;display:flex;align-items:center;gap:6px;
+  text-transform:none;letter-spacing:0}
+.pager button{font:11px var(--mono);padding:2px 9px;border:1px solid var(--line);
+  border-radius:6px;background:var(--panel);color:var(--dim);cursor:pointer}
+.pager button:hover:not(:disabled){color:var(--fg);border-color:var(--dim)}
+.pager button:disabled{opacity:.35;cursor:default}
 h2 .h2btn .cv{width:9px;height:9px;flex:none;color:var(--faint);
   transition:transform .16s ease}
 h2 .h2btn[aria-expanded="false"] .cv{transform:rotate(-90deg)}
@@ -4624,10 +4665,15 @@ tbody tr:hover .cpbtn{color:var(--dim);border-color:var(--line)}
 </section>
 
 <section>
-  <h2>请求明细 <em id="h-req"></em></h2>
+  <h2>请求明细 <em id="h-req"></em>
+    <span class="pager">
+      <button id="pg-prev" type="button" disabled>‹ 上一页</button>
+      <button id="pg-next" type="button" disabled>下一页 ›</button>
+    </span>
+  </h2>
   <div class="twrap" role="region" aria-label="请求明细" tabindex="0">
     <table class="wide">
-      <caption class="sr-only">最近 200 条请求的明细记录</caption>
+      <caption class="sr-only">请求明细，按时间倒序分页显示</caption>
       <thead><tr>
         <th class="l" scope="col">时间</th><th class="l" scope="col">模型</th>
         <th class="l" scope="col">Key</th>
@@ -4856,6 +4902,10 @@ function delta(label, cur, prev){
 }
 
 let lastTop = null, modelList = [], busy = false, keyMap = {}, keyMode = 'serial', keyOptSig = '';
+// 请求明细分页。PAGE 是每页条数, page 从 0 开始, lastTotal 是上一轮拿到的
+// 总条数 —— 用它把 page 夹在合法范围内, 免得筛掉数据后停在空白的末页。
+const PAGE = 50;
+let page = 0, lastTotal = 0, pendingTick = false;
 
 // 开启下游鉴权后, /api/* 需要凭据。浏览器没法自己加 Authorization 头,
 // 所以: 打开面板时可以在 URL 上带 ?key=xxx, 存进 localStorage 后清掉地址栏,
@@ -5024,15 +5074,24 @@ async function tick(){
   if(busy) return;          // 上一轮还没回来就跳过, 否则慢请求会把队排爆
   busy = true;
   const {hours,model,status,key} = q();
+  // 筛选条件变了(或数据变少了)可能让 page 越界, 先按上一轮的总数夹一下,
+  // 否则会停在一页空表上, 看起来像"没数据"。
+  const maxPage = Math.max(0, Math.ceil(lastTotal / PAGE) - 1);
+  if(page > maxPage) page = maxPage;
   try{
     const qs = `hours=${hours}&model=${encodeURIComponent(model)}`;
-    const [s,b,r,k] = await Promise.all([
+    const [s,b,req,k] = await Promise.all([
       afetch('/api/summary?'+qs).then(x=>x.json()),
       afetch('/api/breakdown?hours='+hours).then(x=>x.json()),
-      afetch(`/api/requests?limit=200&model=${encodeURIComponent(model)}&status=${status}`
-             + `&key=${encodeURIComponent(key)}`).then(x=>x.json()),
+      afetch(`/api/requests?limit=${PAGE}&offset=${page*PAGE}&hours=${hours}`
+             + `&model=${encodeURIComponent(model)}&status=${status}`
+             + `&key=${encodeURIComponent(key)}`)
+        .then(async x=>({rows: await x.json(),
+                         total: +(x.headers.get('X-Total-Count') || 0)})),
       afetch('/api/keys?hours='+hours).then(x=>x.json())
     ]);
+    const r = req.rows || [];
+    lastTotal = req.total || 0;
     renderKeys(k);
     $('dot').classList.add('on');
     const POOL = s.pool || {};
@@ -5112,9 +5171,18 @@ async function tick(){
       </tr>`;}).join('') : '<tr><td colspan="13" class="empty">暂无数据</td></tr>';
 
     // ---- 明细 ----
-    $('h-req').textContent = r.length ? '最近 ' + r.length + ' 条' : '';
+    // ---- 明细分页 ----
+    const pages = Math.max(1, Math.ceil(lastTotal / PAGE));
+    $('h-req').textContent = lastTotal
+      ? `第 ${page + 1} / ${pages} 页 · 共 ${num(lastTotal)} 条` : '';
+    $('pg-prev').disabled = page <= 0;
+    $('pg-next').disabled = page >= pages - 1;
     const tb = $('rows');
-    if(!r.length){ tb.innerHTML='<tr><td colspan="18" class="empty">暂无记录</td></tr>'; return; }
+    if(!r.length){
+      tb.innerHTML = '<tr><td colspan="18" class="empty">'
+        + (lastTotal ? '本页没有记录' : '暂无记录') + '</td></tr>';
+      return;
+    }
     // 鼠标按在表上时不重绘这张表: 整块 innerHTML 换掉会让 mousedown 与
     // mouseup 落在不同节点上, 浏览器便在 <tbody> 上派发 click —— 复制按钮
     // 于是"点不动", 而且只在手慢的时候复现。松开 (或 5 秒兜底) 后再正常刷。
@@ -5195,7 +5263,14 @@ $('rows').addEventListener('pointerdown', ()=>{ pressAt = Date.now(); });
 window.addEventListener('pointerup',      ()=>{ pressAt = 0; });
 window.addEventListener('pointercancel',  ()=>{ pressAt = 0; });
 
-$('btn-refresh').onclick = () => { tick(); };
+$('btn-refresh').onclick = () => { page = 0; tick(); };
+// 分页: 翻页只改 page。tick 每秒跑一次, 万一这次撞上 busy 被跳过,
+// 最多一秒后自动带着新页码刷新, 不需要额外的重试队列。
+$('pg-prev').onclick = () => { if(page > 0){ page--; tick(); } };
+$('pg-next').onclick = () => {
+  const pages = Math.max(1, Math.ceil(lastTotal / PAGE));
+  if(page < pages - 1){ page++; tick(); }
+};
 $('btn-csv').onclick = () => {
   location.href = '/api/export.csv?hours=' + q().hours
     + '&key=' + encodeURIComponent(q().key);
@@ -5211,10 +5286,10 @@ $('btn-sync').onclick = async () => {
   setTimeout(()=>{ b.innerHTML = label; b.disabled = false; }, 1500);
 };
 
-$('f-hours').addEventListener('change', tick);
-$('f-model').addEventListener('change', tick);
-$('f-status').addEventListener('change', tick);
-$('f-key').addEventListener('change', tick);
+// 筛选条件一改就回到第 1 页: 否则在新条件下还停在旧页码上, 十有八九是空表
+['f-hours','f-model','f-status','f-key'].forEach(id=>{
+  $(id).addEventListener('change', ()=>{ page = 0; tick(); });
+});
 
 // 标签页不可见时不轮询 —— 后台标签每秒烧三次查询没有意义
 loadModels().then(tick);
@@ -5262,7 +5337,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             super().handle()
         except (ConnectionResetError, ConnectionAbortedError,
-                BrokenPipeError, TimeoutError):
+                BrokenPipeError, TimeoutError, socket.timeout):
             pass
         except Exception as e:
             if self.debug:
@@ -5443,10 +5518,10 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _json(self, code: int, payload):
+    def _json(self, code: int, payload, headers: dict = None):
         body = payload if isinstance(payload, bytes) else json.dumps(
             payload, ensure_ascii=False).encode()
-        self._send(code, body, "application/json; charset=utf-8")
+        self._send(code, body, "application/json; charset=utf-8", headers)
 
     def _err(self, code: int, msg: str, typ: str = "proxy_error"):
         self._json(code, {"error": {"type": typ, "message": msg}})
@@ -5475,6 +5550,22 @@ class Handler(BaseHTTPRequestHandler):
             token = token[7:].strip()
         return "", _caller_of(token)
 
+    def _note_auth_fail(self, aerr: str):
+        """鉴权失败留一行日志。
+
+        以前这里是完全静默的: 客户端拿错口令时, 服务端既没有访问日志也没有
+        告警, 排查只能从"客户端报 401"反推 —— 换上游后第一次踩到的就是这种
+        情况, 花了很久才确认不是上游限流。只记来源 IP 与路径, 口令永远不落日志。
+        """
+        ip = self.client_address[0] if self.client_address else "?"
+        self._emit(f"[AUTH] 401 {self.command} {self.path.split('?', 1)[0]} "
+                   f"from {ip}: {aerr}", level="warn")
+
+    def _auth_fail(self, aerr: str):
+        """拒绝一次鉴权失败: 留日志 + 回 401, 两件事必须成对出现。"""
+        self._note_auth_fail(aerr)
+        self._err(401, aerr, "authentication_error")
+
     def _acquire_upstream(self, sid: str) -> tuple[str, str, str, str, object, int]:
         """为这次请求从服务端池里选定上游 key。
 
@@ -5483,6 +5574,8 @@ class Handler(BaseHTTPRequestHandler):
         """
         gerr, caller = self._downstream_gate()
         if gerr:
+            # 走到这里说明是"口令不对", 不是"池子空" —— 值得留痕
+            self._note_auth_fail(gerr)
             return "", "", "anonymous", gerr, None, 401
 
         pool = self.key_pool
@@ -5551,7 +5644,7 @@ class Handler(BaseHTTPRequestHandler):
         resp, conn, _acq, _reused, err = self._send_upstream(
             payload, headers, pool, target)
         if resp is None:
-            timed_out = isinstance(err, TimeoutError)
+            timed_out = isinstance(err, _TIMEOUT_ERRORS)
             stage = getattr(err, "kind", "") or "connect"
             pool.note_failure()
             self._err(504 if timed_out else 502,
@@ -5662,7 +5755,7 @@ class Handler(BaseHTTPRequestHandler):
             aerr = check_downstream_auth(
                 self.headers.get("Authorization", ""), self.access_keys)
             if aerr:
-                self._err(401, aerr, "authentication_error")
+                self._auth_fail(aerr)
                 return
 
         if path in ("/", "/index.html"):
@@ -5698,9 +5791,19 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/requests":
-            self._json(200, self.store.requests(
-                self._f(qs, "limit", 200, int), qs.get("model", ""),
-                qs.get("status", ""), qs.get("key", "")))
+            # 分页: limit + offset, 时间范围也在这里生效。总数走响应头
+            # X-Total-Count —— 不改"返回一个数组"的老契约, 外部脚本和
+            # 老版面板都不会被破坏。
+            limit = self._f(qs, "limit", 200, int)
+            offset = self._f(qs, "offset", 0, int)
+            hours = self._f(qs, "hours", 0, float)
+            model = qs.get("model", "")
+            status = qs.get("status", "")
+            key_id = qs.get("key", "")
+            rows = self.store.requests(
+                limit, model, status, key_id, hours, offset)
+            total = self.store.count_requests(model, status, key_id, hours)
+            self._json(200, rows, {"X-Total-Count": str(total)})
             return
 
         if path == "/api/keys":
@@ -5732,7 +5835,7 @@ class Handler(BaseHTTPRequestHandler):
                 aerr = check_downstream_auth(
                     self.headers.get("Authorization", ""), self.access_keys)
                 if aerr:
-                    self._err(401, aerr, "authentication_error")
+                    self._auth_fail(aerr)
                     return
             # 鉴权通过后再谈上游 key。池子空 (或瞬时全部冷却) 时退化为本地
             # 缓存目录: 列模型不花钱, 没必要因为上游不可用就连模型列表都拿不到。
@@ -5840,9 +5943,7 @@ class Handler(BaseHTTPRequestHandler):
                 pool.release(c, ok=False)
                 last_err = e
                 break
-            except (TimeoutError, socket.timeout) as e:
-                # 3.10+ socket.timeout 就是 TimeoutError; 两个都写是为了
-                # 兼容被替换过的 socket 实现, 成本为零。
+            except _TIMEOUT_ERRORS as e:
                 pool.release(c, ok=False)
                 pool.note_timeout(stage)
                 last_err = _UpstreamTimeout(stage, str(e) or "timed out")
@@ -5869,7 +5970,7 @@ class Handler(BaseHTTPRequestHandler):
             aerr = check_downstream_auth(
                 self.headers.get("Authorization", ""), self.access_keys)
             if aerr:
-                self._err(401, aerr, "authentication_error")
+                self._auth_fail(aerr)
                 return
 
         if path == "/api/keys":
@@ -6160,7 +6261,7 @@ class Handler(BaseHTTPRequestHandler):
         if resp is None:
             # 超时和"连不上"要分开: 504 让客户端知道是上游慢, 502 是打不通。
             # 统一报 502 会把"等太久"伪装成"连不上", 排查时会往网络配置上跑。
-            timed_out = isinstance(last_err, TimeoutError)
+            timed_out = isinstance(last_err, _TIMEOUT_ERRORS)
             stage = getattr(last_err, "kind", "") or "connect"
             code = 504 if timed_out else 502
             up_pool.note_failure()
@@ -6197,7 +6298,7 @@ class Handler(BaseHTTPRequestHandler):
                 conn.sock.settimeout(UPSTREAM_TIMEOUT_TTFT)
             try:
                 data = resp.read()
-            except (TimeoutError, socket.timeout) as e:
+            except _TIMEOUT_ERRORS as e:
                 up_pool.release(conn, ok=False)
                 up_pool.note_timeout("body")
                 up_pool.note_failure()
@@ -6292,7 +6393,7 @@ class Handler(BaseHTTPRequestHandler):
                               duration_ms=(time.perf_counter() - t0) * 1000,
                               ttft_ms=ttft, error="client disconnected")
             return
-        except TimeoutError:
+        except _TIMEOUT_ERRORS:
             # 流内 idle 超时: 上游超过 UPSTREAM_TIMEOUT_IDLE 一个字节都没吐。
             # 没拿到完整响应, 不能算成功; 也不能算客户端取消。
             up_pool.note_timeout("idle")

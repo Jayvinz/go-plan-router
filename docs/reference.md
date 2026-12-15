@@ -174,6 +174,15 @@ python3 proxy.py --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
 从局域网 `http://192.168.x.x` 打开面板时浏览器不给 `navigator.clipboard`，
 面板会自动回退到旧接口 —— 不需要 HTTPS，也不需要额外授权。
 
+**请求明细分页**：默认每页 50 条，标题右侧有上一页/下一页，并显示
+「第 x / y 页 · 共 N 条」。工具栏的时间范围、模型、状态、Key 四个筛选
+都会同时作用于明细和总数（`/api/requests` 的 `hours` / `offset` 参数，
+总数走 `X-Total-Count` 响应头 —— 返回体仍然是数组，老脚本不受影响）。
+
+这一条不是可选的锦上添花：早期版本固定 `limit=200` 且忽略时间范围，
+记录一多，早期请求就被挤出窗口。曾经有一个模型的 19 条记录全部落在最近
+200 条之外，面板上看起来像「这个模型从来没被请求过」。
+
 ### Agent 列：把一张混在一起的账单拆开
 
 请求明细的 `Agent` 列来自客户端的 `X-Agent-Type`，用来区分**这一轮是谁发的**。
@@ -923,7 +932,8 @@ CI 在 Linux 和 Windows 上跑这些脚本。你也可以直接跑 —— 都�
 | `ci_autostart.py` | 生成出来的 systemd unit / launchd plist / `.vbs` 格式正确 |
 | `ci_dotenv.py` | `.env` 的加载在 `proxy.py` 里，不只存在于 shell 脚本 |
 | `ci_upstream_proxy.py` | 通用上游配置、HTTP/SOCKS5 代理链路、会话头开关（内置假上游与假代理） |
-| `ci_upstream_resilience.py` | 超时分层（首字/流内）、SO_KEEPALIVE、熔断开启与恢复、池指标字段、模型目录的 ttft 超时与熔断回退、熔断器按 `host:port` 正确归属 |
+| `ci_upstream_resilience.py` | 超时分层（首字/流内）、SO_KEEPALIVE、熔断开启与恢复、池指标字段、模型目录的 ttft 超时与熔断回退、熔断器按 `host:port` 正确归属、py3.8 的 `socket.timeout` 兼容性 |
+| `ci_pagination.py` | 请求明细分页：翻页不重叠、`X-Total-Count` 与筛选同口径、越界 offset、`hours` 真的生效、面板有分页控件 |
 | `ci_gbk_stdout.py` | GBK 控制台下无法编码的输出不会让进程崩溃（仅 Windows） |
 
 `ci_e2e_cache.py` 会自己启动 mock 和代理，轮询健康接口而不是固定 sleep，结束时

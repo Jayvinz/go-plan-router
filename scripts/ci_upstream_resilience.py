@@ -18,6 +18,7 @@ Run locally:
 import json
 import os
 import pathlib
+import re
 import socket
 import subprocess
 import sys
@@ -545,6 +546,25 @@ def _check_models_breaker(upstream_port):
         _stop(proc)
 
 
+def _check_timeout_error_compat():
+    """3.8 上 socket.timeout 不是 TimeoutError, 裸捕获会静默漏掉。
+
+    py3.12 的 job 永远抓不到这个问题 —— 那两个类从 3.10 起就是同一个,
+    只有 py3.8 job 会挂, 而且表现成"流内 idle 超时没记录", 一眼看不出
+    是版本差异。所以做成静态检查: 源码里不允许出现裸的 TimeoutError 捕获,
+    必须走 _TIMEOUT_ERRORS 元组。
+    """
+    src = (ROOT / "proxy.py").read_text(encoding="utf-8")
+    bad = re.findall(r"^\s*except\s+TimeoutError\b"
+                     r"|isinstance\([^)]*,\s*TimeoutError\)", src, re.M)
+    assert not bad, (
+        "bare TimeoutError handling breaks py3.8 (use _TIMEOUT_ERRORS): %r"
+        % bad[:3])
+    assert "_TIMEOUT_ERRORS = (TimeoutError, socket.timeout)" in src, (
+        "the compatibility tuple is gone")
+    print("ok - timeout handling stays py3.8 compatible")
+
+
 def main():
     upstream_port = _free_port()
     srv = QuietHTTPServer(("127.0.0.1", upstream_port), FakeUpstream)
@@ -558,6 +578,7 @@ def main():
         _check_catalog_commit(upstream_port)
         _check_connection_close(upstream_port)
         _check_breaker_wiring()
+        _check_timeout_error_compat()
         _check_models_timeout(upstream_port)
         _check_models_breaker(upstream_port)
     finally:

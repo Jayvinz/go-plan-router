@@ -13,12 +13,12 @@ MSG = [{"role": "system", "content": "You are a coding agent." * 40},
        {"role": "user", "content": "请解释这段代码的作用。" * 60}]
 
 
-def one(port: int, stream: bool, model: str, timeout=120):
+def one(port: int, stream: bool, model: str, key: str = "x", timeout=120):
     body = json.dumps({"model": model, "messages": MSG,
                        "stream": stream, "max_tokens": 16}).encode()
     req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions",
                                  data=body, headers={"Content-Type": "application/json",
-                                                     "Authorization": "Bearer x"})
+                                                     "Authorization": "Bearer " + key})
     t = time.perf_counter()
     ttft = None
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -36,7 +36,7 @@ def one(port: int, stream: bool, model: str, timeout=120):
     return (time.perf_counter() - t) * 1000, ttft
 
 
-def run(port, conc, rounds, stream, model):
+def run(port, conc, rounds, stream, model, key="x"):
     lat, ttfts, errs = [], [], 0
     barrier = threading.Barrier(conc)
 
@@ -45,7 +45,7 @@ def run(port, conc, rounds, stream, model):
         barrier.wait()
         for _ in range(rounds):
             try:
-                el, tf = one(port, stream, model)
+                el, tf = one(port, stream, model, key)
                 lat.append(el)
                 if tf is not None:
                     ttfts.append(tf)
@@ -80,16 +80,21 @@ def main():
     ap.add_argument("--stream", action="store_true", help="只测流式")
     ap.add_argument("--both", action="store_true", help="流式与非流式都测")
     ap.add_argument("--model", default="mock-model")
+    ap.add_argument("--key", default="x",
+                    help="下游访问口令 (= PROXY_ACCESS_KEYS 里配的那个)。"
+                         "没启用鉴权时随便填; 打启用了鉴权的实例必须填对, "
+                         "否则每个请求都是 401")
     a = ap.parse_args()
 
     modes = [True] if a.stream else ([True, False] if a.both else [False])
-    print(f"target=127.0.0.1:{a.port}  rounds={a.rounds}\n")
+    print(f"target=127.0.0.1:{a.port}  rounds={a.rounds}  "
+          f"key={'*' if a.key != 'x' else 'x'}\n")
     print(f"{'mode':<8}{'conc':>5}{'n':>6}{'err':>5}{'rps':>9}"
           f"{'p50ms':>9}{'p95ms':>9}{'ttft50':>9}")
     print("-" * 60)
     for stream in modes:
         for conc in [int(x) for x in a.conc.split(",")]:
-            r = run(a.port, conc, a.rounds, stream, a.model)
+            r = run(a.port, conc, a.rounds, stream, a.model, a.key)
             if not r:
                 print(f"{'stream' if stream else 'json':<8}{conc:>5}  all failed")
                 continue

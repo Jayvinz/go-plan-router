@@ -50,7 +50,8 @@ jobs:
             scripts/ci_cache_diag.py scripts/ci_key_pool.py \
             scripts/ci_speed_metric.py scripts/ci_responses_protocol.py \
             scripts/ci_messages_protocol.py scripts/ci_idle_restart.py \
-            scripts/ci_upstream_proxy.py scripts/ci_upstream_resilience.py
+            scripts/ci_upstream_proxy.py scripts/ci_upstream_resilience.py \
+            scripts/ci_pagination.py
 
       # The Python 3.8 leg of the matrix is real, not decorative: PEP 585
       # annotations like `dict[str, int]` raise TypeError at definition time
@@ -228,6 +229,10 @@ jobs:
       - name: Upstream timeouts, keepalive, breaker, metrics
         shell: bash
         run: python scripts/ci_upstream_resilience.py
+
+      - name: Request list pagination and time filter
+        shell: bash
+        run: python scripts/ci_pagination.py
 
       - name: Unicode output on GBK console
         if: runner.os == 'Windows'

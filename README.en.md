@@ -217,7 +217,7 @@ the two differ by ~1.9× and mixing them would mislead.
 | `GET /` | dashboard |
 | `GET /health` | liveness probe, does not touch upstream |
 | `GET /api/summary?hours=24` | totals |
-| `GET /api/requests?limit=200&model=&status=&key=` | per-request rows |
+| `GET /api/requests?limit=50&offset=0&hours=24&model=&status=&key=` | per-request rows (paginated; total in the `X-Total-Count` header) |
 | `GET /api/keys?hours=24` | upstream key states + per-key usage |
 | `GET /api/breakdown?hours=24` | per-model aggregation |
 | `GET /api/callers?hours=24` | per-caller usage |

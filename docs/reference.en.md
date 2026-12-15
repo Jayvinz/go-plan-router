@@ -198,6 +198,18 @@ clipboard API and falls back to the legacy one when the dashboard is served
 over plain `http://` on a LAN address, so no HTTPS and no extra permission is
 required.
 
+**The request table is paginated**: 50 rows per page by default, with
+prev/next buttons and a "page x / y · N total" label next to the heading. All
+four toolbar filters — time range, model, status, key — apply to both the rows
+and the total (`hours` / `offset` on `/api/requests`; the total rides in the
+`X-Total-Count` header, so the body stays an array and older scripts keep
+working).
+
+This is not cosmetic: earlier versions pinned `limit=200` and ignored the time
+range entirely, so once traffic grew, older requests fell out of the window.
+One model's 19 records once sat entirely beyond the most recent 200 rows and
+the dashboard looked as if that model had never been called.
+
 ### The Agent column: splitting a misleading bill
 
 The `Agent` column comes from the client's `X-Agent-Type` and tells you **who
@@ -1028,7 +1040,8 @@ a key or network access:
 | `ci_autostart.py` | generated systemd unit / launchd plist / `.vbs` is well-formed |
 | `ci_dotenv.py` | `.env` loading lives inside `proxy.py`, not only the shell scripts |
 | `ci_upstream_proxy.py` | generic upstream config, HTTP/SOCKS5 proxy path, session-header switch (built-in fake upstream and proxies) |
-| `ci_upstream_resilience.py` | split timeouts (ttft/idle), SO_KEEPALIVE, breaker opening and recovery, pool metric fields, model-catalog ttft timeout and breaker fallback, breaker wiring per `host:port` |
+| `ci_upstream_resilience.py` | split timeouts (ttft/idle), SO_KEEPALIVE, breaker opening and recovery, pool metric fields, model-catalog ttft timeout and breaker fallback, breaker wiring per `host:port`, py3.8 `socket.timeout` compatibility |
+| `ci_pagination.py` | request-list pagination: no overlapping pages, `X-Total-Count` matches the filters, out-of-range offset, `hours` actually applies, pager controls present |
 | `ci_gbk_stdout.py` | unencodable output on a GBK console does not kill the process (Windows only) |
 
 `ci_e2e_cache.py` starts the mock and the proxy itself, waits for the health
