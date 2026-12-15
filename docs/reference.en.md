@@ -1121,9 +1121,10 @@ simple-llm-router version
   --max-sessions N      fingerprint ring size     (default 1024)
   --no-strip            do not normalize volatile text in fingerprints
   --no-sync             skip the model catalogue at startup
-  --api-keys KEY        server-side upstream key, repeatable; "[LABEL=]KEY"
-                        (overrides UPSTREAM_API_KEYS)
-  --key-mode MODE       serial | balance          (default serial, env UPSTREAM_KEY_MODE)
+  --api-keys KEY        server-side upstream key, repeatable; "[LABEL=]KEY[|WEIGHT]"
+                        (WEIGHT is the balance weight, |0 disables; overrides UPSTREAM_API_KEYS)
+  --key-mode MODE       serial | balance          (default serial, env UPSTREAM_KEY_MODE;
+                        balance = session stickiness + weighted sharing)
   --upstream-provider   auto | opencode | generic (default auto)
                         auto infers from the address; also picks the path
                         template and whether the session header is sent

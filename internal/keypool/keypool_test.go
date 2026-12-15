@@ -1,6 +1,7 @@
 package keypool
 
 import (
+	"crypto/sha256"
 	"strconv"
 	"strings"
 	"testing"
@@ -283,11 +284,16 @@ func TestSplitSpecsBadWeightWarnsAndDropsSuffix(t *testing.T) {
 	if len(specs) != 1 || specs[0].Key != "sk-aaaa1111" {
 		t.Fatalf("应保留去掉后缀的 key（否则每次请求都 401）: %+v", specs)
 	}
-	// 0 与负数都不接受：0 权重会让某些 key 永远选不到，接近"静默停用"。
-	for _, bad := range []string{"main=sk-aaaa1111|0", "main=sk-aaaa1111|-5"} {
+	// 负数 / 超上限不接受；0 是合法的“停用”语法，单独在下面测。
+	for _, bad := range []string{"main=sk-aaaa1111|-5", "main=sk-aaaa1111|1001", "main=sk-aaaa1111|Inf"} {
 		if _, w := SplitSpecsWarn(bad); len(w) != 1 {
 			t.Fatalf("%q 应报错, 得到 %v", bad, w)
 		}
+	}
+	// 告警文案要提 0 的语义，否则用户还是不知道 `|0` 和非法权重的区别。
+	_, w := SplitSpecsWarn("main=sk-aaaa1111|abc")
+	if len(w) != 1 || !strings.Contains(w[0], "0=停用") {
+		t.Fatalf("告警应说明 0=停用, 得到 %v", w)
 	}
 }
 
@@ -336,5 +342,127 @@ func TestBalanceStickyAndStableAcrossWeightOrder(t *testing.T) {
 		if e := p.Pick(sid, nil); e.Kid != kid {
 			t.Fatalf("会话 %s 从 %s 漂移到 %s", sid, kid, e.Kid)
 		}
+	}
+}
+
+func TestSplitSpecsZeroDisablesKey(t *testing.T) {
+	specs, warns := SplitSpecsWarn("a=sk-aaaa1111|0, b=sk-bbbb2222|100")
+	if len(warns) != 0 {
+		t.Fatalf("|0 是合法停用语法, 不该告警: %v", warns)
+	}
+	if len(specs) != 2 || !specs[0].Disabled || specs[0].Weight != 0 || specs[0].Key != "sk-aaaa1111" {
+		t.Fatalf("|0 应解析为 disabled + 去掉后缀的 key: %+v", specs)
+	}
+	if specs[1].Disabled || specs[1].Weight != 100 {
+		t.Fatalf("第二项不应受影响: %+v", specs[1])
+	}
+
+	p, _ := Build("a=sk-aaaa1111|0, b=sk-bbbb2222|100", "", "balance")
+	a := p.ByKid(Kid("sk-aaaa1111"))
+	b := p.ByKid(Kid("sk-bbbb2222"))
+	if a.State != StateDisabled || a.Weight != 0 {
+		t.Fatalf("|0 条目初态应为 disabled 且权重 0: state=%s weight=%v", a.State, a.Weight)
+	}
+	if a.Available() {
+		t.Fatal("|0 条目不该可选")
+	}
+	views := p.Snapshot()
+	if views[0].Share != 0 || views[1].Share != 1 {
+		t.Fatalf("停用条目的期望占比应 0, 剩下全归 b: %v / %v", views[0].Share, views[1].Share)
+	}
+	if p.Weighted() {
+		t.Fatal("只有 b 参与分流时不算“按权重分摊”")
+	}
+	for i := 0; i < 200; i++ {
+		if e := p.Pick("ses_"+strconv.Itoa(i), nil); e == nil || e.Kid != b.Kid {
+			t.Fatalf("|0 条目被选中了: %+v", e)
+		}
+	}
+
+	// 面板手动启用：0 权重补成 1，重新参与分流，期望占比回到 1:100。
+	if _, err := p.SetState(a.Kid, "enable"); err != nil {
+		t.Fatal(err)
+	}
+	if a.State != StateActive || a.Weight != 1 {
+		t.Fatalf("启用后应 active 且权重 1: state=%s weight=%v", a.State, a.Weight)
+	}
+	views = p.Snapshot()
+	if d := views[0].Share - 1.0/101.0; d > 1e-9 || d < -1e-9 {
+		t.Fatalf("启用后期望占比 = %v, want %v", views[0].Share, 1.0/101.0)
+	}
+	if !p.Weighted() {
+		t.Fatal("1 与 100 应算按权重分摊")
+	}
+}
+
+func TestWeightedFlagOnlyWhenWeightsDiffer(t *testing.T) {
+	cases := []struct {
+		cfg  string
+		want bool
+	}{
+		{"a=sk-aaaa1111, b=sk-bbbb2222", false},
+		{"a=sk-aaaa1111|40, b=sk-bbbb2222|40", false},
+		{"a=sk-aaaa1111|40, b=sk-bbbb2222|100", true},
+		{"a=sk-aaaa1111|40, b=sk-bbbb2222", true}, // 省略 = 1
+	}
+	for _, c := range cases {
+		p, _ := Build(c.cfg, "", "balance")
+		if got := p.Weighted(); got != c.want {
+			t.Fatalf("%q Weighted() = %v, want %v", c.cfg, got, c.want)
+		}
+	}
+}
+
+// oldRendezvousPick 复刻加权重之前的选 key 算法（取 uint64 分数最大者），
+// 用来锁死“等权时升级前后选到的 key 完全一致”这个兼容性承诺。
+func oldRendezvousPick(sid string, kids []string) string {
+	var best string
+	var bestScore uint64
+	for _, kid := range kids {
+		sum := sha256.Sum256([]byte(kid + "|" + sid))
+		score := uint64(sum[0])<<56 | uint64(sum[1])<<48 | uint64(sum[2])<<40 |
+			uint64(sum[3])<<32 | uint64(sum[4])<<24 | uint64(sum[5])<<16 |
+			uint64(sum[6])<<8 | uint64(sum[7])
+		if best == "" || score > bestScore {
+			best, bestScore = kid, score
+		}
+	}
+	return best
+}
+
+func TestEqualWeightsMatchOldRendezvous(t *testing.T) {
+	const cfg = "a=sk-aaaa1111, b=sk-bbbb2222, c=sk-cccc3333"
+	plain, _ := Build(cfg, "", "balance")
+	scaled, _ := Build("a=sk-aaaa1111|40, b=sk-bbbb2222|40, c=sk-cccc3333|40", "", "balance")
+	kids := []string{Kid("sk-aaaa1111"), Kid("sk-bbbb2222"), Kid("sk-cccc3333")}
+	for i := 0; i < 2000; i++ {
+		sid := "ses_compat_" + strconv.Itoa(i)
+		want := oldRendezvousPick(sid, kids)
+		if got := plain.Pick(sid, nil).Kid; got != want {
+			t.Fatalf("等权(未写权重) %s 选到 %s, 旧算法是 %s", sid, got, want)
+		}
+		if got := scaled.Pick(sid, nil).Kid; got != want {
+			t.Fatalf("等比权重 40/40/40 应与等权一致: %s 选到 %s, 旧算法是 %s", sid, got, want)
+		}
+	}
+}
+
+func TestLoadStateKeepsWeightAndShare(t *testing.T) {
+	p, _ := Build("a=sk-aaaa1111|40, b=sk-bbbb2222|100", "", "balance")
+	p.Report(p.ByKid(Kid("sk-aaaa1111")), 401, "invalid")
+
+	p2, _ := Build("a=sk-aaaa1111|40, b=sk-bbbb2222|100", "", "balance")
+	if n := p2.LoadState(p.Dump()); n != 2 {
+		t.Fatalf("应恢复 2 条状态, 得到 %d", n)
+	}
+	a := p2.ByKid(Kid("sk-aaaa1111"))
+	if a.State != StateInvalid {
+		t.Fatalf("状态未恢复: %s", a.State)
+	}
+	if a.Weight != 40 {
+		t.Fatalf("LoadState 不应改写权重: %v", a.Weight)
+	}
+	if got := p2.Snapshot()[0].Share; got < 40.0/140.0-1e-9 || got > 40.0/140.0+1e-9 {
+		t.Fatalf("恢复后期望占比 = %v, want %v", got, 40.0/140.0)
 	}
 }

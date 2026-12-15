@@ -132,11 +132,10 @@ func run(args []string) int {
 		mode := "串行 (用完一个换下一个)"
 		if keys.Mode() == keypool.ModeBalance {
 			mode = "负载均衡 (同一会话固定同一个 key)"
-			for _, k := range keys.Snapshot() {
-				if k.Weight != 1 {
-					mode += " · 按权重分摊"
-					break
-				}
+			// 仅当权重真的存在差异时才写“按权重分摊”：40:40 这种等权配置
+			// （哪怕数字不是 1）说“按权重分摊”会让人误以为配置没生效。
+			if keys.Weighted() {
+				mode += " · 按权重分摊"
 			}
 		}
 		log.Raw(fmt.Sprintf("[proxy] 已配置 %d 个上游 key · %s", n, mode))
@@ -483,6 +482,8 @@ func usage() {
   --client-identity <名字>  上游看到的客户端身份 (默认 opencode)
   --client-ua <UA>          覆盖 User-Agent
   --client-header "K: V"    额外的身份头, 可重复
+  --api-keys <KEY>          上游 key, 可重复; 支持 LABEL=KEY[|权重] (|0=停用)
+  --key-mode <模式>         serial (默认) | balance (按会话粘性 + 权重分摊)
 
 客户端身份预设: opencode (默认) / claude-code / codex / cursor / cline /
 roo-code / kilo-code / pi / omp / trae / qoder / codebuddy / workbuddy /

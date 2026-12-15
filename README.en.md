@@ -303,6 +303,13 @@ moves the sessions that have to move, and equal weights reproduce the previous
 behaviour exactly. The key table shows weight plus expected share, with the
 actual share on hover.
 
+`key|0` disables that key (shown as disabled and skipped when picking; enabling
+it from the panel gives it weight 1). Watch out when mixing styles: an entry
+without a weight counts as 1, so an unweighted key next to 40/100 would take
+only about 0.7% of traffic. Invalid weights (non-numeric, negative, above 1000)
+are reported at startup and fall back to equal weight rather than being
+silently swallowed.
+
 **Keep it on one line**: `.env` is parsed line by line, so a wrapped value becomes
 a different variable and those keys are silently dropped.
 
