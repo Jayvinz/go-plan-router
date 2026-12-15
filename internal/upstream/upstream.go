@@ -387,7 +387,7 @@ func (c *Client) Do(ctx context.Context, method, rawURL string,
 // 超时失败，而不是让下游干等。
 func (c *Client) ReadAll(body io.Reader, idle time.Duration) ([]byte, error) {
 	var buf bytes.Buffer
-	err := streamChunks(body, idle, func(chunk []byte) error {
+	err := streamPump(body, idle, 0, nil, func(chunk []byte) error {
 		buf.Write(chunk)
 		return nil
 	})
@@ -396,10 +396,27 @@ func (c *Client) ReadAll(body io.Reader, idle time.Duration) ([]byte, error) {
 
 // Stream 逐块读取流式响应。onChunk 返回错误即停止（客户端断开就是这种）。
 func (c *Client) Stream(body io.Reader, idle time.Duration, onChunk func([]byte) error) error {
-	return streamChunks(body, idle, onChunk)
+	return streamPump(body, idle, 0, nil, onChunk)
 }
 
-func streamChunks(r io.Reader, idle time.Duration, onChunk func([]byte) error) error {
+// StreamCoalesced 在 Stream 的基础上，把“终止帧 + 紧随其后的结束块”合并成
+// 一次回调。
+//
+// 背景：deepseek-v4.1-flash-eco 把 finish_reason 帧和 data: [DONE] 分成两个
+// 上游块、间隔约 1ms；客户端（WorkBuddy）读到 finish_reason 立刻关流。代理
+// 逐块写出时，第二次写正好撞上已关闭的连接，被记成 499。把它们攒到结束标记
+// 后一次写出，客户端一次读到完整收尾。
+//
+// classify 按上游原始块顺序调用一次（可维护跨块状态），返回这一块是否包含
+// 终止帧、是否包含 [DONE]。延迟上限为 grace —— 上游不再发后续块时，grace
+// 到期就把已攒的块原样写出，不让尾帧被无限期扣住。
+func (c *Client) StreamCoalesced(body io.Reader, idle, grace time.Duration,
+	classify func([]byte) (finish, done bool), onChunk func([]byte) error) error {
+	return streamPump(body, idle, grace, classify, onChunk)
+}
+
+func streamPump(r io.Reader, idle, grace time.Duration,
+	classify func([]byte) (finish, done bool), onChunk func([]byte) error) error {
 	type chunk struct {
 		data []byte
 		err  error
@@ -433,26 +450,93 @@ func streamChunks(r io.Reader, idle time.Duration, onChunk func([]byte) error) e
 
 	timer := time.NewTimer(idle)
 	defer timer.Stop()
+	resetIdle := func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(idle)
+	}
+
+	var graceTimer *time.Timer
+	var graceC <-chan time.Time
+	var held []byte
+	stopGrace := func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+		graceC = nil
+	}
+	defer stopGrace()
+	startGrace := func() {
+		if graceTimer == nil {
+			graceTimer = time.NewTimer(grace)
+		} else {
+			graceTimer.Reset(grace)
+		}
+		graceC = graceTimer.C
+	}
+	flushHeld := func() error {
+		stopGrace()
+		if held == nil {
+			return nil
+		}
+		data := held
+		held = nil
+		return onChunk(data)
+	}
+
 	for {
 		select {
 		case c := <-ch:
 			if c.err != nil {
+				if held != nil {
+					if err := flushHeld(); err != nil {
+						return err
+					}
+				}
 				if errors.Is(c.err, io.EOF) {
 					return nil
 				}
 				return c.err
 			}
-			if err := onChunk(c.data); err != nil {
+			var finish, hasDone bool
+			if classify != nil {
+				finish, hasDone = classify(c.data)
+			}
+			if held == nil {
+				if finish && !hasDone && grace > 0 {
+					held = append([]byte(nil), c.data...)
+					startGrace()
+					resetIdle()
+					continue
+				}
+				if err := onChunk(c.data); err != nil {
+					return err
+				}
+				resetIdle()
+				continue
+			}
+			held = append(held, c.data...)
+			if hasDone {
+				if err := flushHeld(); err != nil {
+					return err
+				}
+				resetIdle()
+			}
+		case <-graceC:
+			graceC = nil
+			if err := flushHeld(); err != nil {
 				return err
 			}
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
+		case <-timer.C:
+			if held != nil {
+				if err := flushHeld(); err != nil {
+					return err
 				}
 			}
-			timer.Reset(idle)
-		case <-timer.C:
 			return ErrIdle
 		}
 	}

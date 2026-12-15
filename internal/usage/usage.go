@@ -232,6 +232,56 @@ func SSEHasContent(line []byte, proto string) bool {
 	return false
 }
 
+// SSEIsDone 判断一行 SSE 是不是 data: [DONE] 结束标记。
+func SSEIsDone(line []byte) bool {
+	if !bytes.HasPrefix(line, []byte("data:")) {
+		return false
+	}
+	return bytes.Equal(bytes.TrimSpace(line[5:]), []byte("[DONE]"))
+}
+
+// SSEIsTerminal 判断一行 SSE 是否代表“这次生成已经结束”的终止帧。
+//
+// 与 [DONE] 分开的原因：chat 协议先给 finish_reason、再另起一帧给 [DONE]
+// （实测 deepseek-v4.1-flash-eco 两帧相隔约 1ms），客户端收到 finish_reason
+// 就可能关流。这里只看终止语义，供代理识别“客户端其实已拿到完整结果”。
+func SSEIsTerminal(line []byte, proto string) bool {
+	if !bytes.HasPrefix(line, []byte("data:")) {
+		return false
+	}
+	payload := bytes.TrimSpace(line[5:])
+	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
+		return false
+	}
+	var d map[string]any
+	if err := json.Unmarshal(payload, &d); err != nil {
+		return false
+	}
+	switch proto {
+	case ProtoMessages:
+		t, _ := d["type"].(string)
+		if t == "message_stop" {
+			return true
+		}
+		if t == "message_delta" {
+			if sr, ok := mapOf(d["delta"])["stop_reason"].(string); ok && sr != "" {
+				return true
+			}
+		}
+		return false
+	case ProtoResponses:
+		t, _ := d["type"].(string)
+		return t == "response.completed" || t == "response.failed" ||
+			t == "response.incomplete"
+	}
+	for _, ch := range listOf(d["choices"]) {
+		if fr, ok := mapOf(ch)["finish_reason"].(string); ok && fr != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func listOf(v any) []any {
 	if l, ok := v.([]any); ok {
 		return l

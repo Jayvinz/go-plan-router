@@ -554,3 +554,112 @@ func TestTLSSessionResumed(t *testing.T) {
 		t.Fatalf("重连没命中会话票据 (DidResume=false), 说明 TLS 会话缓存没生效")
 	}
 }
+
+type chunkSeqReader struct {
+	chunks [][]byte
+}
+
+func (r *chunkSeqReader) Read(p []byte) (int, error) {
+	if len(r.chunks) == 0 {
+		return 0, io.EOF
+	}
+	c := r.chunks[0]
+	r.chunks = r.chunks[1:]
+	return copy(p, c), nil
+}
+
+func finishDoneClassifier(chunk []byte) (bool, bool) {
+	s := string(chunk)
+	return strings.Contains(s, "finish"), strings.Contains(s, "[DONE]")
+}
+
+func TestStreamCoalescedMergesFinishWithDone(t *testing.T) {
+	var c Client
+	r := &chunkSeqReader{chunks: [][]byte{
+		[]byte("data: chunk\n\n"),
+		[]byte("data: finish\n\n"),
+		[]byte("data: [DONE]\n\n"),
+	}}
+	var got []string
+	err := c.StreamCoalesced(r, time.Second, 200*time.Millisecond,
+		finishDoneClassifier, func(chunk []byte) error {
+			got = append(got, string(chunk))
+			return nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != "data: chunk\n\n" ||
+		got[1] != "data: finish\n\ndata: [DONE]\n\n" {
+		t.Fatalf("终止帧与结束标记应合并成一次回调, got=%q", got)
+	}
+}
+
+func TestStreamCoalescedFinishAndDoneSameChunkNotHeld(t *testing.T) {
+	var c Client
+	r := &chunkSeqReader{chunks: [][]byte{
+		[]byte("data: finish\n\ndata: [DONE]\n\n"),
+	}}
+	var got int
+	err := c.StreamCoalesced(r, time.Second, 200*time.Millisecond,
+		finishDoneClassifier, func(chunk []byte) error {
+			got++
+			return nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 1 {
+		t.Fatalf("同一块里已带 [DONE] 不该再扣留, 回调 %d 次", got)
+	}
+}
+
+func TestStreamCoalescedGraceReleasesHeldChunk(t *testing.T) {
+	var c Client
+	pr, pw := io.Pipe()
+	var mu sync.Mutex
+	var got []string
+	done := make(chan error, 1)
+	go func() {
+		done <- c.StreamCoalesced(pr, time.Second, 60*time.Millisecond,
+			finishDoneClassifier, func(chunk []byte) error {
+				mu.Lock()
+				got = append(got, string(chunk))
+				mu.Unlock()
+				return nil
+			})
+	}()
+	if _, err := pw.Write([]byte("data: finish\n\n")); err != nil {
+		t.Fatal(err)
+	}
+	// 超过 grace 还没等到下一块：必须把已攒的块放出去，不能无限扣住尾帧。
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for {
+		mu.Lock()
+		n := len(got)
+		mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("grace 到期后仍没放行被扣留的终止帧")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	first := got[0]
+	mu.Unlock()
+	if first != "data: finish\n\n" {
+		t.Fatalf("grace 放行内容不对: %q", first)
+	}
+	_, _ = pw.Write([]byte("data: [DONE]\n\n"))
+	_ = pw.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 2 || got[1] != "data: [DONE]\n\n" {
+		t.Fatalf("后续块应正常下发, got=%q", got)
+	}
+}
