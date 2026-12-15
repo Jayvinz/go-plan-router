@@ -1,0 +1,531 @@
+package config
+
+import (
+	"encoding/base64"
+	"errors"
+	"flag"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	// DefaultPort 刻意避开常见范围。8000 / 8080 / 8787 / 3000 这些是各类开发
+	// 工具的重灾区，撞上之后报的是 "address already in use"，而用户很难想到
+	// 是别的软件占着。45104 落在注册端口的冷门区间（也避开 49152+ 的临时
+	// 端口段，那里是系统随机分配的，更容易被抢），实测可绑定。
+	DefaultPort = 45104
+	DefaultHost = "127.0.0.1"
+
+	// Redirect / 内部标识用的版本串。
+	Version = "6.0.0"
+	// UserAgent 是打给上游的 UA。
+	UserAgent = "workbuddy-local-bridge/6.0"
+)
+
+// ProxyConfig 描述上游网络代理（只影响打给上游的流量，不影响本机监听）。
+type ProxyConfig struct {
+	Scheme   string
+	Host     string
+	Port     int
+	User     string
+	Password string
+	IsSOCKS  bool
+	Enabled  bool
+}
+
+// ParseProxyConfig 解析 http:// 或 socks5:// 形式的上游代理。
+//
+// 支持两种协议：http(s) 走 CONNECT；socks5/socks5h 走内置握手，域名交给
+// 代理解析（这样代理后面的服务可以只有内网名）。凭据写在 URL 里。
+func ParseProxyConfig(raw string, enabled bool) ProxyConfig {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ProxyConfig{}
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "" {
+		scheme = "http"
+	}
+	p := ProxyConfig{Scheme: scheme, Host: u.Hostname()}
+	defPort := 80
+	if strings.HasPrefix(scheme, "socks") {
+		defPort = 1080
+		p.IsSOCKS = true
+	}
+	p.Port = defPort
+	if ps := u.Port(); ps != "" {
+		if n, err := strconv.Atoi(ps); err == nil {
+			p.Port = n
+		}
+	}
+	if u.User != nil {
+		p.User = u.User.Username()
+		p.Password, _ = u.User.Password()
+	}
+	p.Enabled = enabled && p.Host != ""
+	return p
+}
+
+// Label 给启动横幅用。密码永远不进这个字符串。
+func (p ProxyConfig) Label() string {
+	if p.Host == "" {
+		return "未配置"
+	}
+	shown := fmt.Sprintf("%s://%s:%d", p.Scheme, p.Host, p.Port)
+	if !p.Enabled {
+		return shown + " (已禁用)"
+	}
+	return shown
+}
+
+// AuthHeader 返回 Proxy-Authorization 的值；没有凭据时返回空串。
+func (p ProxyConfig) AuthHeader() string {
+	if p.User == "" && p.Password == "" {
+		return ""
+	}
+	token := base64.StdEncoding.EncodeToString([]byte(p.User + ":" + p.Password))
+	return "Basic " + token
+}
+
+// Options 是进程级配置。命令行 > 通用环境变量 > 老环境变量 > 默认。
+type Options struct {
+	Dir  string // 实例目录：.env / metrics.db / .instance.json 都在这里
+	Name string // 实例名，面板与横幅上显示，用来区分同时运行的多个实例
+
+	Host         string
+	Port         int
+	AutoPort     bool
+	AutoPortSpan int
+	Force        bool
+
+	DBPath      string
+	SessionMode string
+	MaxSessions int
+	Strip       bool
+	SyncModels  bool
+
+	KeyMode    string
+	KeysRaw    string
+	SingleKey  string
+	AccessKeys []string
+
+	LogMode     string // prod | debug
+	LogFile     string
+	LogMaxBytes int64
+	LogBackups  int
+
+	Provider          Provider
+	SendSessionHeader bool
+	Base              string
+	BaseNormalized    bool
+	Endpoints         Endpoints
+
+	Proxy            ProxyConfig
+	TimeoutConnect   time.Duration
+	TimeoutTTFT      time.Duration
+	TimeoutIdle      time.Duration
+	PoolIdle         time.Duration
+	PoolMaxIdle      int
+	TCPKeepAlive     bool
+	BreakerThreshold int
+	BreakerOpen      time.Duration
+	Warnings         []string
+}
+
+// Debug 是日志等级的便捷判断。
+func (o *Options) Debug() bool { return o.LogMode == "debug" }
+
+// Loopback 判断监听地址是不是只对本机开放。
+func (o *Options) Loopback() bool {
+	switch o.Host {
+	case "127.0.0.1", "localhost", "::1", "[::1]":
+		return true
+	}
+	return false
+}
+
+// InstanceFile 是实例登记文件的名字（放在实例目录下）。
+const InstanceFile = ".instance.json"
+
+func envFloat(warn *[]string, name string, def float64) float64 {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return def
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		*warn = append(*warn, fmt.Sprintf("%s=%q 不是数字, 忽略 (用默认 %g)", name, raw, def))
+		return def
+	}
+	return v
+}
+
+func envInt(warn *[]string, name string, def int) int {
+	return int(envFloat(warn, name, float64(def)))
+}
+
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+// prescanDir 在正式解析之前先找出 --dir，因为 .env 必须从实例目录读，
+// 而 .env 里的值又要作为其余 flag 的默认值。
+func prescanDir(args []string) string {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		for _, name := range []string{"--dir", "-dir"} {
+			if a == name && i+1 < len(args) {
+				return args[i+1]
+			}
+			if strings.HasPrefix(a, name+"=") {
+				return strings.TrimPrefix(a, name+"=")
+			}
+		}
+	}
+	return ""
+}
+
+// PrescanDir 在正式解析之前找出 --dir。main 需要在 Parse 之前就知道实例
+// 目录，.env 得从那里读 —— 而 .env 里的值又要当其余 flag 的默认值。
+func PrescanDir(args []string) string {
+	return absDir(firstNonEmpty(prescanDir(args), os.Getenv("PROXY_DIR")))
+}
+
+func absDir(dir string) string {
+	if dir == "" {
+		if cwd, err := os.Getwd(); err == nil {
+			return cwd
+		}
+		return "."
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		return abs
+	}
+	return dir
+}
+
+// Parse 解析配置。dotenv 已经先读过了（见 LoadDotEnv）。
+func Parse(args []string) (*Options, error) {
+	warn := []string{}
+	dir := PrescanDir(args)
+
+	o := &Options{
+		Dir:          dir,
+		Host:         firstNonEmpty(os.Getenv("HOST"), DefaultHost),
+		Port:         envInt(&warn, "PORT", DefaultPort),
+		AutoPort:     IsTruthy(os.Getenv("PROXY_AUTO_PORT")),
+		AutoPortSpan: envInt(&warn, "PROXY_AUTO_PORT_SPAN", 20),
+		SessionMode:  firstNonEmpty(os.Getenv("PROXY_SESSION_MODE"), "conv"),
+		MaxSessions:  1024,
+		Strip:        true,
+		SyncModels:   true,
+		KeyMode:      firstNonEmpty(EnvFirst("UPSTREAM_KEY_MODE", "OPENCODE_KEY_MODE"), "serial"),
+		KeysRaw:      EnvFirst("UPSTREAM_API_KEYS", "OPENCODE_API_KEYS"),
+		SingleKey:    EnvFirst("UPSTREAM_API_KEY", "OPENCODE_API_KEY"),
+		LogMode:      firstNonEmpty(os.Getenv("PROXY_LOG_MODE"), "prod"),
+		LogFile:      os.Getenv("PROXY_LOG"),
+		LogMaxBytes:  int64(envFloat(&warn, "PROXY_LOG_MAX_MB", 8.0) * (1 << 20)),
+		LogBackups:   envInt(&warn, "PROXY_LOG_BACKUPS", 3),
+		DBPath:       os.Getenv("METRICS_DB"),
+		Name:         firstNonEmpty(os.Getenv("PROXY_NAME"), os.Getenv("PROXY_INSTANCE_NAME")),
+
+		TimeoutConnect:   secs(envFloat(&warn, "UPSTREAM_TIMEOUT_CONNECT", 15)),
+		TimeoutTTFT:      secs(envFloat(&warn, "UPSTREAM_TIMEOUT_TTFT", 65)),
+		TimeoutIdle:      secs(envFloat(&warn, "UPSTREAM_TIMEOUT_IDLE", 35)),
+		PoolIdle:         secs(envFloat(&warn, "UPSTREAM_POOL_IDLE_SECONDS", 90)),
+		PoolMaxIdle:      envInt(&warn, "UPSTREAM_POOL_MAX_IDLE", 64),
+		TCPKeepAlive:     !IsFalsy(os.Getenv("UPSTREAM_TCP_KEEPALIVE")),
+		BreakerThreshold: envInt(&warn, "UPSTREAM_BREAKER_THRESHOLD", 5),
+		BreakerOpen:      secs(envFloat(&warn, "UPSTREAM_BREAKER_OPEN_SECONDS", 15)),
+		Proxy: ParseProxyConfig(EnvFirst("UPSTREAM_PROXY"),
+			!IsFalsy(os.Getenv("UPSTREAM_PROXY_ENABLED"))),
+	}
+	o.Warnings = warn
+
+	fs := flag.NewFlagSet("opencode-go-proxy", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	var (
+		apiKeys    stringList
+		accessKeys stringList
+	)
+	fs.StringVar(&o.Dir, "dir", o.Dir, "实例目录: .env / metrics.db / .instance.json 的所在 (默认当前目录)")
+	fs.StringVar(&o.Name, "name", o.Name, "实例名, 面板与横幅上显示 (默认目录名), 用于区分同时运行的多个实例")
+	fs.StringVar(&o.Host, "host", o.Host, "监听地址: 127.0.0.1 只允许本机 (默认); 0.0.0.0 或具体网卡 IP 允许外部访问 —— 此时必须配置访问口令")
+	fs.IntVar(&o.Port, "port", o.Port, fmt.Sprintf("监听端口 (默认 %d, 也可用 PORT 环境变量)", DefaultPort))
+	fs.BoolVar(&o.AutoPort, "auto-port", o.AutoPort, "端口被占用时自动向上找一个空闲端口 (实际端口会写进 .instance.json 并打到横幅)")
+	fs.IntVar(&o.AutoPortSpan, "auto-port-span", o.AutoPortSpan, "自动找端口时最多向上尝试几个")
+	fs.BoolVar(&o.Force, "force", false, "忽略同目录已有实例的检查, 强行启动")
+	fs.StringVar(&o.DBPath, "db", o.DBPath, "指标库路径 (默认 <dir>/metrics.db)")
+	fs.StringVar(&o.SessionMode, "session-mode", o.SessionMode,
+		"缓存命名空间的定键方式: conv=按客户端 X-Conversation-ID (默认); prefix=按消息指纹最长前缀; first-user=按前三条消息; off=每次新键")
+	fs.IntVar(&o.MaxSessions, "max-sessions", o.MaxSessions, "会话指纹表容量上限")
+	fs.Bool("no-strip", false, "不做时间类易变文本归一化")
+	fs.Bool("no-sync", false, "启动时不拉模型目录")
+	fs.Var(&apiKeys, "api-keys", "服务端上游 key, 可重复; 支持 LABEL=KEY (覆盖 UPSTREAM_API_KEYS)")
+	fs.StringVar(&o.KeyMode, "key-mode", o.KeyMode, "多 key 模式: serial=用完一个换下一个 (默认); balance=按会话粘性分摊")
+	fs.String("upstream-provider", "", "上游提供商类型: auto (默认) / opencode / generic")
+	fs.Bool("session-header", false, "强制向上游发送 x-opencode-session 头")
+	fs.Bool("no-session-header", false, "强制不发送 x-opencode-session 头")
+	fs.String("upstream-proxy", "", "上游网络代理: http://host:port 或 socks5://host:port (覆盖 UPSTREAM_PROXY)")
+	fs.Bool("no-upstream-proxy", false, "禁用上游代理")
+	fs.Float64("timeout-connect", o.TimeoutConnect.Seconds(), "上游建连超时 (秒): DNS + TCP + 代理握手 + TLS")
+	fs.Float64("timeout-ttft", o.TimeoutTTFT.Seconds(), "发出请求到收到响应头的超时 (秒)")
+	fs.Float64("timeout-idle", o.TimeoutIdle.Seconds(), "流式响应两个 chunk 之间的最大间隔 (秒)")
+	fs.Float64("pool-idle", o.PoolIdle.Seconds(), "空闲连接回收时间 (秒)")
+	fs.Bool("no-keepalive", false, "关闭上游连接的 TCP keepalive")
+	fs.Int("breaker-threshold", o.BreakerThreshold, "连续失败多少次后熔断上游 (0 表示关闭)")
+	fs.Float64("breaker-open", o.BreakerOpen.Seconds(), "熔断后快速失败持续秒数")
+	fs.Var(&accessKeys, "access-key", "启用下游访问鉴权, 客户端需带 Authorization: Bearer KEY; 可重复")
+	fs.Bool("public", false, "显式关闭下游访问鉴权 (覆盖 PROXY_ACCESS_KEYS)")
+	fs.StringVar(&o.LogMode, "log-mode", o.LogMode, "日志详细程度: prod 只留精炼结论 (默认); debug 加逐阶段耗时")
+	fs.Bool("debug", false, "等同 --log-mode debug")
+	fs.StringVar(&o.LogFile, "log-file", o.LogFile, "日志落盘路径 (默认不落盘, 只输出到控制台)")
+	fs.Float64("log-max-mb", float64(o.LogMaxBytes)/(1<<20), "单个日志文件大小上限 MB (0 表示不限)")
+	fs.IntVar(&o.LogBackups, "log-backups", o.LogBackups, "轮转保留份数 (0 表示不保留直接清空)")
+	fs.Bool("version", false, "打印版本后退出")
+
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	if rest := fs.Args(); len(rest) > 0 {
+		return nil, fmt.Errorf("无法识别的参数: %s", strings.Join(rest, " "))
+	}
+
+	// 目录与名称：--dir 可能被改过，重新归一。名称默认取目录名，这样两个
+	// 目录下的实例在面板上天然能区分开。
+	o.Dir = absDir(o.Dir)
+	if o.Name == "" || o.Name == "." {
+		o.Name = filepath.Base(o.Dir)
+	}
+
+	if fs.Lookup("version").Value.String() == "true" {
+		return o, ErrVersionRequested
+	}
+
+	// --debug 是 --log-mode debug 的简写，保留兼容性。
+	if boolFlag(fs, "debug") {
+		o.LogMode = "debug"
+	}
+	o.Strip = !boolFlag(fs, "no-strip")
+	o.SyncModels = !boolFlag(fs, "no-sync")
+	if boolFlag(fs, "public") {
+		o.AccessKeys = nil
+	} else if len(accessKeys) > 0 {
+		o.AccessKeys = splitKeyList(strings.Join(accessKeys, ","))
+	} else {
+		o.AccessKeys = splitKeyList(os.Getenv("PROXY_ACCESS_KEYS"))
+	}
+	if len(apiKeys) > 0 {
+		o.KeysRaw = strings.Join(apiKeys, "\n")
+	}
+
+	// 稳定性参数：下限挡住 0 / 负数 —— 一个 0 秒的超时会让每个请求立刻失败。
+	o.TimeoutConnect = clampSecs(floatFlag(fs, "timeout-connect"), 0.5)
+	o.TimeoutTTFT = clampSecs(floatFlag(fs, "timeout-ttft"), 0.5)
+	o.TimeoutIdle = clampSecs(floatFlag(fs, "timeout-idle"), 0.5)
+	o.PoolIdle = clampSecs(floatFlag(fs, "pool-idle"), 1.0)
+	if o.PoolMaxIdle < 1 {
+		o.PoolMaxIdle = 1
+	}
+	if boolFlag(fs, "no-keepalive") {
+		o.TCPKeepAlive = false
+	}
+	o.BreakerThreshold = intFlag(fs, "breaker-threshold")
+	if o.BreakerThreshold < 0 {
+		o.BreakerThreshold = 0
+	}
+	o.BreakerOpen = clampSecs(floatFlag(fs, "breaker-open"), 0.1)
+	o.LogMaxBytes = int64(floatFlag(fs, "log-max-mb") * (1 << 20))
+
+	o.resolveUpstream(fs)
+
+	if proxyURL := stringFlag(fs, "upstream-proxy"); proxyURL != "" {
+		o.Proxy = ParseProxyConfig(proxyURL, true)
+	}
+	if boolFlag(fs, "no-upstream-proxy") {
+		o.Proxy.Enabled = false
+	}
+	if o.MaxSessions < 16 {
+		o.MaxSessions = 16
+	}
+	switch o.SessionMode {
+	case "conv", "prefix", "first-user", "off":
+	default:
+		o.Warnings = append(o.Warnings,
+			fmt.Sprintf("PROXY_SESSION_MODE=%q 无效 (应为 conv/prefix/first-user/off), 按 conv 处理", o.SessionMode))
+		o.SessionMode = "conv"
+	}
+	if o.LogMode != "debug" {
+		o.LogMode = "prod"
+	}
+	if o.DBPath == "" {
+		o.DBPath = filepath.Join(o.Dir, "metrics.db")
+	}
+	return o, nil
+}
+
+// ErrVersionRequested 由 main 识别并打印版本。
+var ErrVersionRequested = errors.New("version requested")
+
+func secs(v float64) time.Duration { return time.Duration(v * float64(time.Second)) }
+
+func clampSecs(v, min float64) time.Duration {
+	if v < min {
+		v = min
+	}
+	return secs(v)
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func boolFlag(fs *flag.FlagSet, name string) bool {
+	f := fs.Lookup(name)
+	if f == nil {
+		return false
+	}
+	b, _ := strconv.ParseBool(f.Value.String())
+	return b
+}
+
+func floatFlag(fs *flag.FlagSet, name string) float64 {
+	f := fs.Lookup(name)
+	if f == nil {
+		return 0
+	}
+	v, _ := strconv.ParseFloat(f.Value.String(), 64)
+	return v
+}
+
+func intFlag(fs *flag.FlagSet, name string) int {
+	return int(floatFlag(fs, name))
+}
+
+func stringFlag(fs *flag.FlagSet, name string) string {
+	f := fs.Lookup(name)
+	if f == nil {
+		return ""
+	}
+	return f.Value.String()
+}
+
+// resolveUpstream 复刻原来的地址推导顺序：
+//
+//	显式 *_URL > UPSTREAM_BASE_URL 拼接 > 老变量的完整地址推导 > 默认值
+//
+// 其中 provider 决定模板，也决定发不发 x-opencode-session。
+func (o *Options) resolveUpstream(fs *flag.FlagSet) {
+	o.Base = EnvFirst("UPSTREAM_BASE_URL")
+	o.BaseNormalized = false
+	if o.Base != "" {
+		o.Base, o.BaseNormalized = NormalizeBase(o.Base)
+	}
+
+	overrides := map[string]string{
+		"chat":      EnvFirst("UPSTREAM_CHAT_URL"),
+		"responses": EnvFirst("UPSTREAM_RESPONSES_URL", "OPENCODE_UPSTREAM_RESPONSES"),
+		"messages":  EnvFirst("UPSTREAM_MESSAGES_URL", "OPENCODE_UPSTREAM_MESSAGES"),
+		"models":    EnvFirst("UPSTREAM_MODELS_URL", "OPENCODE_UPSTREAM_MODELS"),
+	}
+	legacyChat := EnvFirst("UPSTREAM_URL", "OPENCODE_UPSTREAM")
+	// 只设了老地址变量、没设新写法 => 升级上来的老配置，auto 必须继续按
+	// OpenCode 处理，否则指向自搭网关时会突然丢掉 x-opencode-session。
+	legacy := EnvFirst("OPENCODE_UPSTREAM") != "" &&
+		EnvFirst("UPSTREAM_BASE_URL", "UPSTREAM_CHAT_URL", "UPSTREAM_URL") == ""
+
+	inferred := o.Base
+	if inferred == "" {
+		inferred = firstNonEmpty(overrides["chat"], legacyChat, DefaultBase)
+	}
+	configured := os.Getenv("UPSTREAM_PROVIDER")
+	if v := stringFlag(fs, "upstream-provider"); v != "" {
+		configured = v
+	}
+	o.Provider = ResolveProvider(inferred, configured, legacy)
+
+	if o.Base != "" {
+		eps := EndpointsFromBase(o.Base, o.Provider)
+		o.Endpoints = Endpoints{
+			Chat:      firstNonEmpty(overrides["chat"], eps.Chat),
+			Responses: firstNonEmpty(overrides["responses"], eps.Responses),
+			Messages:  firstNonEmpty(overrides["messages"], eps.Messages),
+			Models:    firstNonEmpty(overrides["models"], eps.Models),
+		}
+	} else {
+		chat := firstNonEmpty(overrides["chat"], legacyChat, DefaultChat)
+		models := ModelsURL(chat)
+		if chat == DefaultChat {
+			models = DefaultModel
+		}
+		o.Endpoints = Endpoints{
+			Chat:      chat,
+			Responses: SiblingURL(chat, "responses"),
+			Messages:  MessagesURL(chat),
+			Models:    models,
+		}
+		if overrides["models"] != "" {
+			o.Endpoints.Models = overrides["models"]
+		}
+		if overrides["responses"] != "" {
+			o.Endpoints.Responses = overrides["responses"]
+		}
+		if overrides["messages"] != "" {
+			o.Endpoints.Messages = overrides["messages"]
+		}
+		if overrides["chat"] != "" {
+			o.Endpoints.Chat = overrides["chat"]
+		}
+	}
+
+	// 会话头：auto 跟随 provider，显式 1/0 覆盖。
+	raw := strings.TrimSpace(os.Getenv("UPSTREAM_SEND_SESSION_HEADER"))
+	auto := raw == "" || strings.EqualFold(raw, "auto")
+	o.SendSessionHeader = o.Provider == ProviderOpenCode
+	if !auto {
+		if IsTruthy(raw) {
+			o.SendSessionHeader = true
+		} else if IsFalsy(raw) {
+			o.SendSessionHeader = false
+		} else {
+			o.Warnings = append(o.Warnings,
+				fmt.Sprintf("UPSTREAM_SEND_SESSION_HEADER=%q 无效 (应为 auto/1/0), 按 auto 处理", raw))
+		}
+	}
+	// 命令行 --upstream-provider 改了类型时，只有 auto 才跟着变。
+	if fs.Lookup("upstream-provider") != nil && stringFlag(fs, "upstream-provider") != "" && auto {
+		o.SendSessionHeader = o.Provider == ProviderOpenCode
+	}
+	if boolFlag(fs, "session-header") {
+		o.SendSessionHeader = true
+	}
+	if boolFlag(fs, "no-session-header") {
+		o.SendSessionHeader = false
+	}
+}
+
+func splitKeyList(raw string) []string {
+	out := []string{}
+	for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r'
+	}) {
+		if k := strings.TrimSpace(part); k != "" {
+			out = append(out, k)
+		}
+	}
+	return out
+}

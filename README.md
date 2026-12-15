@@ -6,7 +6,7 @@
 Anthropic Messages，各走各的原生端点，不做协议互转 —— 补上客户端表单填不进去的
 `x-opencode-session`，并附一个本地看板：token、费用、延迟、提示词缓存命中率。
 
-零依赖 · 单文件 · Python 3.8+
+**Go 单二进制 · 零运行时依赖 · 一个进程一个目录一份数据**
 
 ```
 你的客户端 ──▶ /v1/chat/completions ─┐
@@ -40,9 +40,7 @@ Anthropic Messages，各走各的原生端点，不做协议互转 —— 补上
 > [三协议对照](docs/protocols.md#4-缓存归属最反直觉的一条)。
 
 所以必须有个进程夹在中间：接下一个请求、把头加上、发给上游、再把回答流式转回来。
-整个项目就这一件事 —— 具体加了哪几个头、会话 id 怎么算出来的，见
-[参考手册](docs/reference.md#请求头是怎么加上的)。看板、统计、缓存诊断都长在
-它上面 —— 请求既然过了你自己的进程，顺手记一下就是。
+看板、统计、缓存诊断都长在它上面 —— 请求既然过了你自己的进程，顺手记一下就是。
 
 > 这不是某一个客户端的毛病。自定义服务商表单基本都是「地址 + key + 模型」；任何
 > 要求专用请求头的上游，从这类客户端都进不去。通用的解法只有一个：把请求终止在
@@ -52,59 +50,75 @@ Anthropic Messages，各走各的原生端点，不做协议互转 —— 补上
 
 ## 快速开始
 
-### 1. 拿到 API Key
+### 1. 构建
+
+需要 **Go 1.26+**（`go.mod` 里写明的版本；更旧的 Go 会自动下载对应工具链，`GOTOOLCHAIN=auto` 是默认值）。项目不依赖 cgo，SQLite 用纯 Go 实现，所以交叉编译只要几行：
+
+```bash
+git clone https://github.com/Jayvinz/opencode-go-proxy.git
+cd opencode-go-proxy
+
+go build -o opencode-go-proxy ./cmd/opencode-go-proxy
+
+# 或者装到 $GOBIN
+go install ./cmd/opencode-go-proxy
+```
+
+也可以直接从 [Releases](https://github.com/Jayvinz/opencode-go-proxy/releases)
+下编译好的单文件（Windows / Linux / macOS，amd64 与 arm64）。
+
+### 2. 拿到 API Key
 
 在 OpenCode 创建一个 API Key，形如 `oc_sk_...`。
 
 上游 key 只留在**服务端**，客户端永远不自带。一个 key 就能跑起来，之后要多个号轮换
 见[参考手册](docs/reference.md#上游-api-key)。
 
-### 2. 配置
+### 3. 配置
+
+在任何你打算放数据的地方建一个实例目录：
 
 ```bash
-git clone https://github.com/Jayvinz/opencode-go-proxy.git
-cd opencode-go-proxy
-
-cp .env.example .env      # Windows 用 copy .env.example .env
+mkdir -p ~/svc/opencode-proxy && cd ~/svc/opencode-proxy
+cp /path/to/repo/.env.example .env      # Windows 用 copy
 # 然后编辑 .env，填入 OPENCODE_API_KEY
 ```
 
-### 3. 启动
+`.env` 由程序自己从**实例目录**读 —— 不经过启动脚本，所以自启、双击、容器里跑的
+行为完全一致。
 
-**macOS / Linux**
-
-```bash
-chmod +x scripts/start.sh
-./scripts/start.sh
-```
-
-**Windows**
-
-```bat
-scripts\start.bat
-```
-
-或者直接跑脚本，三个系统通用：
+### 4. 启动
 
 ```bash
-python3 proxy.py --port 45104 --log-file cache.log
+./opencode-go-proxy                # 当前目录就是实例目录
 ```
 
 正常会看到：
 
 ```
-[proxy] 监听     http://127.0.0.1:45104   (v5 / sqlite)
+[proxy] 已配置 1 个上游 key
+[proxy] 下游访问鉴权: 未开启 (仅本机可访问)
+[proxy] 模型目录已同步 12 个
+[proxy] 监听     http://127.0.0.1:45104   (v6.0.0 / sqlite)
+[proxy] 实例     opencode-proxy · /home/me/svc/opencode-proxy
 [proxy] 面板     http://127.0.0.1:45104/
-[proxy] 数据库   ./metrics.db
+[proxy] 数据库   /home/me/svc/opencode-proxy/metrics.db
 [proxy] 会话     mode=conv max=1024
 [proxy] 提供商   opencode  会话头=发送
 [proxy] 上游     https://opencode.ai/inference/go/openai/v1/chat/completions
 [proxy] 上游代理 未配置
+[proxy] 超时     建连 15s / 首字 65s / 流内 35s
+[proxy] 连接     池空闲 90s · TCP keepalive 开
+[proxy] 熔断     5 次连续失败 -> 快速失败 15s
 [proxy] 上游key  n=1 mode=serial available=1
-[proxy] 缓存诊断 已开启 -> cache.log
+[proxy] 模型地址 http://127.0.0.1:45104/v1/chat/completions
+[proxy] 响应端点 http://127.0.0.1:45104/v1/responses  -> .../openai/v1/responses
+[proxy] 消息端点 http://127.0.0.1:45104/v1/messages   -> .../anthropic/v1/messages
+[proxy] 日志     prod -> (仅控制台)
+[proxy] 缓存诊断 已开启
 ```
 
-### 4. 把客户端指过来
+### 5. 把客户端指过来
 
 ```bash
 curl http://127.0.0.1:45104/v1/chat/completions \
@@ -118,17 +132,51 @@ curl http://127.0.0.1:45104/v1/chat/completions \
 `Authorization` 里放的是**访问口令**，而且只有开了鉴权时才需要 —— 那种情况下把
 `unused` 换成口令。上游 key 从不经客户端传递。
 
-### 5. 可选：开机自启
+### 6. 可选：开机自启
 
 ```bash
-python scripts/autostart.py install     # 注册
-python scripts/autostart.py status      # 查看是否已注册 / 在跑
-python scripts/autostart.py uninstall   # 移除
+./opencode-go-proxy autostart install     # 注册（写进当前目录与端口）
+./opencode-go-proxy autostart status      # 查看是否已注册 / 在跑
+./opencode-go-proxy autostart uninstall   # 移除
 ```
 
-不需要管理员权限，也不需要编译。端口和监听地址会写进服务定义，避免「手动跑在 A
-端口、服务却起在 B 端口」。三个平台各自的机制（systemd 用户级 unit / launchd
-agent / Windows `.vbs`）见[参考手册](docs/reference.md#部署与访问控制)。
+不需要管理员权限：Linux 写 systemd 用户单元，macOS 写 launchd agent，Windows 写
+启动文件夹里的 `.vbs`（隐藏窗口）。端口、目录、日志路径都会写进服务定义，避免
+「手动跑在 A 端口、服务却起在 B 端口」。三个平台各自的机制见
+[参考手册](docs/reference.md#部署与访问控制)。
+
+---
+
+## 多实例
+
+**一个目录 = 一个实例。** 同一个二进制可以在不同目录里同时跑很多份，各自一份
+`.env`、一份 `metrics.db`、一个端口，互不干扰。
+
+```bash
+# 正式账号
+cd ~/svc/opencode-proxy      && ./opencode-go-proxy --name prod
+# 另一个账号 / 测试环境
+cd ~/svc/opencode-proxy-test && ./opencode-go-proxy --name test --port 45204
+```
+
+| 关注点 | 怎么解决 |
+|---|---|
+| 数据混在一起 | 指标库默认 `<dir>/metrics.db`，`.env` 默认 `<dir>/.env` |
+| 端口冲突 | `--port` / `PORT` / `.env` 三级覆盖；被占用时按占用者报告退出 |
+| 端口被占又不想改配置 | `--auto-port`（向上顺延）或 `--port 0`（让系统分配），实际端口写进 `.instance.json` |
+| 面板分不清在看谁 | 面板顶部 `实例 <name>:<port>` 标签，`/health` 与 `/api/summary` 带身份 |
+| 同目录手滑起第二个 | 启动时读 `.instance.json`，发现同目录有活实例就拒绝（退出码 1） |
+
+```bash
+./opencode-go-proxy --dir ~/svc/opencode-proxy-test --port 45204
+```
+
+> 目录默认是**当前工作目录**，不是二进制所在目录 —— 否则把同一个二进制放进 PATH，
+> 所有实例会抢同一份指标库。同一个目录不允许两个实例，也是因为那样两份账会混在
+> 一张表里：SQLite 不会报错，但你再也分不清哪条请求是谁的。确实要共用一份库时加
+> `--force`。
+
+细节与取舍见[参考手册](docs/reference.md#多实例一个目录一个实例)。
 
 ---
 
@@ -208,7 +256,7 @@ Cline、Continue、LiteLLM、各种编辑器的 OpenAI 接入都能用。
 | 接口 | 用途 |
 |---|---|
 | `GET /` | 看板 |
-| `GET /health` | 存活探针，不打上游 |
+| `GET /health` | 存活探针，不打上游；带实例身份 |
 | `GET /api/summary?hours=24` | 汇总 |
 | `GET /api/requests?limit=50&offset=0&hours=24&model=&status=&key=` | 请求明细（分页，总数走 `X-Total-Count` 响应头） |
 | `GET /api/keys?hours=24` | 上游 key 状态与用量 |
@@ -236,7 +284,7 @@ Anthropic 的 content block 翻成 OpenAI 形状，三条路径之间也不会�
 
 所以**换协议是客户端的事**：用 `/v1/chat/completions` 去打一个上游按 Responses 实现
 的模型，仍然会撞上游那层转换的 bug（见下一节），要绕开必须让客户端自己说 Responses
-协议。同理，`/v1/messages` 也不会替你把 Anthropic 请求翻译成 chat 请求去适配别的模型。
+协议。
 
 为什么不做互转：自写的一层转换会成为新的 bug 源，而且和上游已有的翻译叠在一起之后，
 出错时无法判断是哪一层转坏的。少一层，就少一层要排查的东西。
@@ -266,9 +314,7 @@ curl http://127.0.0.1:45104/v1/responses \
 ```
 
 会话头、key 池、记账与 chat 端点完全一致（面板明细里那一行会多一个 `resp` 标记），
-`requests.protocol` 记录走了哪套协议。落点默认由 `UPSTREAM_BASE_URL` 按 provider
-模板拼出（通用服务是 `<base>/responses`），同主机时与 chat 端点共用连接池；要另指
-就设 `UPSTREAM_RESPONSES_URL=<url>`。
+`requests.protocol` 记录走了哪套协议。
 
 ### Anthropic Messages 端点
 
@@ -287,30 +333,13 @@ curl http://127.0.0.1:45104/v1/messages \
 
 记账要按 Anthropic 的口径来：`usage.input_tokens` **只是没命中缓存的剩余部分**，
 总输入 = `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`
-（`cache_creation` 是写缓存，不算命中）。面板的"输入"与命中率用的就是这个总和 ——
-实测一条命中缓存的请求 `input=13 / cache_read=5411`，命中率 99.8%；直接拿
-`input_tokens` 当输入会算出 41623%。
-
-落点默认由 `UPSTREAM_BASE_URL` 按 provider 模板拼出：OpenCode 的 base 是
-`.../inference/go`，拼出 `.../anthropic/v1/messages`；通用服务的 base 带 `/v1`，
-拼出 `<base>/messages`。可用 `UPSTREAM_MESSAGES_URL` 覆盖；同主机共用连接池。
+（`cache_creation` 是写缓存，不算命中）。实测一条命中缓存的请求
+`input=13 / cache_read=5411`，命中率 99.8%；直接拿 `input_tokens` 当输入会算出
+41623%。
 
 `POST /v1/messages/count_tokens` 也一并转发（Claude Code 每轮都会先问一次上下文
 长度）。它不生成、不计费，所以**不进指标库** —— 否则面板会多出一堆 `prompt=0`
 的行，把速度和命中率的统计口径搅乱。
-
-**缓存归属两套协议不同（实测）**：`chat/completions` 与 `responses` 的上游缓存按
-session 命名 —— 同一个 sid 再发一次仍然命中（实测 96–99%），换了 sid 即使内容一字
-不差也 miss；`messages` 按 `cache_control` 断点的内容走，换 sid 照样命中。所以"换会话"只对
-前两者有代价。三条路径的落点、用量字段与全部实测数据见
-[三协议对照](docs/protocols.md)。
-
-既然 sid 就是命名空间，**sid 怎么算就决定了会不会白花钱**。默认的 `--session-mode conv`
-直接拿客户端每个请求都带的 `X-Conversation-ID` 派生：纯函数，重启不失忆，历史中段
-改写也不换键。之前用"消息指纹"算 sid，一次部署重启就能让三个活跃会话多花 $0.0446，
-而 12-12 那天 27 次冷启动里 77% 是内容改写导致的键漂移。没带这个头的客户端（原生
-opencode、curl）自动退回指纹模式，行为不变。细节见
-[会话识别](docs/protocols.md#51-默认改成按客户端的-x-conversation-id-定键)。
 
 ---
 
@@ -318,11 +347,11 @@ opencode、curl）自动退回指纹模式，行为不变。细节见
 
 ### 端口与监听地址
 
-命令行 > 环境变量 > 默认值：
+命令行 > 环境变量 > `.env` > 默认值：
 
 ```bash
-python3 proxy.py --port 45104 --host 127.0.0.1
-PORT=45104 HOST=127.0.0.1 python3 proxy.py
+./opencode-go-proxy --port 45104 --host 127.0.0.1
+PORT=45104 HOST=127.0.0.1 ./opencode-go-proxy
 ```
 
 | `--host` | 谁能访问 |
@@ -333,7 +362,7 @@ PORT=45104 HOST=127.0.0.1 python3 proxy.py
 
 默认端口 **45104** 是刻意选的冷门值 —— `8000` / `8080` / `3000` 在多数机器上都被
 别的软件占着。被占了就换一个 `--port`；启动会以退出码 1 结束并报出占用端口的进程
-（[输出样例](docs/reference.md#端口被占用时)）。
+（[输出样例](docs/reference.md#端口被占用时)），或者加 `--auto-port` 让它自己找。
 
 ### 访问鉴权
 
@@ -341,7 +370,7 @@ PORT=45104 HOST=127.0.0.1 python3 proxy.py
 以外之前，先把这一层打开：
 
 ```bash
-python3 proxy.py --access-key my-secret-token
+./opencode-go-proxy --access-key my-secret-token
 ```
 
 之后客户端必须带 `Authorization: Bearer my-secret-token`。除 `/`（页面本身）和
@@ -393,8 +422,7 @@ UPSTREAM_PROVIDER=auto          # auto / opencode / generic，默认 auto
 `/inference/go`（尾斜杠可有可无）就用 OpenCode 模板，否则用通用模板。
 `UPSTREAM_CHAT_URL` / `UPSTREAM_RESPONSES_URL` / `UPSTREAM_MESSAGES_URL` /
 `UPSTREAM_MODELS_URL` 可分别写完整 URL 覆盖拼出来的地址 —— 只覆盖写了的那一个，
-其余仍从 base 推导。只写 `UPSTREAM_CHAT_URL` 而不给 base 也可以，其余端点按老规则
-从它推导。优先级：**显式 `*_URL` > base 拼接**；同一协议通用名 > 老名。
+其余仍从 base 推导。
 
 > `UPSTREAM_URL` 是上一版的名字，仍作为**完整 chat 地址**的兼容别名保留；
 > `OPENCODE_UPSTREAM` 也照旧按完整地址处理，路径不会被改写。
@@ -406,9 +434,6 @@ UPSTREAM_PROVIDER=auto          # auto / opencode / generic，默认 auto
 显式设置 `UPSTREAM_PROVIDER=opencode|generic` 或
 `UPSTREAM_SEND_SESSION_HEADER=1|0` 可覆盖，命令行对应 `--session-header` /
 `--no-session-header`。
-
-> 只设了老变量（`OPENCODE_UPSTREAM` 等）指向自搭网关时，`auto` 仍按 OpenCode
-> 处理 —— 升级不会突然丢掉这个头。
 
 | 用途 | 通用名 | 老名（仍兼容） |
 |---|---|---|
@@ -453,13 +478,9 @@ UPSTREAM_PROXY_ENABLED=1                    # 设 0 临时关掉，不必删地�
 超时统一记 `504`，错误信息里点名是哪一段（`connect` / `ttft` / `idle` / `body`）。
 命令行 `--timeout-connect` / `--timeout-ttft` / `--timeout-idle`。
 
-模型目录请求（`GET /v1/models` 和启动同步）用的是同一套超时：建连连不上不会
-干等 30 秒，超时后直接回本地缓存的目录。
-
-**连接保活。** 建连后打开 `SO_KEEPALIVE`（Linux / macOS / Windows 各自的探测参数
-都设了），让 NAT、防火墙别静默掐掉空闲连接。`UPSTREAM_TCP_KEEPALIVE=0` 或
-`--no-keepalive` 关闭；池内空闲连接默认 90 秒回收（`UPSTREAM_POOL_IDLE_SECONDS`，
-`--pool-idle`）。
+**连接保活。** 建连后打开 `SO_KEEPALIVE`，让 NAT、防火墙别静默掐掉空闲连接。
+`UPSTREAM_TCP_KEEPALIVE=0` 或 `--no-keepalive` 关闭；池内空闲连接默认 90 秒回收
+（`UPSTREAM_POOL_IDLE_SECONDS`，`--pool-idle`）。
 
 **上游熔断。** 连续 5 次网络错误 / `502` / `503` / `504` 后进入熔断，默认 15 秒内
 **直接**返回 `503` + `Retry-After`，不再打上游；冷却后放一个探测请求，成功即恢复。
@@ -469,7 +490,7 @@ UPSTREAM_PROXY_ENABLED=1                    # 设 0 临时关掉，不必删地�
 
 模型目录端点和 chat 落在同一台机器（同 `host:port`）时**共用同一个熔断器**：上游
 整体挂了，聊天快速失败，模型列表也不会每个请求都去撞一次超时 —— 熔断期间直接
-回本地缓存。模型目录单独指到别的机器时，它有自己的熔断器。
+回本地缓存。
 
 **池指标。** 面板顶部、`/api/summary` 的 `pool` 字段和 `/health` 里都有：复用率、
 失败率（指上游层失败：网络 / 超时 / `502`-`504`）、四类超时计数、熔断状态。排查
@@ -482,6 +503,7 @@ UPSTREAM_PROXY_ENABLED=1                    # 设 0 临时关掉，不必删地�
 | 现象 | 多半是 | 怎么办 |
 |---|---|---|
 | 启动即退出（退出码 1），`端口 ... 无法绑定` | 端口被占 | [结束旧实例或换端口](docs/reference.md#端口被占用时) |
+| 启动即退出，`该目录下已有实例在运行` | 同目录跑了两个 | 换目录，或先结束旧实例（`--force` 可强来） |
 | 所有请求 `401` | 开了鉴权，口令没带或不对 | 带 `Authorization: Bearer <口令>` |
 | 所有请求 `503`，提示没有 key | 池子是空的 | 在 `.env` 里配 `OPENCODE_API_KEY` |
 | `503`，带每个 key 的原因 | 所有 key 都在冷却 / 耗尽 / 无效 | 按原因处理，等待或再加一个 key |
@@ -497,18 +519,14 @@ UPSTREAM_PROXY_ENABLED=1                    # 设 0 临时关掉，不必删地�
 ## 更多
 
 - **[参考手册](docs/reference.md)** —— 前缀缓存的原理与日志怎么看、完整命令行
-  与环境变量、key 池规则、安全说明、性能数据、已知限制、测试体系
+  与环境变量、多实例、key 池规则、安全说明、性能数据、已知限制、测试体系
 - **[三协议对照](docs/protocols.md)** —— chat / responses / messages 的落点、
   用量字段映射、缓存归属与上游限制，一页看完（含实测数字）
-- **`python3 scripts/ci_upstream_proxy.py`** —— 离线验证通用上游配置、HTTP/SOCKS5
-  代理与会话头开关 (内置假上游和假代理，不花额度)
-- **`python3 scripts/ci_upstream_resilience.py`** —— 离线验证超时分层、TCP 保活、
-  熔断与池指标，含模型目录的超时与熔断回退 (假上游可切换"慢响应头/慢流/
-  慢 GET/一直 503")
-- **`python3 scripts/audit_cache_miss.py`** —— 缓存 miss 归因: 按原因排白读的
-  token 与额度 (读 `cache.log` + 指标库)
-- **`python3 bench.py`** / **`bench_live.py`** —— 组件级与端到端压测
-- **`mock_upstream.py`** / **`mock_cache_upstream.py`** —— 不花额度做开发
+- **`opencode-go-proxy analyze-cache --hours 24`** —— 从指标库出缓存 miss 归因：
+  按原因分类，指出白读了多少 token
+- **`opencode-go-proxy mock`** —— 假上游，不花额度做开发与压测
+- **`go test ./...`** —— 全部测试（含端到端：真的构建二进制、两个目录两个端口
+  并行跑）；`go test -short ./...` 跳过端到端
 
 ## 许可证
 

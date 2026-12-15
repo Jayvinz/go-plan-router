@@ -1,0 +1,222 @@
+// Package server 是 HTTP 层：三套协议原样转发 + 面板 API。
+package server
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Jayvinz/opencode-go-proxy/internal/cachediag"
+	"github.com/Jayvinz/opencode-go-proxy/internal/config"
+	"github.com/Jayvinz/opencode-go-proxy/internal/dashboard"
+	"github.com/Jayvinz/opencode-go-proxy/internal/instance"
+	"github.com/Jayvinz/opencode-go-proxy/internal/keypool"
+	"github.com/Jayvinz/opencode-go-proxy/internal/logx"
+	"github.com/Jayvinz/opencode-go-proxy/internal/session"
+	"github.com/Jayvinz/opencode-go-proxy/internal/store"
+	"github.com/Jayvinz/opencode-go-proxy/internal/upstream"
+)
+
+// 下游端点 -> 协议名。协议名同时用于记账（requests.protocol）和响应解析。
+var endpoints = map[string]string{
+	"/v1/chat/completions": "chat",
+	"/chat/completions":    "chat",
+	"/v1/responses":        "responses",
+	"/responses":           "responses",
+	"/v1/messages":         "messages",
+	"/messages":            "messages",
+}
+
+// countTokensEndpoints 是 Anthropic 的"数 token"端点。Claude 客户端每轮都会
+// 先调它，但请求不生成、不计费、也没有 usage 结算 —— 单独转发，不进指标库。
+var countTokensEndpoints = map[string]bool{
+	"/v1/messages/count_tokens": true,
+	"/messages/count_tokens":    true,
+}
+
+// Server 是全部依赖的汇合点。
+type Server struct {
+	opts      *config.Options
+	store     *store.Store
+	keys      *keypool.Pool
+	reg       *session.Registry
+	diag      *cachediag.Diag
+	client    *upstream.Client
+	log       *logx.Logger
+	catalog   *Catalog
+	inst      instance.Info
+	access    []string
+	dashboard []byte
+	started   time.Time
+}
+
+// Deps 是构造 Server 需要的全部依赖。
+type Deps struct {
+	Opts    *config.Options
+	Store   *store.Store
+	Keys    *keypool.Pool
+	Reg     *session.Registry
+	Diag    *cachediag.Diag
+	Client  *upstream.Client
+	Log     *logx.Logger
+	Catalog *Catalog
+	Inst    instance.Info
+}
+
+// New 造一个 server。
+func New(d Deps) *Server {
+	page, err := dashboard.HTML()
+	if err != nil {
+		page = []byte("<h1>dashboard asset missing</h1>")
+	}
+	return &Server{
+		opts: d.Opts, store: d.Store, keys: d.Keys, reg: d.Reg, diag: d.Diag,
+		client: d.Client, log: d.Log, catalog: d.Catalog, inst: d.Inst,
+		access: d.Opts.AccessKeys, dashboard: page, started: time.Now(),
+	}
+}
+
+// ServeHTTP 是所有请求的入口。
+//
+// 用一个大 switch 而不是 ServeMux 的路径模式：鉴权规则与路径前缀有关
+// （/api/* 受保护、/ 与 /health 放行），集中在一处才能一眼看全。
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			// 未捕获的 panic 会让 net/http 直接断开连接，浏览器只看到空的
+			// 响应，而服务端连一行日志都没有。这里至少留下原因。
+			s.log.Error("[ERR ] %s %s -> panic: %v", r.Method, r.URL.Path, rec)
+			s.writeErr(w, 500, fmt.Sprintf("internal error: %v", rec), "server_error")
+		}
+	}()
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		s.handleGet(w, r)
+	case http.MethodPost:
+		s.handlePost(w, r)
+	default:
+		s.writeErr(w, 405, "method not allowed", "invalid_request_error")
+	}
+}
+
+// ---- 鉴权 ----
+
+// checkAccess 比对访问口令，返回错误信息（空串表示放行）。
+//
+// 两个概念现在只剩一个：Authorization **只表示访问口令**，上游 key 永远来自
+// 服务端 key 池。客户端不能自带上游 key —— 否则 Authorization 在不同场景下
+// 含义不同，极易把访问口令错发到上游。
+func (s *Server) checkAccess(authHeader string) string {
+	if len(s.access) == 0 {
+		return ""
+	}
+	raw := strings.TrimSpace(authHeader)
+	if len(raw) >= 7 && strings.EqualFold(raw[:7], "bearer ") {
+		raw = strings.TrimSpace(raw[7:])
+	}
+	if raw == "" {
+		return "proxy access key required: set an Authorization header to one of PROXY_ACCESS_KEYS"
+	}
+	// 逐项常量时间比对：key 数量是个位数，这点开销可以忽略，但能避免按字节
+	// 提前返回造成的计时侧信道。
+	for _, k := range s.access {
+		if subtle.ConstantTimeCompare([]byte(raw), []byte(k)) == 1 {
+			return ""
+		}
+	}
+	return "invalid proxy access key"
+}
+
+// callerOf 给调用方一个稳定的短标识，用来在指标里分组。
+//
+// 只做哈希，不存明文 —— 数据库可能被分享或备份，不该带着凭据。
+func callerOf(authHeader string) string {
+	token := strings.TrimSpace(authHeader)
+	if len(token) >= 7 && strings.EqualFold(token[:7], "bearer ") {
+		token = strings.TrimSpace(token[7:])
+	}
+	sum := sha256.Sum256([]byte(token))
+	return "caller_" + hex.EncodeToString(sum[:])[:8]
+}
+
+// gate 过访问鉴权，返回 (caller, 是否放行)。不放行时已经写好 401。
+func (s *Server) gate(w http.ResponseWriter, r *http.Request) (string, bool) {
+	if len(s.access) == 0 {
+		return "default", true
+	}
+	auth := r.Header.Get("Authorization")
+	if errMsg := s.checkAccess(auth); errMsg != "" {
+		s.noteAuthFail(r, errMsg)
+		s.writeErr(w, 401, errMsg, "authentication_error")
+		return "anonymous", false
+	}
+	return callerOf(auth), true
+}
+
+// noteAuthFail 留一行日志。
+//
+// 以前这里是完全静默的：客户端拿错口令时，服务端既没有访问日志也没有告警，
+// 排查只能从"客户端报 401"反推。只记来源 IP 与路径，口令永远不落日志。
+func (s *Server) noteAuthFail(r *http.Request, msg string) {
+	ip := "?"
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		ip = host
+	} else if r.RemoteAddr != "" {
+		ip = r.RemoteAddr
+	}
+	s.log.Warn("[AUTH] 401 %s %s from %s: %s", r.Method, r.URL.Path, ip, msg)
+}
+
+// ---- 响应 ----
+
+func (s *Server) writeRaw(w http.ResponseWriter, code int, body []byte, ctype string, extra map[string]string) {
+	if ctype == "" {
+		ctype = "application/json; charset=utf-8"
+	}
+	w.Header().Set("Content-Type", ctype)
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.Header().Set("Cache-Control", "no-store")
+	for k, v := range extra {
+		w.Header().Set(k, v)
+	}
+	w.WriteHeader(code)
+	_, _ = w.Write(body)
+}
+
+func (s *Server) writeJSON(w http.ResponseWriter, code int, payload any, extra ...map[string]string) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		body = []byte(`{"error":{"type":"server_error","message":"json encode failed"}}`)
+	}
+	var hdr map[string]string
+	if len(extra) > 0 {
+		hdr = extra[0]
+	}
+	s.writeRaw(w, code, body, "application/json; charset=utf-8", hdr)
+}
+
+func (s *Server) writeErr(w http.ResponseWriter, code int, msg, typ string) {
+	if typ == "" {
+		typ = "proxy_error"
+	}
+	s.writeJSON(w, code, map[string]any{
+		"error": map[string]any{"type": typ, "message": msg},
+	})
+}
+
+// newRID 生成 10 字符的请求标识（日志与面板上用来对齐同一行）。
+func newRID() string {
+	var b [5]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%010x", time.Now().UnixNano()&0xffffffffff)
+	}
+	return hex.EncodeToString(b[:])
+}

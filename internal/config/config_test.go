@@ -1,0 +1,383 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// clearEnv 把与配置有关的环境变量全部清掉，避免开发机上真实的 .env / 环境
+// 污染测试。t.Setenv 会在用例结束时自动还原。
+func clearEnv(t *testing.T) {
+	t.Helper()
+	names := []string{
+		"PORT", "HOST", "PROXY_DIR", "PROXY_NAME", "PROXY_INSTANCE_NAME",
+		"METRICS_DB", "PROXY_SESSION_MODE", "PROXY_LOG", "PROXY_LOG_MODE",
+		"PROXY_LOG_MAX_MB", "PROXY_LOG_BACKUPS", "PROXY_ACCESS_KEYS",
+		"PROXY_AUTO_PORT", "PROXY_AUTO_PORT_SPAN",
+		"UPSTREAM_API_KEY", "UPSTREAM_API_KEYS", "OPENCODE_API_KEY",
+		"OPENCODE_API_KEYS", "UPSTREAM_KEY_MODE", "OPENCODE_KEY_MODE",
+		"UPSTREAM_PROVIDER", "UPSTREAM_SEND_SESSION_HEADER",
+		"UPSTREAM_BASE_URL", "UPSTREAM_CHAT_URL", "UPSTREAM_URL",
+		"OPENCODE_UPSTREAM", "UPSTREAM_RESPONSES_URL",
+		"OPENCODE_UPSTREAM_RESPONSES", "UPSTREAM_MESSAGES_URL",
+		"OPENCODE_UPSTREAM_MESSAGES", "UPSTREAM_MODELS_URL",
+		"OPENCODE_UPSTREAM_MODELS", "UPSTREAM_PROXY",
+		"UPSTREAM_PROXY_ENABLED", "UPSTREAM_TIMEOUT_CONNECT",
+		"UPSTREAM_TIMEOUT_TTFT", "UPSTREAM_TIMEOUT_IDLE",
+		"UPSTREAM_POOL_IDLE_SECONDS", "UPSTREAM_POOL_MAX_IDLE",
+		"UPSTREAM_TCP_KEEPALIVE", "UPSTREAM_BREAKER_THRESHOLD",
+		"UPSTREAM_BREAKER_OPEN_SECONDS", "PROXY_NO_DOTENV",
+	}
+	for _, n := range names {
+		t.Setenv(n, "")
+		_ = os.Unsetenv(n)
+	}
+}
+
+func parseOK(t *testing.T, args ...string) *Options {
+	t.Helper()
+	o, err := Parse(args)
+	if err != nil {
+		t.Fatalf("Parse(%v) 失败: %v", args, err)
+	}
+	return o
+}
+
+func TestDefaultEndpointsMatchOpenCodeTemplate(t *testing.T) {
+	clearEnv(t)
+	o := parseOK(t, "--dir", t.TempDir())
+	if o.Provider != ProviderOpenCode {
+		t.Fatalf("默认 provider = %q, 期望 opencode", o.Provider)
+	}
+	want := Endpoints{
+		Chat:      "https://opencode.ai/inference/go/openai/v1/chat/completions",
+		Responses: "https://opencode.ai/inference/go/openai/v1/responses",
+		Messages:  "https://opencode.ai/inference/go/anthropic/v1/messages",
+		Models:    "https://opencode.ai/inference/go/v1/models",
+	}
+	if o.Endpoints != want {
+		t.Fatalf("默认端点不对:\n got %+v\nwant %+v", o.Endpoints, want)
+	}
+	// 默认端口刻意选冷门值，别在重构里悄悄改成 8080。
+	if o.Port != DefaultPort {
+		t.Fatalf("默认端口 = %d, 期望 %d", o.Port, DefaultPort)
+	}
+	if !o.SendSessionHeader {
+		t.Fatal("opencode 上游必须默认发送 x-opencode-session")
+	}
+}
+
+func TestGenericBaseFromEnv(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("UPSTREAM_BASE_URL", "https://api.example.com/v1")
+	o := parseOK(t, "--dir", t.TempDir())
+	if o.Provider != ProviderGeneric {
+		t.Fatalf("provider = %q, 期望 generic", o.Provider)
+	}
+	if o.Endpoints.Chat != "https://api.example.com/v1/chat/completions" {
+		t.Fatalf("chat = %q", o.Endpoints.Chat)
+	}
+	if o.Endpoints.Messages != "https://api.example.com/v1/messages" {
+		t.Fatalf("messages = %q", o.Endpoints.Messages)
+	}
+	if o.SendSessionHeader {
+		t.Fatal("generic 上游默认不应发送 x-opencode-session（严格校验未知头的上游会 400）")
+	}
+}
+
+func TestBaseNormalizesFullChatURL(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("UPSTREAM_BASE_URL",
+		"https://opencode.ai/inference/go/openai/v1/chat/completions")
+	o := parseOK(t, "--dir", t.TempDir())
+	if !o.BaseNormalized {
+		t.Fatal("把完整 chat 地址填进 base 时应该被识别并改写")
+	}
+	if o.Endpoints.Chat != "https://opencode.ai/inference/go/openai/v1/chat/completions" {
+		t.Fatalf("改写后拼出的 chat = %q", o.Endpoints.Chat)
+	}
+}
+
+func TestExplicitURLWinsOverBase(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("UPSTREAM_BASE_URL", "https://api.example.com/v1")
+	t.Setenv("UPSTREAM_MESSAGES_URL", "https://anthropic.example.com/v1/messages")
+	o := parseOK(t, "--dir", t.TempDir())
+	if o.Endpoints.Messages != "https://anthropic.example.com/v1/messages" {
+		t.Fatalf("显式 messages URL 没生效: %q", o.Endpoints.Messages)
+	}
+	// 只覆盖写了的那一个，其余仍从 base 推导。
+	if o.Endpoints.Chat != "https://api.example.com/v1/chat/completions" {
+		t.Fatalf("没写覆盖的端点不该变: %q", o.Endpoints.Chat)
+	}
+}
+
+func TestLegacyVariablesStillWork(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("OPENCODE_UPSTREAM", "https://gw.example.com/custom/chat/completions")
+	o := parseOK(t, "--dir", t.TempDir())
+	// 只设了老变量 => 升级上来的老配置，auto 必须继续按 OpenCode 处理，
+	// 否则指向自搭网关时会突然丢掉会话头。
+	if o.Provider != ProviderOpenCode {
+		t.Fatalf("provider = %q, 期望 opencode", o.Provider)
+	}
+	if !o.SendSessionHeader {
+		t.Fatal("老变量路径应当继续发送会话头")
+	}
+	if o.Endpoints.Chat != "https://gw.example.com/custom/chat/completions" {
+		t.Fatalf("老变量的完整地址不该被改写: %q", o.Endpoints.Chat)
+	}
+	if o.Endpoints.Responses != "https://gw.example.com/custom/responses" {
+		t.Fatalf("responses 推导 = %q", o.Endpoints.Responses)
+	}
+	if o.Endpoints.Messages != "https://gw.example.com/custom/messages" {
+		t.Fatalf("messages 推导 = %q", o.Endpoints.Messages)
+	}
+}
+
+func TestSiblingAndMessagesURL(t *testing.T) {
+	cases := []struct{ in, sibling, messages, models string }{
+		{
+			"https://h/openai/v1/chat/completions",
+			"https://h/openai/v1/responses",
+			"https://h/anthropic/v1/messages",
+			"https://h/openai/v1/models",
+		},
+		{
+			"https://h/v1/chat/completions",
+			"https://h/v1/responses",
+			"https://h/v1/messages",
+			"https://h/v1/models",
+		},
+		{
+			"https://h/completions",
+			"https://h/responses",
+			"https://h/messages",
+			"https://h/models",
+		},
+	}
+	for _, c := range cases {
+		if got := SiblingURL(c.in, "responses"); got != c.sibling {
+			t.Errorf("SiblingURL(%q) = %q, want %q", c.in, got, c.sibling)
+		}
+		if got := MessagesURL(c.in); got != c.messages {
+			t.Errorf("MessagesURL(%q) = %q, want %q", c.in, got, c.messages)
+		}
+		if got := ModelsURL(c.in); got != c.models {
+			t.Errorf("ModelsURL(%q) = %q, want %q", c.in, got, c.models)
+		}
+	}
+}
+
+func TestProviderAutoInference(t *testing.T) {
+	cases := []struct {
+		url      string
+		expected Provider
+	}{
+		{"https://opencode.ai/inference/go", ProviderOpenCode},
+		{"https://api.opencode.ai/inference/go", ProviderOpenCode},
+		{"https://gw.internal/inference/go", ProviderOpenCode},
+		{"https://gw.internal/inference/go/", ProviderOpenCode},
+		{"https://gw.internal/inference/go/openai/v1/chat/completions", ProviderOpenCode},
+		{"https://api.example.com/v1", ProviderGeneric},
+		{"http://127.0.0.1:45999/v1", ProviderGeneric},
+	}
+	for _, c := range cases {
+		if got := ResolveProvider(c.url, "auto", false); got != c.expected {
+			t.Errorf("ResolveProvider(%q) = %q, want %q", c.url, got, c.expected)
+		}
+	}
+	// 显式值永远优先于推断
+	if got := ResolveProvider("https://opencode.ai/x", "generic", false); got != ProviderGeneric {
+		t.Errorf("显式 generic 被忽略了: %q", got)
+	}
+}
+
+func TestSessionHeaderOverrides(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("UPSTREAM_BASE_URL", "https://api.example.com/v1")
+	o := parseOK(t, "--dir", t.TempDir(), "--session-header")
+	if !o.SendSessionHeader {
+		t.Fatal("--session-header 应强制发送")
+	}
+	o = parseOK(t, "--dir", t.TempDir(), "--no-session-header")
+	if o.SendSessionHeader {
+		t.Fatal("--no-session-header 应强制不发")
+	}
+
+	t.Setenv("UPSTREAM_BASE_URL", "https://opencode.ai/inference/go")
+	t.Setenv("UPSTREAM_SEND_SESSION_HEADER", "0")
+	o = parseOK(t, "--dir", t.TempDir())
+	if o.SendSessionHeader {
+		t.Fatal("UPSTREAM_SEND_SESSION_HEADER=0 应关掉会话头")
+	}
+	t.Setenv("UPSTREAM_SEND_SESSION_HEADER", "auto")
+	o = parseOK(t, "--dir", t.TempDir())
+	if !o.SendSessionHeader {
+		t.Fatal("auto 时 opencode 上游应发送会话头")
+	}
+}
+
+func TestUpstreamProviderCLIRepinsEndpoints(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("UPSTREAM_BASE_URL", "https://gw.internal")
+	o := parseOK(t, "--dir", t.TempDir(), "--upstream-provider", "opencode")
+	if o.Endpoints.Chat != "https://gw.internal/openai/v1/chat/completions" {
+		t.Fatalf("命令行改 provider 后端点没重拼: %q", o.Endpoints.Chat)
+	}
+	if !o.SendSessionHeader {
+		t.Fatal("改成 opencode 后会话头应自动打开")
+	}
+}
+
+func TestPortAndDirResolution(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("PORT", "46001")
+	dir := t.TempDir()
+	o := parseOK(t, "--dir", dir)
+	if o.Port != 46001 {
+		t.Fatalf("PORT 环境变量没生效: %d", o.Port)
+	}
+	if o.DBPath != filepath.Join(dir, "metrics.db") {
+		t.Fatalf("默认库路径应在实例目录下: %q", o.DBPath)
+	}
+	if o.Name != filepath.Base(dir) {
+		t.Fatalf("默认实例名应取目录名: %q", o.Name)
+	}
+	// 命令行 > 环境变量
+	o = parseOK(t, "--dir", dir, "--port", "46002")
+	if o.Port != 46002 {
+		t.Fatalf("命令行端口没覆盖环境变量: %d", o.Port)
+	}
+}
+
+func TestAccessKeysParsing(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("PROXY_ACCESS_KEYS", "a, b\nc\n\n,,")
+	o := parseOK(t, "--dir", t.TempDir())
+	want := []string{"a", "b", "c"}
+	if len(o.AccessKeys) != len(want) {
+		t.Fatalf("口令数量 = %d, want %d (%v)", len(o.AccessKeys), len(want), o.AccessKeys)
+	}
+	for i := range want {
+		if o.AccessKeys[i] != want[i] {
+			t.Fatalf("口令[%d] = %q, want %q", i, o.AccessKeys[i], want[i])
+		}
+	}
+	// --public 显式关掉
+	o = parseOK(t, "--dir", t.TempDir(), "--public")
+	if len(o.AccessKeys) != 0 {
+		t.Fatalf("--public 应关掉鉴权: %v", o.AccessKeys)
+	}
+}
+
+func TestProxyConfigParsing(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("UPSTREAM_PROXY", "http://user:p%40ss@127.0.0.1:7890")
+	o := parseOK(t, "--dir", t.TempDir())
+	if !o.Proxy.Enabled || o.Proxy.IsSOCKS || o.Proxy.Port != 7890 {
+		t.Fatalf("HTTP 代理解析不对: %+v", o.Proxy)
+	}
+	if o.Proxy.User != "user" || o.Proxy.Password != "p@ss" {
+		t.Fatalf("代理凭据应做 URL 解码: %+v", o.Proxy)
+	}
+	if o.Proxy.AuthHeader() == "" {
+		t.Fatal("带凭据的代理应生成 Proxy-Authorization")
+	}
+
+	t.Setenv("UPSTREAM_PROXY", "socks5://127.0.0.1:7891")
+	o = parseOK(t, "--dir", t.TempDir())
+	if !o.Proxy.IsSOCKS || o.Proxy.Port != 7891 {
+		t.Fatalf("SOCKS5 代理解析不对: %+v", o.Proxy)
+	}
+
+	t.Setenv("UPSTREAM_PROXY", "socks5://127.0.0.1:7891")
+	t.Setenv("UPSTREAM_PROXY_ENABLED", "0")
+	o = parseOK(t, "--dir", t.TempDir())
+	if o.Proxy.Enabled {
+		t.Fatal("UPSTREAM_PROXY_ENABLED=0 应禁用代理但保留地址")
+	}
+	if o.Proxy.Label() == "未配置" {
+		t.Fatal("禁用时横幅仍应显示地址")
+	}
+}
+
+func TestTimeoutsClampAndBadNumbers(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("UPSTREAM_TIMEOUT_TTFT", "abc")
+	o := parseOK(t, "--dir", t.TempDir())
+	if o.TimeoutTTFT != 65*time.Second {
+		t.Fatalf("坏数字应回落默认值: %v", o.TimeoutTTFT)
+	}
+	if len(o.Warnings) == 0 {
+		t.Fatal("坏数字应留下一条警告")
+	}
+	o = parseOK(t, "--dir", t.TempDir(), "--timeout-connect", "0")
+	if o.TimeoutConnect < 500*time.Millisecond {
+		t.Fatalf("0 秒建连超时应被夹到下限: %v", o.TimeoutConnect)
+	}
+}
+
+func TestDotEnvLoading(t *testing.T) {
+	clearEnv(t)
+	dir := t.TempDir()
+	content := "\ufeff# 注释\n" +
+		"PORT=46200\n" +
+		"export HOST=0.0.0.0\n" +
+		"UPSTREAM_API_KEYS=\"main=oc_sk_a, backup=oc_sk_b\"\n" +
+		"PROXY_ACCESS_KEYS=pass#with#hash\n"
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 模拟"系统环境已有 PORT"，.env 不该覆盖它。
+	t.Setenv("PORT", "46300")
+	LoadDotEnv(dir)
+	if got := os.Getenv("PORT"); got != "46300" {
+		t.Fatalf("显式环境变量应优先于 .env: PORT=%q", got)
+	}
+	if got := os.Getenv("HOST"); got != "0.0.0.0" {
+		t.Fatalf("export 前缀应被忽略: HOST=%q", got)
+	}
+	if got := os.Getenv("UPSTREAM_API_KEYS"); got != "main=oc_sk_a, backup=oc_sk_b" {
+		t.Fatalf("引号应被剥掉: %q", got)
+	}
+	// 值里的 # 不是注释：口令里出现 # 很常见，截断它会造成"看起来设对了但
+	// 永远对不上"的鉴权故障。
+	if got := os.Getenv("PROXY_ACCESS_KEYS"); got != "pass#with#hash" {
+		t.Fatalf("值里的 # 不该被截断: %q", got)
+	}
+
+	o := parseOK(t, "--dir", dir)
+	if o.Port != 46300 {
+		t.Fatalf("Parse 应使用环境里的端口: %d", o.Port)
+	}
+	if o.Host != "0.0.0.0" {
+		t.Fatalf("Parse 应使用 .env 里的监听地址: %q", o.Host)
+	}
+}
+
+func TestDotEnvDisabledByFlag(t *testing.T) {
+	clearEnv(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".env"),
+		[]byte("PROXY_ACCESS_KEYS=should-not-load\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PROXY_NO_DOTENV", "1")
+	if got := LoadDotEnv(dir); len(got) != 0 {
+		t.Fatalf("PROXY_NO_DOTENV=1 时不该读 .env: %v", got)
+	}
+}
+
+func TestHostKeyDistinguishesScheme(t *testing.T) {
+	// 写 https://h 和 http://h 时端口都缺省，但它们是两个不同的目的地 ——
+	// 判成同一台机器会拿错连接池的 TLS 标志。
+	if HostKey("https://h/x") == HostKey("http://h/x") {
+		t.Fatal("https 与 http 必须被当成不同的 host key")
+	}
+	if HostKey("https://H:443/x") != HostKey("https://h/y") {
+		t.Fatal("显式 443 与缺省 443 应视为同一个")
+	}
+}

@@ -1,0 +1,639 @@
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/Jayvinz/opencode-go-proxy/internal/cachediag"
+	"github.com/Jayvinz/opencode-go-proxy/internal/config"
+	"github.com/Jayvinz/opencode-go-proxy/internal/keypool"
+	"github.com/Jayvinz/opencode-go-proxy/internal/logx"
+	"github.com/Jayvinz/opencode-go-proxy/internal/session"
+	"github.com/Jayvinz/opencode-go-proxy/internal/store"
+	"github.com/Jayvinz/opencode-go-proxy/internal/upstream"
+	"github.com/Jayvinz/opencode-go-proxy/internal/usage"
+)
+
+// acquireResult 是"这次用哪个上游 key"的结果。
+type acquireResult struct {
+	Key    string
+	Kid    string
+	Caller string
+	Entry  *keypool.Entry
+}
+
+func readJSONBody(r *http.Request) ([]byte, map[string]any, error) {
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(raw) == 0 {
+		raw = []byte("{}")
+	}
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return raw, nil, err
+	}
+	if body == nil {
+		return raw, nil, errors.New("body must be a JSON object")
+	}
+	return raw, body, nil
+}
+
+// readJSONBodyChecked 在解析失败时已经把 400 写好，返回 ok=false。
+func readJSONBodyChecked(w http.ResponseWriter, r *http.Request) ([]byte, map[string]any, bool) {
+	raw, body, err := readJSONBody(r)
+	if err != nil {
+		writeBadJSON(w, err)
+		return nil, nil, false
+	}
+	return raw, body, true
+}
+
+func writeBadJSON(w http.ResponseWriter, err error) {
+	body, _ := json.Marshal(map[string]any{"error": map[string]any{
+		"type": "invalid_request_error", "message": "invalid json: " + err.Error()}})
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
+	w.WriteHeader(400)
+	_, _ = w.Write(body)
+}
+
+// pickKey 只从池里挑一个可用 key，不涉及下游鉴权。
+func (s *Server) pickKey(sid string) acquireResult {
+	if s.keys == nil || s.keys.Len() == 0 {
+		return acquireResult{}
+	}
+	e := s.keys.Pick(sid, nil)
+	if e == nil {
+		return acquireResult{}
+	}
+	return acquireResult{Key: e.Key, Kid: e.Kid, Entry: e}
+}
+
+// acquire 过访问鉴权 + 选一个上游 key。ok=false 表示响应已经写好。
+//
+// 池空时返回 503 而不是 401 —— 这是服务端没配置，不是客户端的问题。
+func (s *Server) acquire(w http.ResponseWriter, r *http.Request, sid string) (acquireResult, bool) {
+	caller, allowed := s.gate(w, r)
+	if !allowed {
+		return acquireResult{}, false
+	}
+	if s.keys == nil || s.keys.Len() == 0 {
+		s.writeErr(w, 503, "server has no upstream key configured: set "+
+			"UPSTREAM_API_KEYS (or UPSTREAM_API_KEY / OPENCODE_API_KEYS) in .env",
+			"no_key_available")
+		return acquireResult{}, false
+	}
+	e := s.keys.Pick(sid, nil)
+	if e == nil {
+		s.writeErr(w, 503, s.keys.ExhaustedMessage(), "no_key_available")
+		return acquireResult{}, false
+	}
+	return acquireResult{Key: e.Key, Kid: e.Kid, Caller: caller, Entry: e}, true
+}
+
+// handleCountTokens 透明转发 /v1/messages/count_tokens，不记账。
+//
+// Claude Code 每轮都会先问一次上下文长度再决定要不要压缩。它走的是 Anthropic
+// 的 /messages/count_tokens，与 messages 同一个上游、同一套 key。记进 requests
+// 表会让面板多出一堆 prompt=0 的行，把速度和命中率的统计口径搅乱。
+func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
+	_, body, ok := readJSONBodyChecked(w, r)
+	if !ok {
+		return
+	}
+	delete(body, "session_id")
+	delete(body, "session")
+	view := session.MessagesView(body)
+	sig := s.reg.BuildSig(view)
+	model, _ := body["model"].(string)
+	sid, _ := s.reg.Resolve(sig, model, session.Affinity(r.Header))
+
+	acq, ok := s.acquire(w, r, sid)
+	if !ok {
+		return
+	}
+	endpoint := strings.TrimRight(s.opts.Endpoints.Messages, "/") + "/count_tokens"
+	breaker := s.client.BreakerFor(endpoint)
+	if allowed, wait := breaker.Allow(); !allowed {
+		secs := int(wait.Seconds() + 0.5)
+		if secs < 1 {
+			secs = 1
+		}
+		s.writeErr(w, 503, fmt.Sprintf("upstream circuit open, retry in %ds", secs),
+			"upstream_unavailable")
+		return
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		s.writeErr(w, 400, "invalid json: "+err.Error(), "invalid_request_error")
+		return
+	}
+	headers := s.upstreamHeaders(acq.Key, sid, false)
+	resp, err := s.client.Do(r.Context(), "POST", endpoint, payload, headers)
+	if err != nil {
+		breaker.RecordFailure()
+		kind, isTimeout := upstream.IsTimeout(err)
+		if isTimeout {
+			s.writeErr(w, 504, fmt.Sprintf("upstream %s timeout: %v", kind, err),
+				"upstream_timeout")
+		} else {
+			s.writeErr(w, 502, "upstream unreachable: "+err.Error(), "upstream_error")
+		}
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, readErr := s.client.ReadAll(resp.Body, s.opts.TimeoutTTFT)
+	if readErr != nil {
+		breaker.RecordFailure()
+		s.writeErr(w, 502, "upstream read failed: "+readErr.Error(), "upstream_error")
+		return
+	}
+	if resp.Status == 502 || resp.Status == 503 || resp.Status == 504 {
+		breaker.RecordFailure()
+	} else {
+		breaker.RecordSuccess()
+	}
+	ctype := resp.Header.Get("Content-Type")
+	if ctype == "" {
+		ctype = "application/json"
+	}
+	s.writeRaw(w, resp.Status, data, ctype, nil)
+}
+
+// upstreamHeaders 是打给上游的请求头。
+func (s *Server) upstreamHeaders(key, sid string, stream bool) map[string]string {
+	accept := "application/json"
+	if stream {
+		accept = "text/event-stream, application/json"
+	}
+	h := map[string]string{
+		"Authorization":   "Bearer " + key,
+		"Content-Type":    "application/json",
+		"Accept":          accept,
+		"Accept-Encoding": "identity",
+		"User-Agent":      config.UserAgent,
+	}
+	// OpenCode 靠这个头给上游缓存命名空间；通用服务商通常忽略它，但严格校验
+	// 未知头的上游会直接 400，所以按 provider 决定发不发。
+	if s.opts.SendSessionHeader {
+		h["x-opencode-session"] = sid
+	}
+	return h
+}
+
+type timing struct {
+	prepMs float64
+	acqMs  float64
+	hdrMs  float64
+	genMs  *float64
+}
+
+// handleProxy 是三套协议共用的转发主路径。
+//
+// 三套协议的差异只有一处：消息列表怎么取（chat 用 messages，responses 用
+// input[]，messages 用 Anthropic 的 content block[]）。会话识别、缓存诊断、
+// 模态统计、记账、重试全部共用。
+func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto string) {
+	tStart := time.Now()
+	raw, body, ok := readJSONBodyChecked(w, r)
+	if !ok {
+		return
+	}
+
+	// 计时：tStart 覆盖"收到请求 -> 准备发往上游"这一段（读体 + 解析 + 会话
+	// 识别 + 诊断比对 + 序列化）。它和上游耗时是两回事 —— 排查慢请求时，先要
+	// 区分"慢在我们自己"还是"慢在上游"。
+	override, _ := body["session_id"].(string)
+	if override == "" {
+		override, _ = body["session"].(string)
+	}
+	// 两个字段都删掉再转发：留着只会让上游困惑，而它们是客户端本地约定。
+	delete(body, "session_id")
+	delete(body, "session")
+
+	stream, _ := body["stream"].(bool)
+	model, _ := body["model"].(string)
+
+	var view []any
+	switch proto {
+	case usage.ProtoResponses:
+		view = session.ResponsesView(body)
+	case usage.ProtoMessages:
+		view = session.MessagesView(body)
+	default:
+		view, _ = body["messages"].([]any)
+	}
+	mod := session.ScanModalities(view)
+
+	var sig []string
+	var sid string
+	var mlen int
+	if strings.TrimSpace(override) != "" {
+		sid, mlen, sig = strings.TrimSpace(override), -1, nil
+	} else {
+		sig = s.reg.BuildSig(view)
+		// 客户端声明的会话归属: conv 模式用它定键（纯函数，重启/改写都不换
+		// 命名空间）；其余模式忽略它，行为与改动前一致。
+		sid, mlen = s.reg.Resolve(sig, model, session.Affinity(r.Header))
+	}
+
+	// 凭据: 先过访问鉴权，再决定用哪个上游 key。必须放在会话 id 之后 ——
+	// 负载均衡模式按会话做粘性映射，挑 key 需要 sid。每个请求独立选，不放
+	// 全局状态，否则并发时 A 的 key 会被 B 用掉。
+	acq, ok := s.acquire(w, r, sid)
+	if !ok {
+		return
+	}
+
+	// 缓存诊断: 与同会话上一轮比对，找出前缀在哪一条分叉。只在能看到完整
+	// 消息时有效（override 模式没有 sig，跳过）。关键: 这里传的是**原始字节
+	// 指纹**，不是会话指纹 —— 会话指纹会把时间戳归一化掉，恰好掩盖"因为时间
+	// 变了所以上游 miss"这个最常见的缓存破坏原因。
+	var diag *cachediag.Result
+	if len(sig) > 0 && s.diag != nil {
+		diag = s.diag.Compare(sid, s.diag.RawSig(view), view, model)
+	}
+
+	// 流式必须显式要 usage，否则拿不到 token / 缓存数据。只有 chat 协议有这个
+	// 字段；responses 的用量默认就在终止事件里，塞进去会被上游以"未知参数"拒绝。
+	if stream && proto == usage.ProtoChat {
+		so, _ := body["stream_options"].(map[string]any)
+		if so == nil {
+			so = map[string]any{}
+		}
+		so["include_usage"] = true
+		body["stream_options"] = so
+	}
+
+	rid := newRID()
+	// 面板上的三个分类标签。口径都是为了拆账"这笔钱花在哪":
+	//   agent    —— 客户端声明的形态 (main / subagent / team / compacting)
+	//   first    —— 该会话的第一条请求, cached=0 是必然, 不该算 miss
+	//   trunc    —— 本轮历史比上轮短 (回退/截断), cached 变小同样正常
+	// 三个都在这里算，而不是等请求结束再 UPDATE 补: 一次 INSERT 写完；更要紧
+	// 的是 compacting/team 这类请求要跑 20~30 秒，若等 finish 才打标签，面板在
+	// 这半分钟里恰好看不到"这条为什么贵"。
+	truncated := diag != nil && diag.Truncated
+	compressed := diag != nil && diag.Compressed
+	idleMin := 0.0
+	if diag != nil && diag.IdleMin != nil {
+		idleMin = float64(int(*diag.IdleMin*10+0.5)) / 10
+	}
+	rowid := s.store.Begin(store.BeginArgs{
+		RID: rid, Model: model, Stream: stream, Protocol: proto, SID: sid,
+		MatchLen: mlen, ImageCount: mod.Count, AudioCount: mod.AudioCount,
+		VideoCount: mod.VideoCount, Modalities: mod.Labels, Caller: acq.Caller,
+		KeyID: acq.Kid, Agent: session.AgentType(r.Header),
+		Truncated: truncated, Compressed: compressed, IdleMin: idleMin,
+	})
+	t0 := time.Now()
+	prepMs := float64(t0.Sub(tStart).Microseconds()) / 1000.0
+
+	if s.opts.Debug() {
+		hint := session.LineageHint(r.Header)
+		line := fmt.Sprintf("[REQ ] %s %s proto=%s stream=%d msgs=%d chars=%d mod=%s "+
+			"sid=%s match=%d caller=%s key=%s prep=%.1fms",
+			rid, model, proto, boolInt(stream), len(view), len(raw),
+			mod.Labels, truncate(sid, 18), mlen, acq.Caller, acq.Kid, prepMs)
+		if hint != "" {
+			line += " " + hint
+		}
+		s.log.Emit(line, logx.LevelDebug)
+	}
+
+	payload, err := json.Marshal(body)
+	if err != nil {
+		s.writeErr(w, 500, "internal error: body marshal failed: "+err.Error(),
+			"server_error")
+		return
+	}
+
+	endpoint := s.endpointFor(proto)
+	breaker := s.client.BreakerFor(endpoint)
+	// 熔断: 上游整体不可用时快速失败，不让每个请求都排队撞满超时。放在 key
+	// 已选定、rowid 已建之后 —— 面板能看到这条 503，也能正确归账到当时选中的
+	// key。Retry-After 让守规矩的客户端自己退避。
+	if allowed, wait := breaker.Allow(); !allowed {
+		retry := int(wait.Seconds() + 0.5)
+		if retry < 1 {
+			retry = 1
+		}
+		msg := fmt.Sprintf("upstream circuit open: %s is failing, retry in %ds",
+			endpoint, retry)
+		s.store.Finish(rowid, store.FinishArgs{Status: 503,
+			DurationMs: msSince(t0), Error: msg, KeyID: acq.Kid})
+		s.writeJSON(w, 503, map[string]any{"error": map[string]any{
+			"type": "upstream_unavailable", "message": msg}},
+			map[string]string{"Retry-After": fmt.Sprintf("%d", retry)})
+		return
+	}
+
+	maxAttempts := 1
+	if acq.Entry != nil && s.keys != nil {
+		maxAttempts = s.keys.MaxAttemptsForRequest()
+	}
+	tried := map[string]bool{}
+	var resp *upstream.Response
+	var lastErr error
+	attempt := 0
+	for {
+		attempt++
+		if acq.Entry != nil {
+			tried[acq.Entry.Kid] = true
+		}
+		resp, lastErr = s.client.Do(r.Context(), "POST", endpoint, payload,
+			s.upstreamHeaders(acq.Key, sid, stream))
+		if lastErr != nil {
+			break
+		}
+		if resp.Status >= 200 && resp.Status < 300 {
+			// 成功的这一下同时充当"待验证"的转正依据
+			if acq.Entry != nil && s.keys != nil {
+				s.keys.Report(acq.Entry, resp.Status, "")
+			}
+			breaker.RecordSuccess()
+			break
+		}
+
+		// 非 2xx: 上游错误体通常是 JSON，读完整个 body 后连接可复用。
+		detail, readErr := s.client.ReadAll(resp.Body, s.opts.TimeoutTTFT)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			detail = []byte("{}")
+		}
+		errText := usage.ExtractError(detail)
+		// 上游 4xx 的文案基本通用（"check the request parameters"），只看错误
+		// 信息定位不到是哪个字段。补一行请求体形状 —— 只记字段名与类型、不记
+		// 内容。5xx 是上游自己的问题，打这个没有意义，所以只对 4xx 打。
+		if resp.Status >= 400 && resp.Status < 500 {
+			s.log.Warn("[BODY] %s status=%d %s", rid, resp.Status,
+				usage.BodyShape(body, 5, 12))
+		}
+		// 502/503/504 是"上游这台现在不行"的信号，计入熔断。其余状态码
+		// （含 401/402/403/429 这类 key 问题）说明上游进程是活的、能回话 ——
+		// 重置连续失败计数，否则一个 4xx 夹在几次网络抖动之间，会让熔断对一个
+		// 其实还活着的上游误开。
+		if resp.Status == 502 || resp.Status == 503 || resp.Status == 504 {
+			breaker.RecordFailure()
+		} else {
+			breaker.RecordSuccess()
+		}
+
+		if acq.Entry != nil && s.keys != nil {
+			state := s.keys.Report(acq.Entry, resp.Status, errText)
+			if state != "" && isKeyFault(resp.Status) {
+				next := s.keys.Pick(sid, tried)
+				if next != nil && attempt < maxAttempts {
+					s.log.Warn("[KEY ] %s %s(%s) -> %s | status=%d %s", rid,
+						acq.Entry.Label, acq.Entry.MaskedValue, next.Label,
+						resp.Status, truncate(errText, 80))
+					acq.Key, acq.Kid, acq.Entry = next.Key, next.Kid, next
+					// 归属改成真正服务的那一个，否则面板按 key 过滤时会把这次
+					// 请求算在被淘汰的 key 头上
+					s.store.SetKey(rowid, acq.Kid)
+					continue
+				}
+			}
+		}
+
+		s.store.Finish(rowid, store.FinishArgs{Status: resp.Status,
+			DurationMs: msSince(t0), Error: errText, KeyID: acq.Kid})
+		s.writeRaw(w, resp.Status, detail, "application/json; charset=utf-8", nil)
+		return
+	}
+
+	if resp == nil {
+		// 超时和"连不上"要分开: 504 让客户端知道是上游慢，502 是打不通。
+		// 统一报 502 会把"等太久"伪装成"连不上"，排查时会往网络配置上跑。
+		breaker.RecordFailure()
+		kind, isTimeout := upstream.IsTimeout(lastErr)
+		code := 502
+		typ := "upstream_error"
+		msg := "upstream unreachable: " + errText(lastErr)
+		if isTimeout {
+			code, typ = 504, "upstream_timeout"
+			msg = fmt.Sprintf("upstream %s timeout: %v", kind, lastErr)
+		}
+		s.store.Finish(rowid, store.FinishArgs{Status: code,
+			DurationMs: msSince(t0), Error: msg, KeyID: acq.Kid})
+		s.writeErr(w, code, msg, typ)
+		return
+	}
+
+	ctype := resp.Header.Get("Content-Type")
+	if ctype == "" {
+		ctype = "application/json"
+	}
+	tim := &timing{prepMs: prepMs, acqMs: resp.AcqMs, hdrMs: resp.HdrMs}
+	if s.opts.Debug() {
+		conn := "reuse"
+		if !resp.Reused {
+			conn = "new"
+		}
+		s.log.Emit(fmt.Sprintf("[UP  ] %s status=%d hdr=%.1fms acq=%.1fms conn=%s",
+			rid, resp.Status, resp.HdrMs, resp.AcqMs, conn), logx.LevelDebug)
+	}
+
+	// -- 非流式（或上游对 stream 请求回了 JSON）--
+	if !stream || !strings.Contains(ctype, "event-stream") {
+		data, readErr := s.client.ReadAll(resp.Body, s.opts.TimeoutTTFT)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			breaker.RecordFailure()
+			if kind, isTimeout := upstream.IsTimeout(readErr); isTimeout {
+				s.client.Metrics.NoteTimeout("body")
+				s.store.Finish(rowid, store.FinishArgs{Status: 504,
+					DurationMs: msSince(t0), Error: "upstream body timeout",
+					KeyID: acq.Kid})
+				s.writeErr(w, 504, fmt.Sprintf("upstream body timeout (%s): %v", kind, readErr),
+					"upstream_timeout")
+				return
+			}
+			s.store.Finish(rowid, store.FinishArgs{Status: 502,
+				DurationMs: msSince(t0), Error: "upstream read failed: " + readErr.Error(),
+				KeyID: acq.Kid})
+			s.writeErr(w, 502, "upstream read failed: "+readErr.Error(), "upstream_error")
+			return
+		}
+		el := msSince(t0)
+		u := usage.ParseBytes(data, proto)
+		// 非流式没有逐字输出，无法分离首字与生成期。口径: TTFT 记为总耗时
+		// （拿到完整结果才算"首字"），gen_ms 同样取总耗时 -> 速度 = 输出/总耗时，
+		// 这是非流式唯一可解释的吞吐（端到端），会略低于流式纯解码速度。
+		ttft, gen := el, el
+		s.store.Finish(rowid, store.FinishArgs{Status: resp.Status,
+			DurationMs: el, TTFTms: &ttft, GenMs: &gen, Usage: u, KeyID: acq.Kid})
+		s.logDiag(diag, u, &ttft, el, resp.Status, tim, rid)
+		s.writeRaw(w, resp.Status, data, ctype, nil)
+		return
+	}
+
+	// -- 流式: 先把响应头刷给客户端，再逐块转发 --
+	w.Header().Set("Content-Type", ctype)
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(200)
+	flusher, _ := w.(http.Flusher)
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	var ttft *float64
+	tail := make([]byte, 0, 16384)
+	probe := make([]byte, 0, 4096)
+	seen := false
+	writeErr := error(nil)
+
+	streamErr := s.client.Stream(resp.Body, s.opts.TimeoutIdle, func(chunk []byte) error {
+		if !seen {
+			probe = append(probe, chunk...)
+			for {
+				idx := indexByte(probe, '\n')
+				if idx < 0 {
+					break
+				}
+				line := probe[:idx]
+				probe = probe[idx+1:]
+				if usage.SSEHasContent(line, proto) {
+					v := msSince(t0)
+					ttft = &v
+					seen = true
+					break
+				}
+			}
+			// 有些实现一整个响应就是一行（没有换行）：超大探针就认定已开始，
+			// 免得为了等换行把 TTFT 算到流结束。
+			if !seen && len(probe) > (1<<20) {
+				v := msSince(t0)
+				ttft = &v
+				seen = true
+			}
+			if seen {
+				probe = probe[:0]
+			}
+		}
+		tail = append(tail, chunk...)
+		if len(tail) > 16384 {
+			tail = append(tail[:0], tail[len(tail)-16384:]...)
+		}
+		if _, err := w.Write(chunk); err != nil {
+			writeErr = err
+			return err
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return nil
+	})
+	_ = resp.Body.Close()
+
+	switch {
+	case writeErr != nil || r.Context().Err() != nil:
+		// Windows 上客户端中途关连接抛的是 connection abort（WinError 10053），
+		// 不显式归到 499 就会被记成上游的 200 —— 把"用户取消"算成"成功"，
+		// 污染成功率、token 与费用统计。
+		s.store.Finish(rowid, store.FinishArgs{Status: 499,
+			DurationMs: msSince(t0), TTFTms: ttft, Error: "client disconnected",
+			KeyID: acq.Kid})
+		return
+	case errors.Is(streamErr, upstream.ErrIdle):
+		// 流内 idle 超时: 上游超过 IdleTimeout 一个字节都没吐。没拿到完整响应，
+		// 不能算成功；也不能算客户端取消。
+		s.client.Metrics.NoteTimeout("idle")
+		breaker.RecordFailure()
+		s.store.Finish(rowid, store.FinishArgs{Status: 504,
+			DurationMs: msSince(t0), TTFTms: ttft,
+			Error: "upstream stream idle timeout", KeyID: acq.Kid})
+		return
+	case streamErr != nil:
+		s.store.Finish(rowid, store.FinishArgs{Status: resp.Status,
+			DurationMs: msSince(t0), TTFTms: ttft,
+			Error: "stream aborted: " + streamErr.Error(), KeyID: acq.Kid})
+		// 头已经发出去了，只能在流里补一个错误帧让客户端知道原因。
+		payload, _ := json.Marshal(map[string]any{"error": map[string]any{
+			"message": "proxy stream aborted: " + streamErr.Error()}})
+		_, _ = w.Write(append(append([]byte("data: "), payload...), []byte("\n\n")...))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return
+	}
+
+	endMs := msSince(t0)
+	// 流式: 纯生成耗时 = 总耗时 - 首字耗时，这才是解码速度的真实分母。
+	// 不钳位: 除以 0 的风险已经在 Finish 里按 minGenMsForTPS 处理，如实记录
+	// 让 0.4ms 在数据里就长得像 0.4ms。
+	gen := endMs
+	if ttft != nil {
+		gen = endMs - *ttft
+	}
+	if gen < 0 {
+		gen = 0
+	}
+	u := usage.ScanUsage(tail, proto)
+	s.store.Finish(rowid, store.FinishArgs{Status: resp.Status,
+		DurationMs: endMs, TTFTms: ttft, GenMs: &gen, Usage: u, KeyID: acq.Kid})
+	tim.genMs = &gen
+	s.logDiag(diag, u, ttft, endMs, resp.Status, tim, rid)
+}
+
+func (s *Server) endpointFor(proto string) string {
+	switch proto {
+	case usage.ProtoResponses:
+		return s.opts.Endpoints.Responses
+	case usage.ProtoMessages:
+		return s.opts.Endpoints.Messages
+	}
+	return s.opts.Endpoints.Chat
+}
+
+// isKeyFault 判断这个状态码是不是"这个 key 的问题"。
+//
+// 只有这四种能归因到 key；其余（405/5xx/网络错误）不该动 key 的状态，否则
+// 上游抖一下就把所有 key 判死。
+func isKeyFault(status int) bool {
+	return status == 401 || status == 402 || status == 403 || status == 429
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func msSince(t time.Time) float64 {
+	return float64(time.Since(t).Microseconds()) / 1000.0
+}
+
+func errText(err error) string {
+	if err == nil {
+		return "unknown"
+	}
+	return err.Error()
+}
+
+func truncate(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}
+
+func indexByte(b []byte, c byte) int {
+	for i := 0; i < len(b); i++ {
+		if b[i] == c {
+			return i
+		}
+	}
+	return -1
+}
+
+func jsonUnmarshal(data []byte, v any) error { return json.Unmarshal(data, v) }

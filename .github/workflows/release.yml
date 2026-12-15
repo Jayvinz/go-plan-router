@@ -1,14 +1,13 @@
 name: release
 
-# Runs only when you push a tag like v1.2.3. CI (ci.yml) is the test gate;
-# this workflow packages and publishes.
+# 只在打 tag 时发布。ci.yml 是测试闸门, 这里负责出产物。
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to release (e.g. v1.0.0)"
+        description: "Tag to release (e.g. v6.0.0)"
         required: true
 
 permissions:
@@ -20,30 +19,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-go@v5
         with:
-          python-version: "3.12"
-      - name: Syntax
+          go-version: stable
+          cache: true
+      - name: gofmt
+        shell: bash
         run: |
-          python -m py_compile proxy.py analyze_cache.py bench.py \
-            bench_live.py mock_upstream.py mock_cache_upstream.py
-          python -m py_compile scripts/*.py
-      - name: Stdlib only
-        run: python scripts/ci_stdlib_only.py
-      - name: Cache reuse
-        run: python scripts/ci_e2e_cache.py
-      - name: Access gating
-        run: python scripts/ci_access_key.py
-      - name: Log levels and rotation
-        run: python scripts/ci_logging.py
-      - name: Autostart definitions
-        run: python scripts/ci_autostart.py
-      - name: .env loading
-        run: python scripts/ci_dotenv.py
-      - name: Port conflict is reported, not silent
-        run: python scripts/ci_port_busy.py
-      - name: Cost formatting
-        run: python scripts/ci_money_format.py
+          out="$(gofmt -l .)"
+          if [ -n "$out" ]; then echo "$out"; exit 1; fi
+      - run: go vet ./...
+      - run: go test ./...
 
   package:
     name: package
@@ -52,76 +38,62 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: true
+
       - name: Build archives
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          CGO_ENABLED: "0"
         run: |
           set -eu
-          TAG="${GITHUB_REF_NAME}"
           mkdir -p dist
-          # Source-only packages. This project has zero third-party
-          # dependencies and runs on the user's own Python, so shipping
-          # per-platform binaries would add build complexity, a code-signing
-          # requirement on Windows, and a download that is slower than
-          # cloning — for no functional gain.
-          for os in linux macos windows; do
-            name="opencode-go-proxy-${TAG}-${os}"
-            rm -rf "build/${name}"
-            mkdir -p "build/${name}"
-            # Everything needed to run, plus docs and the scripts.
-            # Dotfiles are listed explicitly: `cp -r dir/*` would skip them,
-            # and .env.example is how a new user learns what to configure.
-            cp -r proxy.py analyze_cache.py bench.py bench_live.py \
-                  mock_upstream.py mock_cache_upstream.py \
-                  README.md README.en.md LICENSE scripts \
-                  "build/${name}/"
-            cp .env.example .gitattributes .gitignore "build/${name}/"
-            # Nothing generated locally should ever ship.
-            rm -rf "build/${name}/scripts/__pycache__"
-            find "build/${name}" -name "*.db" -o -name "*.log" -o -name ".env" \
-              | xargs -r rm -f
-            if [ "$os" = "windows" ]; then
-              ( cd build && zip -qr "../dist/${name}.zip" "${name}" )
-            else
-              tar -czf "dist/${name}.tar.gz" -C build "${name}"
-            fi
-          done
-          ls -lh dist
+          # 只发编译产物: CGO_ENABLED=0 + 纯 Go 的 SQLite, 所以一个静态二进制
+          # 就是完整产品 —— 不需要运行时、不需要依赖、不需要包管理器。
+          for target in windows/amd64 windows/arm64 linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            name="opencode-go-proxy-${TAG}-${GOOS}-${GOARCH}"
+            bin="opencode-go-proxy"
+            if [ "$GOOS" = "windows" ]; then bin="opencode-go-proxy.exe"; fi
 
-      - name: Checksums
-        run: |
+            work="$(mktemp -d)"
+            GOOS="$GOOS" GOARCH="$GOARCH" \
+              go build -trimpath -ldflags "-s -w" \
+              -o "$work/$bin" ./cmd/opencode-go-proxy
+
+            cp README.md README.en.md LICENSE .env.example "$work/"
+            mkdir -p "$work/scripts"
+            cp scripts/start.sh scripts/start.bat "$work/scripts/"
+
+            # 压缩格式跟着平台走: Windows 用 zip (资源管理器双击就能解), 其余用 tar.gz
+            if [ "$GOOS" = "windows" ]; then
+              (cd "$work" && zip -qr "$OLDPWD/dist/${name}.zip" .)
+            else
+              (cd "$work" && tar czf "$OLDPWD/dist/${name}.tar.gz" .)
+            fi
+            rm -rf "$work"
+          done
+
           cd dist
+          # SHA256SUMS 用 * 前缀, 这样 sha256sum -c 在任意目录都能校验
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Upload to the release
+      - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
-          name: ${{ github.ref_name }}
-          draft: false
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          files: dist/*
           generate_release_notes: true
-          files: |
-            dist/*
           body: |
-            Zero-dependency OpenAI-compatible proxy for OpenCode Go.
+            单文件二进制，`CGO_ENABLED=0`，无运行时依赖。
 
-            **These archives are source packages, not compiled binaries.** The
-            project has no third-party dependencies, so it runs on whatever
-            Python 3.8+ you already have — cloning the repo works identically.
-            Pick the archive matching your OS only to get the right line
-            endings and start script.
-
-            | Platform | Start |
-            |---|---|
-            | Linux / macOS | `./scripts/start.sh` |
-            | Windows | `scripts\start.bat` |
-
-            Optional autostart (login-time background service):
+            解压后直接运行；`scripts/start.sh` / `scripts/start.bat` 会先确认
+            二进制存在再启动。配置见 `README.md`，完整选项见 `docs/reference.md`。
 
             ```
-            python scripts/autostart.py install
-            python scripts/autostart.py status
-            python scripts/autostart.py uninstall
+            opencode-go-proxy --dir <实例目录> --port 45104
             ```
-
-            See `README.md` (Chinese) / `README.en.md` for keys, access gating and
-            cache diagnostics. `SHA256SUMS.txt` covers every asset.

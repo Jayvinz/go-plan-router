@@ -6,29 +6,29 @@
 *.pem
 
 # 如果你的 key 曾经写进过某个脚本, 注意别把它加回来
-# (历史上 start.bat 里硬编码过, 现已改为读 .env)
 
-# ---- 运行时产物 ----
+# ---- 运行时产物（每个实例目录各自一份）----
 *.db
 *.db-shm
 *.db-wal
 *.log
 cache.log
 metrics.db*
+# 实例登记: pid / 端口 / 启动时间, 属于本机状态
+.instance.json
+.instance.json.tmp
+
+# ---- 构建产物 ----
+/opencode-go-proxy
+/opencode-go-proxy.exe
+/ogp
+/ogp.exe
+/ogp~
+dist/
+build/
 
 # ---- 本地工作区数据 (会话记忆等, 不属于仓库内容) ----
 .workbuddy/
-
-# ---- Python ----
-__pycache__/
-*.py[cod]
-*.egg-info/
-.venv/
-venv/
-env/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
 
 # ---- 编辑器 / 系统 ----
 .vscode/
@@ -38,12 +38,5 @@ env/
 Thumbs.db
 desktop.ini
 
-# ---- 打包产物 ----
-dist/
-build/
-*.spec
-
-# ---- 自启生成的启动器 ----
-# Windows 的启动器现在直接写到用户的「启动」文件夹, 项目里不再生成文件。
-# 保留这条是为了清掉旧版本留下的 .runtime/ (里面是带绝对路径的 .cmd)。
+# ---- 历史遗留: 旧版本在项目里生成的启动器 ----
 .runtime/

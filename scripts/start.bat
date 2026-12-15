@@ -4,62 +4,43 @@ REM  opencode-go-proxy 一键启动 (Windows)
 REM
 REM  用法: 双击本文件, 或在命令行执行 scripts\start.bat
 REM
-REM  首次使用先在项目根目录创建 .env, 内容为:
-REM      OPENCODE_API_KEYS=main=oc_sk_xxxxx
-REM    (单个 key 也可以用 OPENCODE_API_KEY=oc_sk_xxxxx)
+REM  首次使用先构建:
+REM      go build -o opencode-go-proxy.exe .\cmd\opencode-go-proxy
+REM  再在实例目录放一份 .env, 内容参考 .env.example
+REM
+REM  这个脚本只负责找到 exe 并原样转发参数。读 .env、解析默认值、绑端口
+REM  全都由程序自己做 —— 自启和双击走的是同一条路径。
 REM ============================================================
-setlocal enabledelayedexpansion
+setlocal
 cd /d "%~dp0.."
 
-REM 读取 .env (如果存在), 避免把密钥写进代码或本文件
-if exist ".env" (
-    for /f "usebackq tokens=1,* delims==" %%a in (".env") do (
-        set "k=%%a"
-        set "v=%%b"
-        if not "!k!"=="" if not "!k:~0,1!"=="#" (
-            REM 去掉值两侧可能存在的引号
-            set "v=!v:"=!"
-            set "!k!=!v!"
-        )
-    )
-)
+if "%PROXY_BIN%"=="" set "PROXY_BIN=%~dp0..\opencode-go-proxy.exe"
 
-REM 上游 key 只在服务端 (客户端不能自带)。没配也能启动, 但每个 /v1 请求都会 503。
-if "%OPENCODE_API_KEY%%OPENCODE_API_KEYS%"=="" (
-    echo [info] 未设置 OPENCODE_API_KEYS / OPENCODE_API_KEY
-    echo [info]   /v1 请求会返回 503, 请先在 .env 里配置上游 key
-    echo.
-)
-
-REM 配了上游 key 又对外开放时提醒一句, 否则等于把额度送给整个网段
-if not "%OPENCODE_API_KEY%%OPENCODE_API_KEYS%"=="" if "%PROXY_ACCESS_KEYS%"=="" (
-    echo [info] 提示: 未启用下游访问鉴权 ^(PROXY_ACCESS_KEYS^)
-    echo [info]   仅本机使用没问题; 若要对外开放, 建议设置 PROXY_ACCESS_KEYS
-    echo.
-)
-
-REM 45104 是冷门端口, 见 .env.example 里的说明
-if "%PORT%"=="" set PORT=45104
-REM 默认只绑本机; 改成 0.0.0.0 前请先配 PROXY_ACCESS_KEYS
-if "%HOST%"=="" set HOST=127.0.0.1
-if "%PROXY_LOG%"=="" set PROXY_LOG=cache.log
-
-where python >nul 2>nul
+if exist "%PROXY_BIN%" goto run
+where go >nul 2>nul
 if errorlevel 1 (
-    echo 错误: 找不到 python, 请先安装 Python 3.8 或更高版本
-    echo       安装时请勾选 "Add Python to PATH"
+    echo 错误: 找不到 %PROXY_BIN%
+    echo       请先安装 Go 1.22+ 并执行:
+    echo       go build -o opencode-go-proxy.exe .\cmd\opencode-go-proxy
+    pause
+    exit /b 1
+)
+echo [info] 没有找到 %PROXY_BIN%, 正在构建...
+go build -o opencode-go-proxy.exe .\cmd\opencode-go-proxy
+if errorlevel 1 (
+    echo 构建失败, 请检查上面的输出
     pause
     exit /b 1
 )
 
+:run
 echo.
 echo 正在启动 opencode-go-proxy ...
-echo   面板:  http://%HOST%:%PORT%/
-echo   接口:  http://%HOST%:%PORT%/v1/chat/completions
+echo   实例目录: %CD%
 echo   本窗口需保持开启; 关闭窗口即停止服务。
+echo   真实的监听地址与端口见下面横幅 (端口可能来自 .env 或 --port)。
 echo.
-
-python proxy.py --port %PORT% --host %HOST% --log-file "%PROXY_LOG%" %*
+"%PROXY_BIN%" %*
 
 echo.
 echo [proxy] 已退出, 按任意键关闭
