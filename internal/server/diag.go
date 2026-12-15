@@ -10,13 +10,24 @@ import (
 	"github.com/Jayvinz/simple-llm-router/internal/usage"
 )
 
+// hitTxt 把命中率百分比渲染成"最多 2 位小数、去掉末位 0"的形式，
+// 与面板的 rateTxt 保持一致（100 就写 "100"，不写 "100.00"）。
+func hitTxt(v float64) string {
+	s := fmt.Sprintf("%.2f", v)
+	if strings.Contains(s, ".") {
+		s = strings.TrimRight(s, "0")
+		s = strings.TrimRight(s, ".")
+	}
+	return s
+}
+
 // logDiag 把缓存诊断写进日志。一行一条，便于 grep 与事后统计。
 //
 // 每行都带 verdict 标签，直接回答"这轮为什么没命中"：
 //
-//	[CACHE] ok      sid=.. hit= 92.0% prompt=1394 cached=1280 | cached 增长
-//	[CACHE] MISS!   sid=.. hit=  0.0% prompt=2399 cached=0    | 缓存从有到无
-//	[CACHE] back    sid=.. hit= 58.0% prompt=66183 cached=38272 | 会话回退
+//	[CACHE] ok      sid=.. hit=  92% prompt=1394 cached=1280 | cached 增长
+//	[CACHE] MISS!   sid=.. hit=   0% prompt=2399 cached=0    | 缓存从有到无
+//	[CACHE] back    sid=.. hit=  58% prompt=66183 cached=38272 | 会话回退
 //	                ^ 历史变短, 但前缀是完整的 —— 不是故障, 也不算 MISS
 //
 // timing 只在 debug 模式下输出（由 _emit 的级别过滤挡掉）。
@@ -63,8 +74,11 @@ func (s *Server) logDiag(d *cachediag.Result, u usage.Usage, ttft *float64,
 	if d.PrevMsgs != nil {
 		prevMsgs = fmt.Sprintf("%d", *d.PrevMsgs)
 	}
-	line := fmt.Sprintf("[CACHE] %-5s sid=%s hit=%5.1f%% prompt=%-6d cached=%-6d msgs=%d(%s) ",
-		tag, truncate(d.SID, 16), d.Hit*100, d.Prompt, d.Cached, d.Msgs, prevMsgs)
+	// 命中率与面板同一套规则: 最多 2 位小数、去掉末位 0。原来固定 1 位,
+	// 99.98% 会被印成 100.0%, 与面板上的 99.98% 对不上 —— 同一个请求两个
+	// 地方给出两个数, 排查时会先怀疑统计坏了。
+	line := fmt.Sprintf("[CACHE] %-5s sid=%s hit=%5s%% prompt=%-6d cached=%-6d msgs=%d(%s) ",
+		tag, truncate(d.SID, 16), hitTxt(d.Hit*100), d.Prompt, d.Cached, d.Msgs, prevMsgs)
 	if d.DivergeAt != nil {
 		line += fmt.Sprintf("分叉@%d %s ", *d.DivergeAt, d.DivergeText)
 	} else if d.DivergeReason != "" {

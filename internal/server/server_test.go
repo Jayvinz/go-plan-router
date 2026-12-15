@@ -1121,3 +1121,24 @@ func TestProgressiveDecodeMeasured(t *testing.T) {
 		t.Fatalf("解码 %.1f 不该低于端到端 %.1f", tps, e2e)
 	}
 }
+
+func TestHitTxtMatchesPanelFormat(t *testing.T) {
+	// 面板 rateTxt 的规则: 最多 2 位小数、去掉末位 0。日志必须一致,
+	// 否则 99.98% 在日志里是 100.0%, 面板上是 99.98%, 排查时先怀疑统计。
+	cases := []struct {
+		in   float64
+		want string
+	}{
+		{100, "100"},
+		{99.98, "99.98"},
+		{99.9, "99.9"},
+		{96.29, "96.29"},
+		{58, "58"},
+		{0, "0"},
+	}
+	for _, c := range cases {
+		if got := hitTxt(c.in); got != c.want {
+			t.Fatalf("hitTxt(%v) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
