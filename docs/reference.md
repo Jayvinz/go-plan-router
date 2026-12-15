@@ -183,8 +183,14 @@ OPENCODE_KEY_MODE=balance
   仍然是同一个 key，不会整片重排（取模会，那等于把缓存全部作废一轮）。
 - **权重都为 1 时选出的 key 与老版本逐位一致**（ln 单调，排序不变），升级不改行为。
 
-权重写错（非数字 / 0 / 负数）不会静默忽略：启动横幅会打出告警，该项按等权处理，
-key 本身保留（不会把 `|abc` 拼进 key 导致每次 401）。`serial` 模式不看权重。
+`|0` 是**停用**语法：该 key 初态即 `已停用`，不参与选 key（serial / balance 都
+适用），期望占比为 0；面板上手动「启用」后按权重 1 重新参与分流。混合写法要
+留意：没写权重的项等于 1，在 40/100 旁边加一个不带权重的 key 只分到约 0.7%
+流量 —— 要给它显式权重，或写 `|0` 停用。
+
+权重写错（非数字 / 负数 / 超过 1000）不会静默忽略：启动横幅会打出告警，该项按
+等权处理，key 本身保留（不会把 `|abc` 拼进 key 导致每次 401）。`serial` 模式不
+看权重数字，但 `|0` 停用仍然生效。
 
 面板的 Key 表新增「权重」列，显示相对权重 + 期望占比，悬停给出**实际**占比
 （按请求数估），配错或某个 key 一直在冷却都能马上看出来。
@@ -1053,10 +1059,10 @@ simple-llm-router version
   --max-sessions N      指纹环大小                (默认 1024)
   --no-strip            指纹中不归一化易变文本
   --no-sync             启动时不拉模型目录
-  --api-keys KEY        服务端上游 key, 可重复; 支持 "[LABEL=]KEY"
-                        (覆盖 UPSTREAM_API_KEYS)
+  --api-keys KEY        服务端上游 key, 可重复; 支持 "[LABEL=]KEY[|WEIGHT]"
+                        (WEIGHT 为 balance 权重, |0=停用; 覆盖 UPSTREAM_API_KEYS)
   --key-mode MODE       serial | balance        (默认 serial,
-                                                  环境变量 UPSTREAM_KEY_MODE)
+                        balance=按会话粘性 + 权重分摊; 环境变量 UPSTREAM_KEY_MODE)
   --upstream-provider   auto | opencode | generic (默认 auto)
                         auto 按上游地址推断; 同时决定 base 的拼接模板与会话头
   --session-header      强制发 x-opencode-session 头

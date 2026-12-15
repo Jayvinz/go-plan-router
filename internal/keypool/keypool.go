@@ -104,23 +104,30 @@ func SplitSpecsWarn(raw string) ([]Spec, []string) {
 				label, key = cand, rest
 			}
 		}
-		weight := 0.0
+		weight, disabled := 0.0, false
 		// 权重写法: key|w 或 key|w%。用最后一个竖线切 —— key 本身是 bearer
 		// token（sk-... / oc_sk_...），正常不含 '|'。不写权重不算错。
+		// 写 0 表示“先不给这个 key 流量”（停用），不是“非法权重”——
+		// 按旧逻辑 0 会被当成等权 1，和意图正好相反。
 		if i := strings.LastIndex(key, "|"); i > 0 {
 			wraw := strings.TrimSuffix(strings.TrimSpace(key[i+1:]), "%")
 			if w, err := strconv.ParseFloat(strings.TrimSpace(wraw), 64); err == nil &&
-				w > 0 && w <= 1000 {
-				key, weight = strings.TrimSpace(key[:i]), w
+				w >= 0 && w <= 1000 {
+				key = strings.TrimSpace(key[:i])
+				if w == 0 {
+					disabled = true
+				} else {
+					weight = w
+				}
 			} else {
 				warns = append(warns, fmt.Sprintf(
-					"key %q 的权重 %q 不是 0~1000 的正数, 该项按等权处理",
+					"key %q 的权重 %q 无效 (应为 0~1000 的数: 0=停用, 省略=1), 该项按等权处理",
 					mask(strings.TrimSpace(key[:i])), key[i+1:]))
 				key = strings.TrimSpace(key[:i])
 			}
 		}
 		if key != "" {
-			out = append(out, Spec{Label: label, Key: key, Weight: weight})
+			out = append(out, Spec{Label: label, Key: key, Weight: weight, Disabled: disabled})
 		}
 	}
 	return out, warns
@@ -133,6 +140,9 @@ type Spec struct {
 	// Weight 是相对权重（balance 模式生效）：按余额给不同 key 分摊会话。
 	// 0 或省略都表示 1（等权），所以老配置不用改。
 	Weight float64
+	// Disabled 由 `key|0` 语法置位：配置里显式停用，初态就是 disabled，
+	// 不会参与选 key（serial / balance 都适用），面板上仍可手动启用。
+	Disabled bool
 }
 
 // Kid 由 key 的哈希前 8 位构成 —— 面板、指标库、过滤参数都用它，明文 key
@@ -314,7 +324,13 @@ func New(specs []Spec, mode string) (*Pool, string) {
 		if label == "" {
 			label = "key" + strconv.Itoa(i+1)
 		}
-		p.entries = append(p.entries, NewEntry(s.Key, label, s.Weight))
+		e := NewEntry(s.Key, label, s.Weight)
+		if s.Disabled {
+			// Weight 留 0 而不是 1：面板/横幅才能显示“权重 0、期望 0%”。
+			// 之后在面板手动启用时由 SetState 补回 1（见下）。
+			e.State, e.Weight = StateDisabled, 0
+		}
+		p.entries = append(p.entries, e)
 	}
 	return p, warn
 }
@@ -515,6 +531,11 @@ func (p *Pool) SetState(kid, action string) (*Entry, error) {
 	case "enable":
 		e.State, e.Until, e.Fails = StateActive, 0, 0
 		e.LastError = ""
+		if e.Weight <= 0 {
+			// 配置成 `key|0` 停用的条目没有有效权重；手动启用后按等权 1 参与，
+			// 否则 pickLocked 与 Snapshot 对 0 的兜底会不一致。
+			e.Weight = 1
+		}
 	default:
 		return nil, ErrUnknownAction
 	}
@@ -593,27 +614,51 @@ func (p *Pool) ExhaustedMessage() string {
 		" -- check the key status panel, or enable one manually"
 }
 
+// Weighted 报告当前配置里的权重是否真的存在差异（面板/横幅据此决定要不要
+// 说“按权重分摊”）。全部都相等 —— 哪怕都写成 40 —— 或只剩一个参与分流的
+// key，都算等权；`key|0` 配置停用的条目不参与判断。
+func (p *Pool) Weighted() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var first float64
+	n := 0
+	for _, e := range p.entries {
+		if e.State == StateDisabled {
+			continue
+		}
+		w := e.Weight
+		if w <= 0 {
+			w = 1
+		}
+		if n == 0 {
+			first = w
+		} else if w != first {
+			return true
+		}
+		n++
+	}
+	return false
+}
+
 // Snapshot 返回所有 key 的面板视图。
 func (p *Pool) Snapshot() []View {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
 	out := make([]View, 0, len(p.entries))
+	// 权重 <=0 的只有 `key|0` 配置停用的条目（NewEntry 已把其它 0 归一为 1）：
+	// 它们不参与分母，期望占比记 0；分母为 0 时不做除法（防 NaN）。
 	sum := 0.0
 	for _, e := range p.entries {
-		w := e.Weight
-		if w <= 0 {
-			w = 1
+		if e.Weight > 0 {
+			sum += e.Weight
 		}
-		sum += w
 	}
 	for _, e := range p.entries {
 		v := e.view(now)
-		w := e.Weight
-		if w <= 0 {
-			w = 1
+		if sum > 0 && e.Weight > 0 {
+			v.Share = e.Weight / sum
 		}
-		v.Share = w / sum
 		out = append(out, v)
 	}
 	return out

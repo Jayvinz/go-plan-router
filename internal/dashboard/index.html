@@ -822,6 +822,10 @@ function renderKeys(d){
     const w = k.weight==null?1:k.weight;
     const share = k.share==null?null:k.share*100;
     const act = sumTotal ? (k.total||0)/sumTotal*100 : null;
+    // 权重 0 + 停用 = 配置里写了 key|0，不是“还没配权重”。单独写清楚，
+    // 免得看到 0 以为后端漏了默认值。
+    if(w === 0 && k.state === 'disabled')
+      return '<td class="dim" title="配置为 |0，不参与分流；点启用后按权重 1 参与">停用</td>';
     const title = share==null ? ''
       : `期望 ${rateTxt(share)}%` + (act==null?'' : ` · 实际 ${rateTxt(act)}%`);
     return `<td title="${esc(title)}">${rateTxt(w)}`
