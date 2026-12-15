@@ -367,3 +367,22 @@ func TestPeriodsBuckets(t *testing.T) {
 		t.Fatalf("月内第几天 = %d", p.MonthElapsedDays)
 	}
 }
+
+func TestSpeedNotRecordedWhenImplausiblyFast(t *testing.T) {
+	s := newStore(t)
+	// 54 token / 23ms = 2354 t/s：上游把整段攒到最后一次性下发，算出来的是
+	// 下发速度而不是解码速度（同模型长回复实测只有 180~200 t/s）。
+	// 这种值不能落库，否则模型的加权解码速度会被抬高好几倍。
+	insert(t, s, BeginArgs{RID: "r2", Model: "m", Protocol: "chat"},
+		FinishArgs{Status: 200, DurationMs: 7100, GenMs: f64(23),
+			Usage: usage.Usage{OutputTokens: 54}})
+	rows := s.Requests(10, "", "", "", 0, 0)
+	if rows[0]["speed_tps"] != nil {
+		t.Fatalf("超过 MaxDecodeTPS 的假解码速度不该记, 得到 %v", rows[0]["speed_tps"])
+	}
+	// 端到端速度与突发无关，仍应照常给出。
+	e2e, ok := rows[0]["speed_e2e_tps"].(float64)
+	if !ok || e2e < 7 || e2e > 8 {
+		t.Fatalf("端到端速度 = %v, want 约 7.6", rows[0]["speed_e2e_tps"])
+	}
+}

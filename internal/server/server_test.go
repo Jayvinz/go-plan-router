@@ -1058,3 +1058,66 @@ func TestClientCloseAfterFinishStillRecordsSuccess(t *testing.T) {
 		t.Fatalf("成功请求不该带错误信息: %q", e)
 	}
 }
+
+// TestBurstResponseDecodeNotMeasured 覆盖"上游把整段回复攒到最后一次性下发"：
+// 首字与末字同刻到达，gen=0，解码速度不可测，只能报端到端。
+func TestBurstResponseDecodeNotMeasured(t *testing.T) {
+	h := setup(t, mockupstream.Config{
+		TTFTDelay: 40 * time.Millisecond, BurstContent: true,
+		PromptTokens: 100, CachedTokens: 60, OutputTokens: 120,
+	})
+	req, _ := http.NewRequest("POST", h.url("/v1/chat/completions"),
+		strings.NewReader(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	row := waitFinishedRow(t, h, 200)
+	if row["speed_tps"] != nil {
+		t.Fatalf("整段一次性下发时不该记解码速度, 得到 %v", row["speed_tps"])
+	}
+	// 端到端与是否突发无关，必须还在。
+	e2e, ok := row["speed_e2e_tps"].(float64)
+	if !ok || e2e <= 0 {
+		t.Fatalf("端到端速度应正常记录, 得到 %v", row["speed_e2e_tps"])
+	}
+	if row["output_tokens"] != int64(120) {
+		t.Fatalf("usage 应照旧落库, 得到 %v", row["output_tokens"])
+	}
+}
+
+// TestProgressiveDecodeMeasured 确认逐步下发时解码速度仍然算得出来，
+// 且分母是"首条内容行→末条内容行"，不再包含首字等待。
+func TestProgressiveDecodeMeasured(t *testing.T) {
+	h := setup(t, mockupstream.Config{
+		TTFTDelay: 40 * time.Millisecond, ChunkDelay: 40 * time.Millisecond,
+		PromptTokens: 100, CachedTokens: 60, OutputTokens: 8,
+	})
+	req, _ := http.NewRequest("POST", h.url("/v1/chat/completions"),
+		strings.NewReader(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	row := waitFinishedRow(t, h, 200)
+	tps, ok := row["speed_tps"].(float64)
+	if !ok {
+		t.Fatalf("逐步下发时应记解码速度, 得到 %v", row["speed_tps"])
+	}
+	// 3 个内容帧间隔 40ms，8 token -> 约 100 t/s（留够抖动余量）。
+	if tps < 40 || tps > 250 {
+		t.Fatalf("解码速度 = %.1f, 应在 40~250 t/s", tps)
+	}
+	// 解码速度不能超过端到端：后者分母更大，一定更小。
+	if e2e, ok := row["speed_e2e_tps"].(float64); ok && tps < e2e {
+		t.Fatalf("解码 %.1f 不该低于端到端 %.1f", tps, e2e)
+	}
+}

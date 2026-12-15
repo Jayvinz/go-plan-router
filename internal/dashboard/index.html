@@ -439,32 +439,37 @@ const tok = (n, withTitle) => {
   return `<span${t}>${v}${u?`<span class="u">${u}</span>`:''}</span>`;
 };
 const num = n => (Number(n)||0).toLocaleString('en-US');
-// 命中率百分比: 最多 3 位小数, 去掉末位的 0 (100 就写 "100", 不写 "100.0")。
+// 命中率百分比: 最多 2 位小数, 去掉末位的 0 (100 就写 "100", 不写 "100.0")。
 // 原来固定 1 位小数, 99.96% 会被印成 "100.0%" —— 面板上大量行都是 99.9x,
 // 一眼扫过去全是"满命中", 反倒把真正 100% 的行埋掉了, 也容易误判成 bug。
-// 三位小数能把 99.96 与 100 分开; 更细的差别对缓存排查没有意义。
+// 2 位小数能把 99.96 与 100 分开 (99.96 -> "99.96"), 再细就对排查没意义了。
 const rateTxt = v => {
   const n = Number(v);
   if(!isFinite(n)) return '0';
-  let s = n.toFixed(3);
+  let s = n.toFixed(2);
   if(s.indexOf('.') >= 0) s = s.replace(/0+$/,'').replace(/\.$/,'');
   return s;
 };
 const pct = v => rateTxt((Number(v)||0)*100);
 const durParts = n => n==null ? ['—',''] : (n>=1000 ? [(n/1000).toFixed(2),'s'] : [String(Math.round(n)),'ms']);
 // 速度显示: 把不可能的吞吐当成"没测到"。
-// 上游偶尔把整个响应用一个 TCP 包发完, 首字与结尾同一瞬间, 生成耗时
-// 只有零点几毫秒, 于是算出十几万 t/s。老库里已经存了这种值, 前端也要拦。
-// 5000 t/s 远高于任何真实解码速度, 只拦明显不可能的, 不误伤正常值。
-// 卡片和两张表共用 tpsBad 这一个判定, 免得改阈值时漏掉其中一处。
-const tpsBad = v => v==null || v>=5000;
+// 上游经常把短回复攒到最后一次性下发 (实测 eco / flash 短答都是这样), 首字后
+// 150~400ms 吐出上百 token, 算出 500~900 t/s; 而同一模型长回复的稳定解码
+// 只有 180~200 t/s。500 t/s 相当于每 token 2ms, 任何真实模型都做不到, 见到
+// 就说明这段不是"逐步吐字", 分母只是下发时长, 解码速度不可测 —— 显示 —,
+// 端到端速度照旧保留 (那个口径与这是否突发无关)。
+// 卡片、两张表和聚合 SQL 共用同一个阈值, 免得改一处漏一处。
+const TPS_MAX = 500;
+const tpsBad = v => v==null || v>=TPS_MAX;
 const tpsTxt = v => tpsBad(v) ? '—' : v.toFixed(1);
 // 两列并列显示, 不再用一个数去代表"速度":
 //   解码   = 输出 / 生成耗时, 去掉首字等待 —— 模型吐字能力, 数值必然更高
-//   端到端 = 输出 / 总耗时, 含首字等待 —— 用户真正等的那个时间
+//   端到端 = 输出 / 总耗时, 含首字的等待 —— 用户真正等的那个时间
 // 首字常占总耗时一半, 两个数差一倍很正常; 只显示一个就会误判慢在哪。
-const tpsCell = dec => tpsBad(dec) ? '<span class="dim">—</span>' : dec.toFixed(1);
-const e2eCell = e2e => tpsBad(e2e) ? '<span class="dim">—</span>' : e2e.toFixed(1);
+// 解码不可测时给出悬停说明, 不然只看到一根横线会以为是漏采。
+const TPS_NA = '<span class="dim" title="上游未逐步下发, 无法测出解码速度 (只保留端到端)">—</span>';
+const tpsCell = dec => tpsBad(dec) ? TPS_NA : dec.toFixed(1);
+const e2eCell = e2e => tpsBad(e2e) ? TPS_NA : e2e.toFixed(1);
 // 美元金额: 定点小数, 最多 5 位, 去掉末位的 0。
 //   不用科学计数法: 单次成本常在 1e-5 量级, "1.3e-5" 与 "2.1e-5" 哪个大
 //   要靠心算, 而 "0.000013" 与 "0.000021" 一眼就能比。
@@ -851,7 +856,7 @@ async function tick(){
     $('c-out').innerHTML = tok(s.output_tokens, true);
     $('c-cached').innerHTML = tok(s.cached_tokens, true);
     $('c-rate').innerHTML = pct(s.cache_rate)+'<span class="u">%</span>';
-    $('c-tps').innerHTML = tpsBad(s.speed_tps) ? '<span class="dim">—</span>'
+    $('c-tps').innerHTML = tpsBad(s.speed_tps) ? TPS_NA
       : `${s.speed_tps.toFixed(1)}<span class="u">t/s</span>`;
     // 主数字是解码速度(模型吐字能力), 副行是端到端速度(含首字, 体感)。
     // 两个都要有, 不然只看到一个数就分不清"慢在首字"还是"慢在吐字"。

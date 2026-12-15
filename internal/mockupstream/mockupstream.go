@@ -40,6 +40,10 @@ type Config struct {
 	// （复刻 deepseek-v4.1-flash-eco 的真实分块方式）。
 	SplitFinish      bool
 	SplitFinishDelay time.Duration
+	// BurstContent 为 true 时把全部内容帧拼成一次写入、只 Flush 一次，
+	// 复刻上游把整段回复攒到最后一次性下发的情况：首字与末字同刻到达，
+	// 代理测不出解码速度（gen=0），只能报端到端。
+	BurstContent bool
 	// Status 非 0 时所有生成端点都回这个状态码（4xx/5xx 注入）。
 	Status int
 	// StatusBody 是注入错误时的响应体。
@@ -271,6 +275,30 @@ func (s *Server) chat(w http.ResponseWriter, model string, stream bool, prompt i
 	}
 	flusher := startSSE(w)
 	chunks := []string{"hello", " from", " mock"}
+	if s.cfg.BurstContent {
+		// 一次性写完：所有内容帧 + usage + [DONE] 都在同一个写里，
+		// 上游侧不存在"逐字吐字"的时间窗口。
+		var b strings.Builder
+		for _, c := range chunks {
+			b.WriteString(sseLine(map[string]any{
+				"id": id, "object": "chat.completion.chunk", "model": model,
+				"choices": []any{map[string]any{
+					"index": 0, "delta": map[string]any{"content": c},
+				}},
+			}))
+		}
+		b.WriteString(sseLine(map[string]any{
+			"id": id, "object": "chat.completion.chunk", "model": model,
+			"choices": []any{map[string]any{
+				"index": 0, "finish_reason": "stop", "delta": map[string]any{},
+			}},
+			"usage": s.usageBlock(prompt),
+		}))
+		b.WriteString("data: [DONE]\n\n")
+		_, _ = io.WriteString(w, b.String())
+		flusher.Flush()
+		return
+	}
 	for _, c := range chunks {
 		writeSSE(w, "", map[string]any{
 			"id": id, "object": "chat.completion.chunk", "model": model,
@@ -411,6 +439,13 @@ func writeSSE(w io.Writer, event string, payload any) {
 		_, _ = fmt.Fprintf(w, "event: %s\n", event)
 	}
 	_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
+}
+
+// sseLine 返回一行可直接拼进缓冲的 SSE 数据（不带 event 名），
+// 供"一次性写完整段回复"的注入路径使用。
+func sseLine(payload any) string {
+	raw, _ := json.Marshal(payload)
+	return "data: " + string(raw) + "\n\n"
 }
 
 func writeJSON(w http.ResponseWriter, code int, payload any) {
