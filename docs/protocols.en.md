@@ -37,6 +37,29 @@ Except for the two items below, the body is forwarded byte for byte (the
 
 Responses come back untouched, including SSE `event:` names and framing.
 
+### 2.1 Request headers: only three pass through
+
+The upstream headers are assembled by the proxy (`Authorization` uses the key from
+the pool, `Accept` depends on streaming, `Accept-Encoding: identity` keeps
+compression from disturbing SSE framing). Beyond that, **only** these three are
+forwarded from the client:
+
+| Header | Why it must pass through |
+|---|---|
+| `anthropic-version` | Required by the Messages API. Without it, a strict upstream returns 400 — measured on `amr-link`, which made `/v1/messages` completely unusable |
+| `anthropic-beta` | Feature flags. Dropping it raises no error, it just silently disables new features — harder to diagnose |
+| `openai-beta` | Same, for Responses API beta features |
+
+If the client omits `anthropic-version`, `/v1/messages` and
+`/v1/messages/count_tokens` fill in the protocol default `2023-06-01` (the value
+is a fixed protocol constant, so this changes no semantics — it turns a
+guaranteed 400 into a working request).
+
+Everything else is deliberately not forwarded: `Authorization` / `x-api-key`
+belong to the server, and `Content-Type` / `Content-Length` / `User-Agent` /
+`Accept` are decided by the proxy.
+
+
 ## 3. Usage and cost fields
 
 | Internal field | chat | responses | messages (Anthropic) |

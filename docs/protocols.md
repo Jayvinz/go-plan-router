@@ -32,6 +32,26 @@
 
 响应侧一律原样回传，包括 SSE 的 `event:` 名与分帧。
 
+### 2.1 请求头：只透传三个
+
+上游请求头由代理自己拼（`Authorization` 用池里的 key，`Accept` 按是否流式，
+`Accept-Encoding: identity` 为了不让压缩打乱 SSE 分帧）。除此之外**只**从下游
+透传这三个：
+
+| 头 | 为什么必须透传 |
+|---|---|
+| `anthropic-version` | Messages API 的协议必填项。丢了，严格的上游直接 400 —— 实测 `amr-link` 就是这个行为，整条 `/v1/messages` 会完全不可用 |
+| `anthropic-beta` | 功能开关。丢了不报错，只是新特性静默失效，更难查 |
+| `openai-beta` | 同上，Responses API 的 beta 特性 |
+
+客户端没带 `anthropic-version` 时，`/v1/messages` 与 `/v1/messages/count_tokens`
+会补上协议默认值 `2023-06-01`（这个头的取值本就是固定常量，补它不改变语义，
+只是把"必定 400"变成"能通"）。
+
+其余一律不透传：`Authorization` / `x-api-key` 由服务端持有，绝不能让客户端覆盖；
+`Content-Type` / `Content-Length` / `User-Agent` / `Accept` 由代理决定。
+
+
 ## 3. 用量与费用字段
 
 | 内部字段 | chat | responses | messages (Anthropic) |
