@@ -60,7 +60,9 @@ h := map[string]string{
     "Content-Type":    "application/json",
     "Accept":          accept,          // stream: "text/event-stream, application/json"
     "Accept-Encoding": "identity",
-    "User-Agent":      config.UserAgent,
+}
+for k, v := range opts.ClientHeaders {  // default: the OpenCode CLI fingerprint
+    h[k] = v
 }
 if opts.SendSessionHeader {
     h["x-opencode-session"] = sid
@@ -90,6 +92,62 @@ The remaining headers are fixed rather than forwarded — `Accept` states SSE
 explicitly so the upstream does not answer with a buffered JSON body that has to
 be drained first, and `User-Agent` is pinned so the upstream sees one stable
 client identity no matter which SDK is in use.
+
+
+### Client identity: OpenCode by default
+
+Upstreams decide whether to serve you by looking at the client fingerprint, so the
+outgoing identity is not a detail. By default it is the OpenCode CLI shape — the
+one client opencode.ai accepts unconditionally, and the reason this proxy exists.
+
+`--client-identity` switches it (`PROXY_CLIENT_IDENTITY` is equivalent):
+
+| Preset | User-Agent | Extra fingerprint headers | Basis |
+|---|---|---|---|
+| `opencode` (default) | `opencode/latest/2.1.4/cli` | `x-opencode-client: cli`, `x-opencode-project: global` | captured from the wire |
+| `claude-code` | `claude-cli/2.1.327 (external, cli)` | `x-app: cli`, `anthropic-dangerous-direct-browser-access: true` | capture / public RE notes |
+| `codex` | `codex_cli_rs/0.177.4` | `originator: codex_cli_rs`, `version: 0.177.4`, `openai-beta: responses=experimental` | official constants + capture |
+| `cursor` | `Cursor/1.0.3` | — | community-verified token |
+| `cline` | `Cline/3.0.74` | — | community-verified token |
+| `roo-code` | `Roo-Code/3.0.0` | — | community-verified token |
+| `kilo-code` | `kilo-code/7.8.27` | — | community-verified token |
+| `pi` | `pi/1.5.2 (darwin; node; arm64)` | — | community-verified token |
+| `omp` | `omp/18.22.2` | — | community-verified token |
+| `trae` | `Trae/1.0.0` | — | token confirmed, version is a placeholder |
+| `qoder` | `Qoder/1.0.0` | — | same |
+| `codebuddy` | `CodeBuddy/1.0.0` | — | same |
+| `workbuddy` | `WorkBuddy/1.0.0` | — | same |
+| `antigravity` | `Antigravity/1.0.0` | — | same (alias `agy`) |
+
+Three values are not presets: `generic` (report this program's own UA), `custom`
+(only what you configure) and `auto` (`opencode` when `provider=opencode`,
+otherwise `generic`). Aliases: `cc` / `claude` → `claude-code`, `roo` → `roo-code`,
+`agy` → `antigravity`.
+
+Bumping a version is the common case — the preset's fingerprint headers stay, only
+the UA changes:
+
+```bash
+# local claude was upgraded, change the version only
+--client-identity claude-code --client-ua "claude-cli/2.2.0 (external, cli)"
+
+# add your own marker on top of a preset (the gateway may reject unknown headers)
+--client-identity trae --client-header "x-org: acme"
+```
+
+**Two hard rules**, enforced in code:
+
+- `Authorization` / `x-api-key` / `api-key` cannot be part of the identity. The
+  upstream key always comes from the server-side pool — otherwise a client could
+  hand over a password and bypass key eviction.
+- `Host` / `Content-Length` / `Transfer-Encoding` / `Accept-Encoding` /
+  `Content-Type` cannot be changed either. The connection and the body decide them;
+  hardcoding them only produces 400s or a compressed SSE stream.
+
+**Whether to impersonate at all** is your call: it puts quota, risk scoring and
+rate limits on a client you do not own. Do it only against upstreams you are
+entitled to use. Where the upstream explicitly asks clients to identify themselves
+(OpenCode Go's own docs say so), `--client-identity generic` is the honest choice.
 
 ### What it costs
 

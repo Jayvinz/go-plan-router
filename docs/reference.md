@@ -57,7 +57,9 @@ h := map[string]string{
     "Content-Type":    "application/json",
     "Accept":          accept,          // 流式: "text/event-stream, application/json"
     "Accept-Encoding": "identity",
-    "User-Agent":      config.UserAgent,
+}
+for k, v := range opts.ClientHeaders {  // 默认: OpenCode CLI 的指纹（UA + 两个 x-opencode-*）
+    h[k] = v
 }
 if opts.SendSessionHeader {
     h["x-opencode-session"] = sid
@@ -82,6 +84,57 @@ if opts.SendSessionHeader {
 其余几个头也是写死而不是转发的 —— `Accept` 明确声明 SSE，免得上游回一个先得整体
 读出来的缓冲 JSON；`User-Agent` 固定下来，这样不管用哪个 SDK，上游看到的都是同一个
 客户端身份。
+
+
+### 客户端身份：默认装成 OpenCode
+
+上游是按"客户端指纹"决定要不要服务的，所以出站身份不是小事。默认发出去的是
+OpenCode CLI 的形状 —— 这是唯一被 opencode.ai 无条件接受的客户端，也是这个代理
+存在的理由。
+
+`--client-identity` 换成别家（`PROXY_CLIENT_IDENTITY` 等效）：
+
+| 预设 | User-Agent | 附带指纹头 | 依据 |
+|---|---|---|---|
+| `opencode`（默认） | `opencode/latest/2.1.4/cli` | `x-opencode-client: cli`、`x-opencode-project: global` | 抓包实测 |
+| `claude-code` | `claude-cli/2.1.327 (external, cli)` | `x-app: cli`、`anthropic-dangerous-direct-browser-access: true` | 抓包 / 公开逆向 |
+| `codex` | `codex_cli_rs/0.177.4` | `originator: codex_cli_rs`、`version: 0.177.4`、`openai-beta: responses=experimental` | 官方常量 + 抓包 |
+| `cursor` | `Cursor/1.0.3` | — | 社区实测可用 |
+| `cline` | `Cline/3.0.74` | — | 社区实测可用 |
+| `roo-code` | `Roo-Code/3.0.0` | — | 社区实测可用 |
+| `kilo-code` | `kilo-code/7.8.27` | — | 社区实测可用 |
+| `pi` | `pi/1.5.2 (darwin; node; arm64)` | — | 社区实测可用 |
+| `omp` | `omp/18.22.2` | — | 社区实测可用 |
+| `trae` | `Trae/1.0.0` | — | 客户端 token 已确认，版本号为占位 |
+| `qoder` | `Qoder/1.0.0` | — | 同上 |
+| `codebuddy` | `CodeBuddy/1.0.0` | — | 同上 |
+| `workbuddy` | `WorkBuddy/1.0.0` | — | 同上 |
+| `antigravity` | `Antigravity/1.0.0` | — | 同上（别名 `agy`） |
+
+另有三个非预设值：`generic`（只报本程序自己的 UA）、`custom`（完全由你写）、
+`auto`（`provider=opencode` 时用 opencode，否则 generic）。别名 `cc` / `claude`
+→ `claude-code`，`roo` → `roo-code`，`agy` → `antigravity`。
+
+只换版本号是最常见的用法 —— 预设的指纹头保留，UA 换掉：
+
+```bash
+# 本机 claude 升级了, 只改版本
+--client-identity claude-code --client-ua "claude-cli/2.2.0 (external, cli)"
+
+# 在预设之上再加自己的标识（也可能被上游当未知头, 视网关而定）
+--client-identity trae --client-header "x-org: acme"
+```
+
+**两条硬规则**，写代码时就挡住了：
+
+- `Authorization` / `x-api-key` / `api-key` 不能出现在身份头里。上游 key 永远由
+  服务端 key 池决定 —— 否则等于把口令交给客户端，并绕过 key 淘汰。
+- `Host` / `Content-Length` / `Transfer-Encoding` / `Accept-Encoding` / `Content-Type`
+  也不能改。它们由连接与请求体决定，写死只会 400 或让 SSE 被压缩。
+
+**该不该装** 值得自己判断：伪装会把配额、风控、限流算在一个你并不拥有的客户端
+名下。只对你确实有权访问的上游这么干；上游明确要求"用自己的 UA 标识"时（例如
+OpenCode Go 的文档就这么写），用 `--client-identity generic` 更合适。
 
 ### 代价
 

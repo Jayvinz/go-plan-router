@@ -59,7 +59,9 @@ type Call struct {
 	// AnthropicVersion / AnthropicBeta 用来断言协议头有没有被透传。
 	AnthropicVersion string
 	AnthropicBeta    string
-	Body             map[string]any
+	// Headers 是收到的全部请求头（名字已规范化），用来断言客户端身份。
+	Headers map[string]string
+	Body    map[string]any
 }
 
 // Server 是假上游的运行时。
@@ -106,6 +108,15 @@ func (s *Server) status() int {
 	return s.cfg.Status
 }
 
+// headerSnapshot 把请求头拷成普通 map（名字已规范化），供断言使用。
+func headerSnapshot(r *http.Request) map[string]string {
+	out := make(map[string]string, len(r.Header))
+	for name := range r.Header {
+		out[name] = r.Header.Get(name)
+	}
+	return out
+}
+
 // Reset 清空记录（测试的多个阶段之间用）。
 func (s *Server) Reset() {
 	s.mu.Lock()
@@ -119,6 +130,10 @@ func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serve) }
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	if path == "/v1/models" || strings.HasSuffix(path, "/models") {
+		// 目录请求也记一笔：它同样会带客户端身份头，测试要能断言这一点。
+		s.mu.Lock()
+		s.calls = append(s.calls, Call{Path: path, Headers: headerSnapshot(r)})
+		s.mu.Unlock()
 		s.handleModels(w)
 		return
 	}
@@ -132,10 +147,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	anthropicVersion := r.Header.Get("anthropic-version")
 	anthropicBeta := r.Header.Get("anthropic-beta")
 
+	headers := headerSnapshot(r)
+
 	s.mu.Lock()
 	s.calls = append(s.calls, Call{Path: path, Model: model, Stream: stream,
 		Auth: auth, Session: sid, AnthropicVersion: anthropicVersion,
-		AnthropicBeta: anthropicBeta, Body: body})
+		AnthropicBeta: anthropicBeta, Headers: headers, Body: body})
 	s.mu.Unlock()
 
 	if s.cfg.RequireKey != "" && auth != "Bearer "+s.cfg.RequireKey {

@@ -84,7 +84,7 @@ func setup(t *testing.T, mcfg mockupstream.Config, args ...string) *harness {
 		Opts: opts, Store: st, Keys: keys, Reg: reg, Diag: diag, Client: client,
 		Log: logx.Discard(),
 		Catalog: NewCatalog(st, keys, client, opts.Endpoints.Models,
-			opts.TimeoutTTFT, config.UserAgent),
+			opts.TimeoutTTFT, opts.ClientHeaders),
 		Inst: instance.New("test", opts.Host, opts.Port, opts.Dir, opts.DBPath, config.Version),
 	})
 	proxy := httptest.NewServer(srv)
@@ -859,5 +859,114 @@ func TestErrorResponseReadableWithBody(t *testing.T) {
 		if !bytes.Contains(raw, []byte("error")) {
 			t.Fatalf("POST %s 响应体异常: %s", c.path, raw)
 		}
+	}
+}
+
+// TestIdentityDisguisedAsOpenCode 是默认行为：什么都没配，上游也该看到一个
+// OpenCode CLI —— 这是这个代理能接上托管网关的前提。
+func TestIdentityDisguisedAsOpenCode(t *testing.T) {
+	h := setup(t, mockupstream.Config{})
+	resp := h.post("/v1/chat/completions", map[string]any{
+		"model":    "m",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}, nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("状态码 = %d", resp.StatusCode)
+	}
+	calls := h.mock.Calls()
+	if len(calls) != 1 {
+		t.Fatalf("上游收到 %d 次请求", len(calls))
+	}
+	got := calls[0].Headers
+	if got["User-Agent"] != config.OpenCodeUA {
+		t.Fatalf("UA = %q, 应为 %q", got["User-Agent"], config.OpenCodeUA)
+	}
+	if got["X-Opencode-Client"] != "cli" || got["X-Opencode-Project"] != "global" {
+		t.Fatalf("身份头缺失: client=%q project=%q",
+			got["X-Opencode-Client"], got["X-Opencode-Project"])
+	}
+	// 发了它 v2 网关会 403，不能有。
+	if _, ok := got["X-Opencode-Request"]; ok {
+		t.Fatal("不该发 X-Opencode-Request")
+	}
+	// 伪装身份不等于把 key 交出去：上游看到的仍是池里的 key。
+	if got["Authorization"] != "Bearer oc_sk_main_1111" {
+		t.Fatalf("Authorization = %q", got["Authorization"])
+	}
+}
+
+// TestIdentityGenericMode 明确关掉伪装后，上游只看到本程序自己。
+func TestIdentityGenericMode(t *testing.T) {
+	h := setup(t, mockupstream.Config{}, "--client-identity", "generic")
+	resp := h.post("/v1/chat/completions", map[string]any{
+		"model":    "m",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}, nil)
+	_ = resp.Body.Close()
+
+	got := h.mock.Calls()[0].Headers
+	if got["User-Agent"] != config.UserAgent {
+		t.Fatalf("UA = %q, 应为 %q", got["User-Agent"], config.UserAgent)
+	}
+	for name := range got {
+		if strings.HasPrefix(strings.ToLower(name), "x-opencode-") {
+			t.Fatalf("generic 模式不该带 %s", name)
+		}
+	}
+}
+
+// TestIdentityCustomOverrides 自定义 UA 与额外头必须真的出现在上游，
+// 而且要能和默认身份共存。
+func TestIdentityCustomOverrides(t *testing.T) {
+	h := setup(t, mockupstream.Config{},
+		"--client-ua", "my-agent/9.9",
+		"--client-header", "x-org: acme")
+	resp := h.post("/v1/chat/completions", map[string]any{
+		"model":    "m",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}, nil)
+	_ = resp.Body.Close()
+
+	got := h.mock.Calls()[0].Headers
+	if got["User-Agent"] != "my-agent/9.9" {
+		t.Fatalf("UA = %q", got["User-Agent"])
+	}
+	if got["X-Org"] != "acme" {
+		t.Fatalf("X-Org = %q", got["X-Org"])
+	}
+	if got["X-Opencode-Client"] != "cli" {
+		t.Fatal("自定义头不该把默认身份整套冲掉")
+	}
+}
+
+// TestIdentityAppliesToModelsEndpoint 目录请求也走同一套身份：有的网关对
+// /v1/models 同样做客户端校验，两套 UA 会显得不是同一个客户端。
+func TestIdentityAppliesToModelsEndpoint(t *testing.T) {
+	h := setup(t, mockupstream.Config{})
+	// GET /api/models 只读本地缓存；真正打上游的是 POST /api/sync-models。
+	resp, err := http.Post(h.url("/api/sync-models"), "application/json",
+		strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.ReadAll(resp.Body)
+
+	var models *mockupstream.Call
+	for _, c := range h.mock.Calls() {
+		if strings.HasSuffix(c.Path, "/models") {
+			cc := c
+			models = &cc
+		}
+	}
+	if models == nil {
+		t.Fatal("目录请求没打到上游")
+	}
+	if got := models.Headers["User-Agent"]; got != config.OpenCodeUA {
+		t.Fatalf("目录请求的 UA = %q, 应为 %q", got, config.OpenCodeUA)
+	}
+	if got := models.Headers["X-Opencode-Client"]; got != "cli" {
+		t.Fatalf("目录请求缺身份头: %v", models.Headers)
 	}
 }

@@ -29,6 +29,7 @@ your client ──▶ /v1/chat/completions ─┐
 |---|---|---|
 | **Three protocols, forwarded verbatim** | chat / responses / messages each hit their own native endpoint; bodies go through byte for byte | no translator means no field gets lost in translation; whatever the upstream supports is what the client gets |
 | **Dedicated OpenCode Go support** | auto-detects opencode.ai and adds `x-opencode-session`, with four session-key derivation modes | client forms have no field for that header; without it you cannot connect, and without a stable key the prompt cache hit rate drops to zero and cost goes up 5–25× |
+| **Switchable client identity** | 14 built-in presets (Claude Code / Codex / Cursor / Trae / Qoder / Antigravity …), one flag to switch | upstreams gate on the client fingerprint; changing it needs no code change, and a version bump is a single flag |
 | **Built for weak networks** | separate connect / first-byte / inter-chunk idle timeouts, per-host circuit breaker, in-stream watchdog, key-pool retry | one 600 s ceiling cannot tell "upstream is dead" from "the link hiccuped"; three stages name the one that stalled |
 | **Connection reuse** | keep-alive pool plus a TLS session-ticket cache | on a bad link the handshake is often the expensive part (measured 0.5–5.9 s handshake vs 0.6 s TTFB on the same gateway); reuse skips the whole round trip |
 | **Upstream proxy** | HTTP CONNECT and SOCKS5 (with auth), opt-in | when direct connections jitter, route through a local proxy and swap an unstable cross-border path for a stable local egress |

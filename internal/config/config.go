@@ -121,9 +121,15 @@ type Options struct {
 
 	Provider          Provider
 	SendSessionHeader bool
-	Base              string
-	BaseNormalized    bool
-	Endpoints         Endpoints
+	// 客户端身份：上游眼里"这个请求是谁发的"。默认伪装成 OpenCode CLI，
+	// 可用 --client-identity generic 关掉，或用 --client-ua / --client-header
+	// 任意覆盖。ClientHeaders 是最终结果（含 User-Agent），server 直接照它拼。
+	ClientIdentity string
+	ClientUA       string
+	ClientHeaders  map[string]string
+	Base           string
+	BaseNormalized bool
+	Endpoints      Endpoints
 
 	Proxy            ProxyConfig
 	TimeoutConnect   time.Duration
@@ -254,8 +260,9 @@ func Parse(args []string) (*Options, error) {
 	fs := flag.NewFlagSet("simple-llm-router", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	var (
-		apiKeys    stringList
-		accessKeys stringList
+		apiKeys       stringList
+		accessKeys    stringList
+		clientHeaders stringList
 	)
 	fs.StringVar(&o.Dir, "dir", o.Dir, "实例目录: .env / metrics.db / .instance.json 的所在 (默认当前目录)")
 	fs.StringVar(&o.Name, "name", o.Name, "实例名, 面板与横幅上显示 (默认目录名), 用于区分同时运行的多个实例")
@@ -275,6 +282,11 @@ func Parse(args []string) (*Options, error) {
 	fs.String("upstream-provider", "", "上游提供商类型: auto (默认) / opencode / generic")
 	fs.Bool("session-header", false, "强制向上游发送 x-opencode-session 头")
 	fs.Bool("no-session-header", false, "强制不发送 x-opencode-session 头")
+	fs.String("client-identity", "",
+		"上游看到的客户端身份: "+strings.Join(PresetNames(), " / ")+
+			" (默认 opencode; generic=只报自己的 UA; custom=完全自定义; auto=跟随上游类型)")
+	fs.String("client-ua", "", "覆盖上游看到的 User-Agent (默认跟着身份模式走)")
+	fs.Var(&clientHeaders, "client-header", "额外的客户端身份头, 形如 \"x-org: acme\", 可重复; 也支持 PROXY_CLIENT_HEADERS")
 	fs.String("upstream-proxy", "", "上游网络代理: http://host:port 或 socks5://host:port (覆盖 UPSTREAM_PROXY)")
 	fs.Bool("no-upstream-proxy", false, "禁用上游代理")
 	fs.Float64("timeout-connect", o.TimeoutConnect.Seconds(), "上游建连超时 (秒): DNS + TCP + 代理握手 + TLS")
@@ -347,6 +359,29 @@ func Parse(args []string) (*Options, error) {
 	o.LogMaxBytes = int64(floatFlag(fs, "log-max-mb") * (1 << 20))
 
 	o.resolveUpstream(fs)
+
+	// 客户端身份要在 provider 定下来之后才能解析：auto 模式要跟着 provider 走。
+	// 命令行值覆盖环境变量，--client-header 逐条叠加在 PROXY_CLIENT_HEADERS 之上。
+	custom, err := ParseIdentityHeaders(EnvFirst("PROXY_CLIENT_HEADERS"))
+	if err != nil {
+		return nil, err
+	}
+	for _, raw := range clientHeaders {
+		one, err := ParseIdentityHeaders(raw)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range one {
+			custom[k] = v
+		}
+	}
+	mode := firstNonEmpty(stringFlag(fs, "client-identity"), os.Getenv("PROXY_CLIENT_IDENTITY"))
+	ua := firstNonEmpty(stringFlag(fs, "client-ua"), os.Getenv("PROXY_CLIENT_UA"))
+	o.ClientIdentity = firstNonEmpty(mode, IdentityOpenCode)
+	o.ClientUA = ua
+	if o.ClientHeaders, err = ResolveIdentity(mode, ua, custom, o.Provider); err != nil {
+		return nil, err
+	}
 
 	if proxyURL := stringFlag(fs, "upstream-proxy"); proxyURL != "" {
 		o.Proxy = ParseProxyConfig(proxyURL, true)

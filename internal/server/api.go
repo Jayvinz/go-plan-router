@@ -6,8 +6,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/Jayvinz/simple-llm-router/internal/config"
 )
 
 // floatQuery 读一个浮点查询参数，坏了就用默认值。
@@ -219,7 +217,9 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 			"Authorization":   "Bearer " + key,
 			"Accept":          "application/json",
 			"Accept-Encoding": "identity",
-			"User-Agent":      config.UserAgent,
+		}
+		for name, value := range s.identityHeaders() {
+			headers[name] = value
 		}
 		resp, err := s.client.Do(r.Context(), "GET", s.opts.Endpoints.Models, nil, headers)
 		if err == nil {
