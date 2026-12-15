@@ -167,11 +167,6 @@ func run(args []string) int {
 
 	catalog := server.NewCatalog(st, keys, client, opts.Endpoints.Models,
 		opts.TimeoutTTFT, config.UserAgent)
-	if opts.SyncModels {
-		if n, _ := catalog.Sync(""); n > 0 {
-			log.Raw(fmt.Sprintf("[proxy] 模型目录已同步 %d 个", n))
-		}
-	}
 
 	var spool session.Spool
 	switch session.Mode(opts.SessionMode) {
@@ -213,6 +208,20 @@ func run(args []string) int {
 
 	// ---- 横幅 ----
 	printBanner(log, opts, keys, actualPort, host)
+
+	// 模型目录同步故意放在横幅之后、且异步执行。
+	//
+	// 它只是为了面板的模型下拉框同步一次目录，却要打一次上游。放在 listen() 之前
+	// 同步做，上游慢或不通时进程会卡在"还没绑定端口"上 —— 端口都没起，恰恰在最
+	// 需要它起来看现场的时候不可用。实测这个网关的 /v1/models 偶发 20s，启动就
+	// 跟着慢 20s；上游彻底不通时更糟，要等到 TTFT 超时才肯继续。
+	if opts.SyncModels {
+		go func() {
+			if n, _ := catalog.Sync(""); n > 0 {
+				log.Raw(fmt.Sprintf("[proxy] 模型目录已同步 %d 个", n))
+			}
+		}()
+	}
 
 	// ---- 事件循环 ----
 	errCh := make(chan error, 1)
