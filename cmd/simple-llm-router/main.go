@@ -167,7 +167,7 @@ func run(args []string) int {
 	defer client.Close()
 
 	catalog := server.NewCatalog(st, keys, client, opts.Endpoints.Models,
-		opts.TimeoutTTFT, config.UserAgent)
+		opts.TimeoutTTFT, opts.ClientHeaders)
 
 	var spool session.Spool
 	switch session.Mode(opts.SessionMode) {
@@ -369,6 +369,7 @@ func printBanner(log *logx.Logger, opts *config.Options, keys *keypool.Pool,
 		fmt.Sprintf("[proxy] 会话     mode=%s max=%d", opts.SessionMode, opts.MaxSessions),
 		fmt.Sprintf("[proxy] 提供商   %s  会话头=%s", opts.Provider,
 			yesno(opts.SendSessionHeader, "发送", "不发")),
+		"[proxy] 身份     "+config.IdentityLabel(opts.ClientIdentity),
 	)
 	if opts.Base != "" {
 		suffix := ""
@@ -463,6 +464,13 @@ func usage() {
   --access-key <口令> 启用下游访问鉴权，可重复
   --db <路径>         指标库路径 (默认 <dir>/metrics.db)
   --log-file <路径>   日志落盘路径 (默认只输出到控制台)
+  --client-identity <名字>  上游看到的客户端身份 (默认 opencode)
+  --client-ua <UA>          覆盖 User-Agent
+  --client-header "K: V"    额外的身份头, 可重复
+
+客户端身份预设: opencode (默认) / claude-code / codex / cursor / cline /
+roo-code / kilo-code / pi / omp / trae / qoder / codebuddy / workbuddy /
+antigravity; 另有 generic (只报自己的 UA) / custom / auto。
 
 多实例: 每个实例用不同的 --dir (各自一份 .env 与 metrics.db) 和不同的 --port，
 互不干扰。同一个目录不允许两个实例同时运行。

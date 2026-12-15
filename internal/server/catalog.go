@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Jayvinz/simple-llm-router/internal/config"
 	"github.com/Jayvinz/simple-llm-router/internal/keypool"
 	"github.com/Jayvinz/simple-llm-router/internal/store"
 	"github.com/Jayvinz/simple-llm-router/internal/upstream"
@@ -20,7 +21,7 @@ type Catalog struct {
 	client   *upstream.Client
 	endpoint string
 	ttft     time.Duration
-	ua       string
+	identity map[string]string // 客户端身份头（含 UA），与转发路径保持一致
 
 	mu        sync.Mutex
 	lastError string
@@ -29,9 +30,12 @@ type Catalog struct {
 
 // NewCatalog 造一个目录同步器。
 func NewCatalog(st *store.Store, pool *keypool.Pool, client *upstream.Client,
-	endpoint string, ttft time.Duration, ua string) *Catalog {
+	endpoint string, ttft time.Duration, identity map[string]string) *Catalog {
+	if len(identity) == 0 {
+		identity = map[string]string{"User-Agent": config.UserAgent}
+	}
 	return &Catalog{store: st, pool: pool, client: client, endpoint: endpoint,
-		ttft: ttft, ua: ua}
+		ttft: ttft, identity: identity}
 }
 
 // Sync 同步模型目录。key 为空时从 key 池里挑一个可用 key。
@@ -53,7 +57,11 @@ func (c *Catalog) Sync(key string) (int, string) {
 		"Authorization":   "Bearer " + k,
 		"Accept":          "application/json",
 		"Accept-Encoding": "identity",
-		"User-Agent":      c.ua,
+	}
+	// 目录请求也走同一套身份头：有的网关对 /models 也做客户端指纹校验，
+	// 这里另起一套 UA 反而会显得前后不像同一个客户端。
+	for name, value := range c.identity {
+		headers[name] = value
 	}
 	resp, err := c.client.Do(context.Background(), "GET", c.endpoint, nil, headers)
 	if err != nil {

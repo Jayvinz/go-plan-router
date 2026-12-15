@@ -163,6 +163,21 @@ func callerOf(authHeader string) string {
 	return "caller_" + hex.EncodeToString(sum[:])[:8]
 }
 
+// identityHeaders 返回打给上游的客户端身份头（含 User-Agent）的副本。
+//
+// 默认是 OpenCode CLI 的指纹；配置见 config.ResolveIdentity。返回副本是因为
+// 调用方还会往里塞 Authorization / Accept 之类，不能改到共享的配置对象。
+func (s *Server) identityHeaders() map[string]string {
+	if len(s.opts.ClientHeaders) == 0 {
+		return map[string]string{"User-Agent": config.UserAgent}
+	}
+	out := make(map[string]string, len(s.opts.ClientHeaders))
+	for k, v := range s.opts.ClientHeaders {
+		out[k] = v
+	}
+	return out
+}
+
 // gate 过访问鉴权，返回 (caller, 是否放行)。不放行时已经写好 401。
 func (s *Server) gate(w http.ResponseWriter, r *http.Request) (string, bool) {
 	if len(s.access) == 0 {

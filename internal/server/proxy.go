@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/Jayvinz/simple-llm-router/internal/cachediag"
-	"github.com/Jayvinz/simple-llm-router/internal/config"
 	"github.com/Jayvinz/simple-llm-router/internal/keypool"
 	"github.com/Jayvinz/simple-llm-router/internal/logx"
 	"github.com/Jayvinz/simple-llm-router/internal/session"
@@ -194,7 +193,12 @@ func (s *Server) upstreamHeaders(r *http.Request, proto, key, sid string, stream
 		"Content-Type":    "application/json",
 		"Accept":          accept,
 		"Accept-Encoding": "identity",
-		"User-Agent":      config.UserAgent,
+	}
+	// 客户端身份：默认是 OpenCode CLI 的指纹（UA + x-opencode-client/project），
+	// 让上游按它熟悉的样子处理请求。想以本程序自己的身份出现就用
+	// --client-identity generic；想任意覆盖就用 --client-ua / --client-header。
+	for name, value := range s.identityHeaders() {
+		h[name] = value
 	}
 	for _, name := range protocolHeaders {
 		if vs := r.Header.Values(name); len(vs) > 0 {
