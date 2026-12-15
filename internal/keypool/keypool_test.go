@@ -1,6 +1,7 @@
 package keypool
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -248,5 +249,92 @@ func TestMaskedNeverLeaksKey(t *testing.T) {
 	}
 	if !strings.HasPrefix(v.Masked, "oc_sk_") || !strings.HasSuffix(v.Masked, "cdef") {
 		t.Fatalf("masked 形状不对: %q", v.Masked)
+	}
+}
+
+func TestSplitSpecsWeights(t *testing.T) {
+	specs, warns := SplitSpecsWarn("main=sk-aaaa1111|40, backup=sk-bbbb2222|100%")
+	if len(warns) != 0 {
+		t.Fatalf("合法权重不该报错: %v", warns)
+	}
+	if len(specs) != 2 {
+		t.Fatalf("应有 2 项, 得到 %d", len(specs))
+	}
+	if specs[0].Key != "sk-aaaa1111" || specs[0].Weight != 40 {
+		t.Fatalf("第一项解析错误: %+v", specs[0])
+	}
+	if specs[1].Key != "sk-bbbb2222" || specs[1].Weight != 100 {
+		t.Fatalf("第二项解析错误(%% 后缀应被吃掉): %+v", specs[1])
+	}
+	// 不写权重 = 等权（老配置行为不变）
+	plain := SplitSpecs("sk-aaaa1111, sk-bbbb2222")
+	for _, s := range plain {
+		if s.Weight != 0 {
+			t.Fatalf("未写权重时应留 0 (由 NewEntry 归一为 1), 得到 %+v", s)
+		}
+	}
+}
+
+func TestSplitSpecsBadWeightWarnsAndDropsSuffix(t *testing.T) {
+	specs, warns := SplitSpecsWarn("main=sk-aaaa1111|abc")
+	if len(warns) != 1 {
+		t.Fatalf("非法权重应报一条告警, 得到 %v", warns)
+	}
+	if len(specs) != 1 || specs[0].Key != "sk-aaaa1111" {
+		t.Fatalf("应保留去掉后缀的 key（否则每次请求都 401）: %+v", specs)
+	}
+	// 0 与负数都不接受：0 权重会让某些 key 永远选不到，接近"静默停用"。
+	for _, bad := range []string{"main=sk-aaaa1111|0", "main=sk-aaaa1111|-5"} {
+		if _, w := SplitSpecsWarn(bad); len(w) != 1 {
+			t.Fatalf("%q 应报错, 得到 %v", bad, w)
+		}
+	}
+}
+
+func TestBalanceWeightedShare(t *testing.T) {
+	p, warn := Build("a=sk-aaaa1111|40, b=sk-bbbb2222|100", "", "balance")
+	if warn != "" {
+		t.Fatalf("不该有告警: %s", warn)
+	}
+	views := p.Snapshot()
+	if len(views) != 2 || views[0].Weight != 40 || views[1].Weight != 100 {
+		t.Fatalf("权重未带到视图: %+v", views)
+	}
+	// 期望占比 40/140 = 28.57%，100/140 = 71.43%
+	if d := views[0].Share - 40.0/140.0; d > 1e-9 || d < -1e-9 {
+		t.Fatalf("期望占比 = %v, want %v", views[0].Share, 40.0/140.0)
+	}
+
+	// 实际分流比例: 4000 个会话里 key a 应接近 28.6%
+	a, b := views[0], views[1]
+	na := 0
+	const n = 4000
+	for i := 0; i < n; i++ {
+		if e := p.Pick("ses_"+strconv.Itoa(i), nil); e != nil && e.Kid == a.Kid {
+			na++
+		}
+	}
+	ratio := float64(na) / n
+	if ratio < 0.26 || ratio > 0.31 {
+		t.Fatalf("权重 40:100 应约有 28.6%% 的会话落在 key a, 实际 %.3f", ratio)
+	}
+	if na == 0 || na == n {
+		t.Fatalf("分流退化成一侧: a=%d/%d (b=%s)", na, n, b.Kid)
+	}
+}
+
+func TestBalanceStickyAndStableAcrossWeightOrder(t *testing.T) {
+	p, _ := Build("a=sk-aaaa1111|40, b=sk-bbbb2222|100", "", "balance")
+	first := map[string]string{}
+	for i := 0; i < 500; i++ {
+		sid := "ses_" + strconv.Itoa(i)
+		e := p.Pick(sid, nil)
+		first[sid] = e.Kid
+	}
+	// 同一个 sid 反复选必须落到同一个 key —— 这是缓存不被打散的前提
+	for sid, kid := range first {
+		if e := p.Pick(sid, nil); e.Kid != kid {
+			t.Fatalf("会话 %s 从 %s 漂移到 %s", sid, kid, e.Kid)
+		}
 	}
 }

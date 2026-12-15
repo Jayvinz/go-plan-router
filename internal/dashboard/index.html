@@ -405,6 +405,7 @@ tbody tr:hover .cpbtn{color:var(--dim);border-color:var(--line)}
       <thead><tr>
         <th class="l" scope="col">Key</th><th class="l" scope="col">状态</th>
         <th class="l" scope="col">模式</th>
+        <th scope="col">权重</th>
         <th scope="col">请求</th><th scope="col">成功</th>
         <th class="g" scope="col">输出</th><th scope="col">命中率</th>
         <th class="g" scope="col">额度$</th>
@@ -412,7 +413,7 @@ tbody tr:hover .cpbtn{color:var(--dim);border-color:var(--line)}
         <th class="l" scope="col">最近错误</th>
         <th scope="col">操作</th>
       </tr></thead>
-      <tbody id="rows-key"><tr><td colspan="11" class="empty">加载中…</td></tr></tbody>
+      <tbody id="rows-key"><tr><td colspan="12" class="empty">加载中…</td></tr></tbody>
     </table>
   </div>
 </section>
@@ -814,7 +815,23 @@ function renderKeys(d){
     : (st==='exhausted'||st==='invalid') ? 'err' : 'off';
   const modeCell = `<span class="pill ${keyMode==='serial'?'n':'s'}">`
     + `${keyMode==='serial'?'串行':'均衡'}</span>`;
+  // 权重列: 左数字是配置的相对权重, 右灰字是期望承接占比; 悬停给出实际占比。
+  // serial 模式权重不参与计算, 显示 —, 免得让人以为"配了就会分流"。
+  const weightCell = (k, sumTotal) => {
+    if(keyMode === 'serial') return '<td class="dim">—</td>';
+    const w = k.weight==null?1:k.weight;
+    const share = k.share==null?null:k.share*100;
+    const act = sumTotal ? (k.total||0)/sumTotal*100 : null;
+    const title = share==null ? ''
+      : `期望 ${rateTxt(share)}%` + (act==null?'' : ` · 实际 ${rateTxt(act)}%`);
+    return `<td title="${esc(title)}">${rateTxt(w)}`
+      + (share==null?'':` <span class="dim">${rateTxt(share)}%</span>`)
+      + `</td>`;
+  };
 
+  // 实际分流占比: 用请求数估，和"期望占比"并排看才能发现权重没生效
+  // （比如两份都漏写权重，或者某个 key 一直在冷却）。
+  const sumTotal = ks.reduce((a,k)=>a+(k.total||0), 0);
   let rows = ks.map(k=>{
     const t = tone(k.state);
     const left = k.retry_in_s ? ` · ${k.retry_in_s}s` : '';
@@ -830,6 +847,7 @@ function renderKeys(d){
         <span class="kmask">${esc(k.masked)}</span></td>
       <td class="l"><span class="pill ${t}">${esc(k.state_label)}${left}</span></td>
       <td class="l">${modeCell}</td>
+      ${weightCell(k, sumTotal)}
       <td>${num(k.total)}</td>
       <td class="ok">${num(k.ok)}</td>
       <td class="g">${tok(k.output_tokens, true)}</td>
@@ -841,7 +859,7 @@ function renderKeys(d){
     </tr>`;
   });
   $('rows-key').innerHTML = rows.length ? rows.join('')
-    : '<tr><td colspan="11" class="empty">未配置上游 key，请先在 .env 里设置 UPSTREAM_API_KEYS</td></tr>';
+    : '<tr><td colspan="12" class="empty">未配置上游 key，请先在 .env 里设置 UPSTREAM_API_KEYS</td></tr>';
 }
 
 // 启用/停用走事件委托 —— 每次 tick 都会重画表格, 直接绑在按钮上会丢。
