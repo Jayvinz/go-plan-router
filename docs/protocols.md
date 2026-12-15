@@ -25,7 +25,7 @@
 
 ## 2. 请求体改了什么
 
-除下面两处，请求体逐字节透传（`scripts/ci_*_protocol.py` 断言整包相等）：
+除下面两处，请求体逐字节透传（`internal/server/server_test.go` 里的协议用例断言整包相等）：
 
 - `session` / `session_id` 字段会被当作会话覆盖消费掉并剥离（本代理的扩展）
 - `stream_options.include_usage` **只**往 chat 注入；另两条协议塞进去会被上游拒
