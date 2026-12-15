@@ -308,8 +308,8 @@ tbody tr:hover .cpbtn{color:var(--dim);border-color:var(--line)}
   <div class="kpi-group" data-tone="violet">
     <div class="kg-head"><i></i>费用</div>
     <div class="kg-body">
-      <div class="kpi"><div class="k">额度消耗</div><div class="v" id="c-allow">0<span class="u">$</span></div></div>
-      <div class="kpi"><div class="k">牌价总额</div><div class="v" id="c-list">0<span class="u">$</span></div></div>
+      <div class="kpi"><div class="k">额度消耗</div><div class="v" id="c-allow"><span class="dim">—</span></div></div>
+      <div class="kpi"><div class="k">牌价总额</div><div class="v" id="c-list"><span class="dim">—</span></div></div>
     </div>
   </div>
 </div>
@@ -846,8 +846,18 @@ async function tick(){
     // 两个都要有, 不然只看到一个数就分不清"慢在首字"还是"慢在吐字"。
     $('c-tps-sub').innerHTML = tpsBad(s.speed_e2e_tps) ? ''
       : `端到端 ${tpsTxt(s.speed_e2e_tps)}<span class="u">t/s</span>`;
-    $('c-allow').innerHTML = money(s.allowance_usd)+'<span class="u">$</span>';
-    $('c-list').innerHTML  = money(s.list_cost_usd)+'<span class="u">$</span>';
+    // cost_rows 只统计真正带价格数据的行。为 0 说明这台上游根本不返回费用
+    // —— 自建网关基本都是这样（实测 amr-link：三套协议的 usage 里只有 token，
+    // 响应头也没有，连 /v1/dashboard/billing 都没有）。这时必须显示 "—"，
+    // 显示 $0.00 会被读成"这次没花钱"，是另一种说谎。
+    if(s.cost_rows){
+      $('c-allow').innerHTML = money(s.allowance_usd)+'<span class="u">$</span>';
+      $('c-list').innerHTML  = money(s.list_cost_usd)+'<span class="u">$</span>';
+    }else{
+      for(const id of ['c-allow','c-list']) $(id).innerHTML = '<span class="dim">—</span>';
+    }
+    $('c-allow').title = s.cost_rows ? '' : '上游没有返回费用字段';
+    $('c-list').title  = s.cost_rows ? '' : '上游没有返回牌价字段';
     setDur('c-ttft', s.avg_ttft_ms);
     setDur('c-dur',  s.avg_duration_ms);
 
