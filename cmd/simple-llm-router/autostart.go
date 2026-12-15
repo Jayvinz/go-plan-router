@@ -9,8 +9,8 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/Jayvinz/llm-passthrough/internal/config"
-	"github.com/Jayvinz/llm-passthrough/internal/instance"
+	"github.com/Jayvinz/simple-llm-router/internal/config"
+	"github.com/Jayvinz/simple-llm-router/internal/instance"
 )
 
 // autostartMain 注册 / 查看 / 移除开机自启。
@@ -23,7 +23,7 @@ import (
 // "手动跑在 A 端口、服务却起在 B 端口"这种最难排查的情形。
 func autostartMain(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "用法: llm-passthrough autostart install|status|uninstall [--dir 目录] [--name 名字] [--port 端口]")
+		fmt.Fprintln(os.Stderr, "用法: simple-llm-router autostart install|status|uninstall [--dir 目录] [--name 名字] [--port 端口]")
 		return 2
 	}
 	action := args[0]
@@ -71,7 +71,7 @@ func autostartMain(args []string) int {
 		unitArgs = append(unitArgs, "--log-file", filepath.Join(d, "cache.log"))
 	}
 
-	label := "llm-passthrough-" + sanitize(*name)
+	label := "simple-llm-router-" + sanitize(*name)
 	path, err := autostartPath(label)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[autostart] %v\n", err)
@@ -198,7 +198,7 @@ func autostartContent(goos, label, exe, dir string, args []string) string {
 	case "windows":
 		// .vbs 而不是 .cmd: cmd 窗口会闪一下并且关掉就停服；vbs 用 Run(...,0)
 		// 隐藏启动，且不依赖用户登录后手动点。
-		return fmt.Sprintf(`' llm-passthrough 开机自启 (由 autostart install 生成)
+		return fmt.Sprintf(`' simple-llm-router 开机自启 (由 autostart install 生成)
 ' 实例: %s
 Set sh = CreateObject("WScript.Shell")
 sh.CurrentDirectory = %q
@@ -227,7 +227,7 @@ sh.Run "%s", 0, False
 		return sb.String()
 	default:
 		return fmt.Sprintf(`[Unit]
-Description=llm-passthrough (%s)
+Description=simple-llm-router (%s)
 After=network-online.target
 Wants=network-online.target
 

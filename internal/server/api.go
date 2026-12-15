@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Jayvinz/llm-passthrough/internal/config"
+	"github.com/Jayvinz/simple-llm-router/internal/config"
 )
 
 // floatQuery 读一个浮点查询参数，坏了就用默认值。

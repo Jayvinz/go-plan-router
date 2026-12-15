@@ -1,13 +1,12 @@
-# llm-passthrough
+# simple-llm-router
 
 **简体中文** · [English](README.en.md)
 
-本地三协议转发层：把 OpenAI chat、OpenAI Responses、Anthropic Messages
-**原样**送到上游各自的原生端点，不做协议互转、不改请求体，只补上客户端表单填不进
-去的请求头，并附一个本地看板 —— token、延迟、提示词缓存命中率与 miss 归因。
+本地 LLM 路由层：把 OpenAI chat、OpenAI Responses、Anthropic Messages 三套协议
+**原样**路由到上游各自的原生端点 —— 不翻译协议、不改请求体，只补客户端表单填不进去
+的请求头。附一个本地看板：token、延迟、提示词缓存命中率与 miss 归因。
 
-对任意 OpenAI / Anthropic 兼容上游都能用；OpenCode Go 是开箱预设之一（它会自动
-补 `x-opencode-session`，其余上游不会被塞这个头）。
+对任意 OpenAI / Anthropic 兼容上游成立；**OpenCode Go 有专项支持**，见下。
 
 **Go 单二进制 · 零运行时依赖 · 一个进程一个目录一份数据**
 
@@ -19,6 +18,19 @@
                         ├─ 看板     http://127.0.0.1:45104/
                         └─ 指标库   metrics.db (SQLite, 重启不丢)
 ```
+
+---
+
+## 特色
+
+| | 做什么 | 为什么值得单独说 |
+|---|---|---|
+| **三协议原样转发** | chat / responses / messages 按路径各走自己的原生端点，请求体逐字节透传 | 不做协议互译，就没有"翻译时丢字段"这类问题；上游支持什么，客户端就拿到什么 |
+| **OpenCode Go 专项支持** | auto 推断到 opencode.ai 时自动补 `x-opencode-session`，并提供四种会话键派生模式 | 这个头客户端表单填不进去；缺了它接不上，缺了稳定的键则缓存命中率归零、成本 5–25 倍 |
+| **弱网优先** | 建连 / 首字 / 流内 idle 三段独立超时、按 host 熔断、流内看门狗、key 池自动换 key 重试 | 一个 600s 的"总超时"分不清"上游挂了"和"链路抖了一下"；分段之后能说清卡在哪一段 |
+| **连接复用** | keep-alive 连接池 + TLS 会话票据缓存 | 弱网里最贵的常常是握手本身（同一网关实测握手 0.5–5.9s、TTFB 0.6s）；复用省掉整轮往返 |
+| **上游代理** | HTTP CONNECT 与 SOCKS5（含认证），按需启用 | 直连抖动时挂到本机代理，把不稳定的跨境链路换成稳定的本地出口 |
+| **本地看板** | token / 延迟 / 缓存命中率 / miss 归因，SQLite 落盘 | 命中率从 90% 掉到 40% 时，能指出是首轮、分叉、回退还是空闲过期 |
 
 ---
 
@@ -58,16 +70,16 @@
 需要 **Go 1.26+**（`go.mod` 里写明的版本；更旧的 Go 会自动下载对应工具链，`GOTOOLCHAIN=auto` 是默认值）。项目不依赖 cgo，SQLite 用纯 Go 实现，所以交叉编译只要几行：
 
 ```bash
-git clone https://github.com/Jayvinz/llm-passthrough.git
-cd llm-passthrough
+git clone https://github.com/Jayvinz/simple-llm-router.git
+cd simple-llm-router
 
-go build -o llm-passthrough ./cmd/llm-passthrough
+go build -o simple-llm-router ./cmd/simple-llm-router
 
 # 或者装到 $GOBIN
-go install ./cmd/llm-passthrough
+go install ./cmd/simple-llm-router
 ```
 
-也可以直接从 [Releases](https://github.com/Jayvinz/llm-passthrough/releases)
+也可以直接从 [Releases](https://github.com/Jayvinz/simple-llm-router/releases)
 下编译好的单文件（Windows / Linux / macOS，amd64 与 arm64）。
 
 ### 2. 拿到 API Key
@@ -93,7 +105,7 @@ cp /path/to/repo/.env.example .env      # Windows 用 copy
 ### 4. 启动
 
 ```bash
-./llm-passthrough                # 当前目录就是实例目录
+./simple-llm-router                # 当前目录就是实例目录
 ```
 
 正常会看到：
@@ -138,9 +150,9 @@ curl http://127.0.0.1:45104/v1/chat/completions \
 ### 6. 可选：开机自启
 
 ```bash
-./llm-passthrough autostart install     # 注册（写进当前目录与端口）
-./llm-passthrough autostart status      # 查看是否已注册 / 在跑
-./llm-passthrough autostart uninstall   # 移除
+./simple-llm-router autostart install     # 注册（写进当前目录与端口）
+./simple-llm-router autostart status      # 查看是否已注册 / 在跑
+./simple-llm-router autostart uninstall   # 移除
 ```
 
 不需要管理员权限：Linux 写 systemd 用户单元，macOS 写 launchd agent，Windows 写
@@ -157,9 +169,9 @@ curl http://127.0.0.1:45104/v1/chat/completions \
 
 ```bash
 # 正式账号
-cd ~/svc/opencode-proxy      && ./llm-passthrough --name prod
+cd ~/svc/opencode-proxy      && ./simple-llm-router --name prod
 # 另一个账号 / 测试环境
-cd ~/svc/opencode-proxy-test && ./llm-passthrough --name test --port 45204
+cd ~/svc/opencode-proxy-test && ./simple-llm-router --name test --port 45204
 ```
 
 | 关注点 | 怎么解决 |
@@ -171,7 +183,7 @@ cd ~/svc/opencode-proxy-test && ./llm-passthrough --name test --port 45204
 | 同目录手滑起第二个 | 启动时读 `.instance.json`，发现同目录有活实例就拒绝（退出码 1） |
 
 ```bash
-./llm-passthrough --dir ~/svc/opencode-proxy-test --port 45204
+./simple-llm-router --dir ~/svc/opencode-proxy-test --port 45204
 ```
 
 > 目录默认是**当前工作目录**，不是二进制所在目录 —— 否则把同一个二进制放进 PATH，
@@ -353,8 +365,8 @@ curl http://127.0.0.1:45104/v1/messages \
 命令行 > 环境变量 > `.env` > 默认值：
 
 ```bash
-./llm-passthrough --port 45104 --host 127.0.0.1
-PORT=45104 HOST=127.0.0.1 ./llm-passthrough
+./simple-llm-router --port 45104 --host 127.0.0.1
+PORT=45104 HOST=127.0.0.1 ./simple-llm-router
 ```
 
 | `--host` | 谁能访问 |
@@ -373,7 +385,7 @@ PORT=45104 HOST=127.0.0.1 ./llm-passthrough
 以外之前，先把这一层打开：
 
 ```bash
-./llm-passthrough --access-key my-secret-token
+./simple-llm-router --access-key my-secret-token
 ```
 
 之后客户端必须带 `Authorization: Bearer my-secret-token`。除 `/`（页面本身）和
@@ -525,9 +537,9 @@ UPSTREAM_PROXY_ENABLED=1                    # 设 0 临时关掉，不必删地�
   与环境变量、多实例、key 池规则、安全说明、性能数据、已知限制、测试体系
 - **[三协议对照](docs/protocols.md)** —— chat / responses / messages 的落点、
   用量字段映射、缓存归属与上游限制，一页看完（含实测数字）
-- **`llm-passthrough analyze-cache --hours 24`** —— 从指标库出缓存 miss 归因：
+- **`simple-llm-router analyze-cache --hours 24`** —— 从指标库出缓存 miss 归因：
   按原因分类，指出白读了多少 token
-- **`llm-passthrough mock`** —— 假上游，不花额度做开发与压测
+- **`simple-llm-router mock`** —— 假上游，不花额度做开发与压测
 - **`go test ./...`** —— 全部测试（含端到端：真的构建二进制、两个目录两个端口
   并行跑）；`go test -short ./...` 跳过端到端
 

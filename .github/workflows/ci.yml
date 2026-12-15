@@ -82,7 +82,7 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
         # -trimpath: 不在二进制里留下构建机的绝对路径
         # -s -w:     去掉符号表与调试信息, 体积大约减半
-        run: go build -trimpath -ldflags "-s -w" -o /tmp/ogp ./cmd/llm-passthrough
+        run: go build -trimpath -ldflags "-s -w" -o /tmp/ogp ./cmd/simple-llm-router
 
       - name: Smoke test the binary
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'

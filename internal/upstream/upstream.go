@@ -24,7 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Jayvinz/llm-passthrough/internal/config"
+	"github.com/Jayvinz/simple-llm-router/internal/config"
 )
 
 // ErrIdle 表示流式读取时超过 IdleTimeout 没有新数据。
@@ -257,6 +257,15 @@ func New(cfg Config) *Client {
 		// idle"与"连接复用"的语义变得难以对应到面板上的指标。
 		ForceAttemptHTTP2: false,
 		TLSNextProto:      map[string]func(string, *tls.Conn) http.RoundTripper{},
+		TLSClientConfig: &tls.Config{
+			// 会话复用：TLS 1.3 走 PSK、1.2 走 session ticket，重连时省掉整轮
+			// 握手。Go 默认**不**开客户端会话缓存，所以不加这行的话，每条新
+			// 连接都要重新握手 —— 而握手正是弱网里最脆的一段（实测同一个网关
+			// 握手 0.5~5.9s，TTFB 才 0.6s）。连接池能复用当然最好，但池空之后
+			// 第一条连接必然要握，会话缓存让那一次也只花 1 个 RTT 而不是 2 个。
+			ClientSessionCache: tls.NewLRUClientSessionCache(128),
+			MinVersion:         tls.VersionTLS12,
+		},
 	}
 	c.http = &http.Client{
 		Transport: c.transport,

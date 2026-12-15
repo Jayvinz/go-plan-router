@@ -19,8 +19,8 @@ metrics.db*
 .instance.json.tmp
 
 # ---- 构建产物 ----
-/llm-passthrough
-/llm-passthrough.exe
+/simple-llm-router
+/simple-llm-router.exe
 /ogp
 /ogp.exe
 /ogp~

@@ -28,12 +28,12 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	name := "llm-passthrough"
+	name := "simple-llm-router"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
 	binary = filepath.Join(dir, name)
-	build := exec.Command("go", "build", "-o", binary, "../cmd/llm-passthrough")
+	build := exec.Command("go", "build", "-o", binary, "../cmd/simple-llm-router")
 	build.Stdout = os.Stderr
 	build.Stderr = os.Stderr
 	if err := build.Run(); err != nil {

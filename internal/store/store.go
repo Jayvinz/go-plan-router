@@ -20,10 +20,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Jayvinz/llm-passthrough/internal/cachediag"
-	"github.com/Jayvinz/llm-passthrough/internal/keypool"
-	"github.com/Jayvinz/llm-passthrough/internal/session"
-	"github.com/Jayvinz/llm-passthrough/internal/usage"
+	"github.com/Jayvinz/simple-llm-router/internal/cachediag"
+	"github.com/Jayvinz/simple-llm-router/internal/keypool"
+	"github.com/Jayvinz/simple-llm-router/internal/session"
+	"github.com/Jayvinz/simple-llm-router/internal/usage"
 
 	"modernc.org/sqlite"
 )

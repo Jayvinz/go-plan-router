@@ -14,15 +14,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Jayvinz/llm-passthrough/internal/cachediag"
-	"github.com/Jayvinz/llm-passthrough/internal/config"
-	"github.com/Jayvinz/llm-passthrough/internal/instance"
-	"github.com/Jayvinz/llm-passthrough/internal/keypool"
-	"github.com/Jayvinz/llm-passthrough/internal/logx"
-	"github.com/Jayvinz/llm-passthrough/internal/mockupstream"
-	"github.com/Jayvinz/llm-passthrough/internal/session"
-	"github.com/Jayvinz/llm-passthrough/internal/store"
-	"github.com/Jayvinz/llm-passthrough/internal/upstream"
+	"github.com/Jayvinz/simple-llm-router/internal/cachediag"
+	"github.com/Jayvinz/simple-llm-router/internal/config"
+	"github.com/Jayvinz/simple-llm-router/internal/instance"
+	"github.com/Jayvinz/simple-llm-router/internal/keypool"
+	"github.com/Jayvinz/simple-llm-router/internal/logx"
+	"github.com/Jayvinz/simple-llm-router/internal/mockupstream"
+	"github.com/Jayvinz/simple-llm-router/internal/session"
+	"github.com/Jayvinz/simple-llm-router/internal/store"
+	"github.com/Jayvinz/simple-llm-router/internal/upstream"
 )
 
 type harness struct {

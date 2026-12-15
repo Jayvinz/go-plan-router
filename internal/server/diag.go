@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/Jayvinz/llm-passthrough/internal/cachediag"
-	"github.com/Jayvinz/llm-passthrough/internal/logx"
-	"github.com/Jayvinz/llm-passthrough/internal/usage"
+	"github.com/Jayvinz/simple-llm-router/internal/cachediag"
+	"github.com/Jayvinz/simple-llm-router/internal/logx"
+	"github.com/Jayvinz/simple-llm-router/internal/usage"
 )
 
 // logDiag 把缓存诊断写进日志。一行一条，便于 grep 与事后统计。

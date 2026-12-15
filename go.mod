@@ -1,4 +1,4 @@
-module github.com/Jayvinz/llm-passthrough
+module github.com/Jayvinz/simple-llm-router
 
 go 1.26.0
 

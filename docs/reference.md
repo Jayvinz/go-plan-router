@@ -22,9 +22,28 @@
 - [性能](#性能)
 - [安全说明](#安全说明)
 - [已知限制](#已知限制)
+- [特别之处](#特别之处)
 - [命令行与环境变量](#命令行与环境变量)
 - [开发与测试](#开发与测试)
 - [参与贡献](#参与贡献)
+
+---
+
+## 特别之处
+
+三协议透传和看板属于通用能力，不在这里重复。下面四件是这个项目真正花力气的
+地方，也是它和"随便一个反向代理"的区别：
+
+| 能力 | 一句话 | 细节 |
+|---|---|---|
+| **OpenCode Go 专项支持** | `x-opencode-session` 四种派生模式，重启后仍认得出同一个会话 | [请求头是怎么加上的](#请求头是怎么加上的) |
+| **弱网优先** | 建连 / 首字 / 流内 idle 三段独立超时，按 host 熔断，流内看门狗 | [超时按阶段拆开](#超时按阶段拆开) |
+| **连接复用** | keep-alive 池 + TLS 会话票据，重连不必完整握手 | [连接保活与连接池](#连接保活与连接池) |
+| **上游代理** | HTTP CONNECT / SOCKS5（含认证），直连抖动时换稳定出口 | [代理怎么走](#代理怎么走) |
+
+四件都不是"配置一下就有的"：会话键要能在重启后重新认出同一段前缀，超时要能
+说清卡在哪一段，连接复用要保证"重试不会重复计费"，代理要能把 TLS 握手也带进
+隧道。细节都在后面的小节里。
 
 ---
 
@@ -113,7 +132,7 @@ label 就是面板上显示的名字，只能是 1–32 个字母、数字、`_`
 也可以在命令行上给，可重复：
 
 ```bash
-llm-passthrough --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
+simple-llm-router --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
                   --api-keys spare=oc_sk_cccc
 ```
 
@@ -248,8 +267,8 @@ llm-passthrough --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
 两者都可以配置，命令行 > 环境变量 > 默认值：
 
 ```bash
-llm-passthrough --port 45104 --host 127.0.0.1     # 命令行
-PORT=45104 HOST=127.0.0.1 llm-passthrough         # 环境变量（.env 里也行）
+simple-llm-router --port 45104 --host 127.0.0.1     # 命令行
+PORT=45104 HOST=127.0.0.1 simple-llm-router         # 环境变量（.env 里也行）
 ```
 
 | `--host` | 谁能访问 | 说明 |
@@ -269,7 +288,7 @@ PORT=45104 HOST=127.0.0.1 llm-passthrough         # 环境变量（.env 里也�
 ```
 [proxy] 监听     http://192.168.5.13:45104   (v6.0.0 / sqlite)
 [proxy] 绑定     0.0.0.0:45104 (对外可访问)
-[proxy] 实例     work · /home/me/llm-passthrough
+[proxy] 实例     work · /home/me/simple-llm-router
 ```
 
 ### 多实例：一个目录一个实例
@@ -295,13 +314,13 @@ PORT=45104 HOST=127.0.0.1 llm-passthrough         # 环境变量（.env 里也�
 
 ```bash
 # 实例 A：接正式账号，端口 45104
-cd ~/svc/opencode-proxy && llm-passthrough --name prod
+cd ~/svc/opencode-proxy && simple-llm-router --name prod
 
 # 实例 B：另一个目录、另一套 key、另一个端口
-cd ~/svc/opencode-proxy-test && llm-passthrough --name test --port 45204
+cd ~/svc/opencode-proxy-test && simple-llm-router --name test --port 45204
 
 # 也可以显式指定目录，不必 cd
-llm-passthrough --dir ~/svc/opencode-proxy-test --port 45204
+simple-llm-router --dir ~/svc/opencode-proxy-test --port 45204
 ```
 
 两个实例在面板上不会认错：`/health` 的 `instance` 字段、`/api/summary` 的
@@ -317,8 +336,8 @@ llm-passthrough --dir ~/svc/opencode-proxy-test --port 45204
 端口被占用时默认是失败退出（并报出占用者）。想让它自己找：
 
 ```bash
-llm-passthrough --auto-port                    # 从 --port 起向上找
-llm-passthrough --auto-port --auto-port-span 50
+simple-llm-router --auto-port                    # 从 --port 起向上找
+simple-llm-router --auto-port --auto-port-span 50
 ```
 
 实际使用的端口会写进 `.instance.json`，横幅上也会打印
@@ -334,9 +353,9 @@ llm-passthrough --auto-port --auto-port-span 50
 127.0.0.1 以外（`--host 0.0.0.0`）时必须打开这一层：
 
 ```bash
-llm-passthrough --access-key my-secret-token
+simple-llm-router --access-key my-secret-token
 # 等价地：
-PROXY_ACCESS_KEYS=my-secret-token llm-passthrough
+PROXY_ACCESS_KEYS=my-secret-token simple-llm-router
 ```
 
 之后每个客户端都必须带 `Authorization: Bearer my-secret-token`。支持多个
@@ -379,7 +398,7 @@ PROXY_ACCESS_KEYS=my-secret-token llm-passthrough
 [proxy] !! 只想本机用 -> 改回 --host 127.0.0.1
 ```
 
-`llm-passthrough autostart install --host 0.0.0.0` 比这更严格：`.env` 里没有
+`simple-llm-router autostart install --host 0.0.0.0` 比这更严格：`.env` 里没有
 `PROXY_ACCESS_KEYS` 时它**直接拒绝安装**，不会留一个「下次登录才暴露」的隐患。
 
 > 防火墙另说。Windows 首次监听新端口会弹「是否允许访问网络」，不点允许则只有
@@ -492,7 +511,7 @@ curl http://127.0.0.1:45104/api/callers?hours=24
 排查「慢在哪一段」时切到 **debug**：
 
 ```bash
-llm-passthrough --log-mode debug --log-file app.log
+simple-llm-router --log-mode debug --log-file app.log
 ```
 
 ```
@@ -534,7 +553,7 @@ llm-passthrough --log-mode debug --log-file app.log
 ### 轮转
 
 ```bash
-llm-passthrough --log-file app.log --log-max-mb 8 --log-backups 3
+simple-llm-router --log-file app.log --log-max-mb 8 --log-backups 3
 ```
 
 达到 `8MB` 时 `app.log` → `app.log.1`，旧的 `.1` → `.2`，超出的最旧一份删除，
@@ -550,7 +569,7 @@ llm-passthrough --log-file app.log --log-max-mb 8 --log-backups 3
 ### 离线报告
 
 ```bash
-llm-passthrough analyze-cache --hours 24
+simple-llm-router analyze-cache --hours 24
 ```
 
 ```
@@ -617,10 +636,10 @@ grep 'MISS!' cache.log | tail -20
 [proxy]   实例目录 /home/me/svc/opencode-proxy
 [proxy]   数据库   /home/me/svc/opencode-proxy/metrics.db
 [proxy]   PID      28820
-[proxy]   进程     llm-passthrough
-[proxy]   路径     /home/me/bin/llm-passthrough
+[proxy]   进程     simple-llm-router
+[proxy]   路径     /home/me/bin/simple-llm-router
 [proxy]   启动于   2026-12-10 21:25:11
-[proxy]   命令行   llm-passthrough --dir /home/me/svc/opencode-proxy --port 45104
+[proxy]   命令行   simple-llm-router --dir /home/me/svc/opencode-proxy --port 45104
 [proxy]   结束它   kill -9 28820
 [proxy] 处理: 先结束上面那个实例再启动; 或在另一个目录用另一个端口起一个新实例
 ```
@@ -682,8 +701,8 @@ go test -bench . ./...            # 全部
 额度：
 
 ```bash
-llm-passthrough mock --addr 127.0.0.1:45999 &
-llm-passthrough --dir ./bench --port 45104 --no-sync &
+simple-llm-router mock --addr 127.0.0.1:45999 &
+simple-llm-router --dir ./bench --port 45104 --no-sync &
 hey -n 200 -c 20 -m POST -T application/json \
   -d '{"model":"m","messages":[{"role":"user","content":"hi"}]}' \
   http://127.0.0.1:45104/v1/chat/completions
@@ -866,6 +885,11 @@ UPSTREAM_PROXY_ENABLED=0                      # 临时关掉，地址保留
   同时保留的空闲连接上限是 `UPSTREAM_POOL_MAX_IDLE`（默认 64）。
 - 保活只解决"连接被中间设备静默丢掉"这一种失败；对端正常关闭的连接仍
   靠"发送失败后重试一次新连接"兜底。
+- 连接是复用的，但**握手不是免费的**。`net/http.Transport` 默认不带客户端
+  会话缓存 —— 不配的话，每条新建连接都要走完整握手（TLS 1.3 两个往返）。
+  这里配了 `tls.NewLRUClientSessionCache`：1.3 走 PSK、1.2 走 session
+  ticket，池空之后的第一条连接也只要 1 个往返。同一网关实测完整握手
+  0.5–5.9s、TTFB 只有 0.6s —— 弱网里最该省的就是握手这一段。
 
 ### 上游熔断
 
@@ -909,11 +933,11 @@ closed --连续 N 次失败--> open --冷却 M 秒--> half_open --探测成功--
 ## 命令行与环境变量
 
 ```
-llm-passthrough [选项]
-llm-passthrough autostart install|status|uninstall [选项]
-llm-passthrough analyze-cache [--hours N] [--csv out.csv]
-llm-passthrough mock [--addr 127.0.0.1:45999]
-llm-passthrough version
+simple-llm-router [选项]
+simple-llm-router autostart install|status|uninstall [选项]
+simple-llm-router analyze-cache [--hours N] [--csv out.csv]
+simple-llm-router mock [--addr 127.0.0.1:45999]
+simple-llm-router version
 
   --dir PATH            实例目录 (.env / metrics.db / .instance.json)
                                                   (默认当前目录, 环境变量 PROXY_DIR)
@@ -1009,17 +1033,17 @@ Go 的 `flag` 包同时接受 `-port` 和 `--port`，两种写法都对。
 
 ```bash
 # 起假上游（缓存命中 900、输出 7 个 token）
-llm-passthrough mock --addr 127.0.0.1:45999
+simple-llm-router mock --addr 127.0.0.1:45999
 
 # 模拟慢首字 / 慢吐字 / 上游整体 503
-llm-passthrough mock --ttft-delay 2s
-llm-passthrough mock --chunk-delay 300ms
-llm-passthrough mock --status 503
+simple-llm-router mock --ttft-delay 2s
+simple-llm-router mock --chunk-delay 300ms
+simple-llm-router mock --status 503
 
 # 把代理指向它（不花额度）
 UPSTREAM_BASE_URL=http://127.0.0.1:45999/v1 \
 UPSTREAM_PROVIDER=generic UPSTREAM_API_KEY=dummy \
-llm-passthrough --dir ./dev --port 8792 --no-sync --log-file dev.log
+simple-llm-router --dir ./dev --port 8792 --no-sync --log-file dev.log
 ```
 
 假上游还会记录收到的每一个请求（路径 / 模型 / 是否流式 / Authorization /
@@ -1086,11 +1110,11 @@ gofmt -l .                    # 应为空
 再把**编译好的二进制**挂到 GitHub Release：
 
 ```
-llm-passthrough-v1.2.3-windows-amd64.zip
-llm-passthrough-v1.2.3-linux-amd64.tar.gz
-llm-passthrough-v1.2.3-linux-arm64.tar.gz
-llm-passthrough-v1.2.3-darwin-amd64.tar.gz
-llm-passthrough-v1.2.3-darwin-arm64.tar.gz
+simple-llm-router-v1.2.3-windows-amd64.zip
+simple-llm-router-v1.2.3-linux-amd64.tar.gz
+simple-llm-router-v1.2.3-linux-arm64.tar.gz
+simple-llm-router-v1.2.3-darwin-amd64.tar.gz
+simple-llm-router-v1.2.3-darwin-arm64.tar.gz
 SHA256SUMS.txt
 ```
 

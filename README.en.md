@@ -1,16 +1,14 @@
-# llm-passthrough
+# simple-llm-router
 
 [简体中文](README.md) · **English**
 
-A local three-protocol passthrough: OpenAI chat, OpenAI Responses and Anthropic
-Messages are forwarded **verbatim** to their own native upstream endpoints — no
-protocol translation, no body rewriting — adding only the headers a client form
-has no field for. Ships a local dashboard for tokens, latency and prompt-cache hit
-rate with miss attribution.
+A local LLM router: OpenAI chat, OpenAI Responses and Anthropic Messages are routed
+**verbatim** to their own native upstream endpoints — no protocol translation, no
+body rewriting, only the headers a client form has no field for. Ships a local
+dashboard for tokens, latency and prompt-cache hit rate with miss attribution.
 
-Works against any OpenAI / Anthropic compatible upstream. OpenCode Go is one
-built-in preset (it gets `x-opencode-session` automatically; other upstreams are
-never sent that header).
+Works against any OpenAI / Anthropic compatible upstream. **OpenCode Go gets
+dedicated support** — see below.
 
 **Single Go binary · zero runtime dependencies · one directory per instance**
 
@@ -22,6 +20,19 @@ your client ──▶ /v1/chat/completions ─┐
                         ├─ dashboard  http://127.0.0.1:45104/
                         └─ metrics    metrics.db (SQLite, survives restarts)
 ```
+
+---
+
+## What it is good at
+
+| | What it does | Why it deserves its own line |
+|---|---|---|
+| **Three protocols, forwarded verbatim** | chat / responses / messages each hit their own native endpoint; bodies go through byte for byte | no translator means no field gets lost in translation; whatever the upstream supports is what the client gets |
+| **Dedicated OpenCode Go support** | auto-detects opencode.ai and adds `x-opencode-session`, with four session-key derivation modes | client forms have no field for that header; without it you cannot connect, and without a stable key the prompt cache hit rate drops to zero and cost goes up 5–25× |
+| **Built for weak networks** | separate connect / first-byte / inter-chunk idle timeouts, per-host circuit breaker, in-stream watchdog, key-pool retry | one 600 s ceiling cannot tell "upstream is dead" from "the link hiccuped"; three stages name the one that stalled |
+| **Connection reuse** | keep-alive pool plus a TLS session-ticket cache | on a bad link the handshake is often the expensive part (measured 0.5–5.9 s handshake vs 0.6 s TTFB on the same gateway); reuse skips the whole round trip |
+| **Upstream proxy** | HTTP CONNECT and SOCKS5 (with auth), opt-in | when direct connections jitter, route through a local proxy and swap an unstable cross-border path for a stable local egress |
+| **Local dashboard** | tokens, latency, cache hit rate, miss attribution, persisted in SQLite | when hit rate falls from 90% to 40%, it says whether that was a first turn, a fork, a rewind or idle expiry |
 
 ---
 
@@ -64,16 +75,16 @@ automatically since `GOTOOLCHAIN=auto` is the default). No cgo — SQLite is a
 pure-Go implementation — so cross-compiling is one flag:
 
 ```bash
-git clone https://github.com/Jayvinz/llm-passthrough.git
-cd llm-passthrough
+git clone https://github.com/Jayvinz/simple-llm-router.git
+cd simple-llm-router
 
-go build -o llm-passthrough ./cmd/llm-passthrough
+go build -o simple-llm-router ./cmd/simple-llm-router
 # or
-go install ./cmd/llm-passthrough
+go install ./cmd/simple-llm-router
 ```
 
 Prebuilt single files (Windows / Linux / macOS, amd64 and arm64) are on the
-[releases page](https://github.com/Jayvinz/llm-passthrough/releases).
+[releases page](https://github.com/Jayvinz/simple-llm-router/releases).
 
 ### 2. Get an API key
 
@@ -100,7 +111,7 @@ same way.
 ### 4. Run
 
 ```bash
-./llm-passthrough            # the current directory is the instance
+./simple-llm-router            # the current directory is the instance
 ```
 
 ```
@@ -134,9 +145,9 @@ travels through the client.
 ### 6. Optional: start at boot
 
 ```bash
-./llm-passthrough autostart install     # registers current dir + port
-./llm-passthrough autostart status
-./llm-passthrough autostart uninstall
+./simple-llm-router autostart install     # registers current dir + port
+./simple-llm-router autostart status
+./simple-llm-router autostart uninstall
 ```
 
 No admin rights: a systemd user unit on Linux, a launchd agent on macOS, a `.vbs`
@@ -154,9 +165,9 @@ port.
 
 ```bash
 # production account
-cd ~/svc/opencode-proxy      && ./llm-passthrough --name prod
+cd ~/svc/opencode-proxy      && ./simple-llm-router --name prod
 # second account / staging
-cd ~/svc/opencode-proxy-test && ./llm-passthrough --name test --port 45204
+cd ~/svc/opencode-proxy-test && ./simple-llm-router --name test --port 45204
 ```
 
 | Concern | How it is handled |
@@ -168,7 +179,7 @@ cd ~/svc/opencode-proxy-test && ./llm-passthrough --name test --port 45204
 | Accidental second instance in one dir | start-up reads `.instance.json` and refuses (exit 1) |
 
 ```bash
-./llm-passthrough --dir ~/svc/opencode-proxy-test --port 45204
+./simple-llm-router --dir ~/svc/opencode-proxy-test --port 45204
 ```
 
 > The directory defaults to the **current working directory**, not the binary's
@@ -235,8 +246,8 @@ Two throughput figures are shown side by side and never mixed:
 Flags > environment > `.env` > defaults:
 
 ```bash
-./llm-passthrough --port 45104 --host 127.0.0.1
-PORT=45104 HOST=127.0.0.1 ./llm-passthrough
+./simple-llm-router --port 45104 --host 127.0.0.1
+PORT=45104 HOST=127.0.0.1 ./simple-llm-router
 ```
 
 Default port **45104** is deliberately obscure — `8000` / `8080` / `3000` are
@@ -249,7 +260,7 @@ Every request spends **your** quota, so anyone who can reach the port is spendin
 your money. Before binding beyond `127.0.0.1`:
 
 ```bash
-./llm-passthrough --access-key my-secret-token
+./simple-llm-router --access-key my-secret-token
 ```
 
 Clients must then send `Authorization: Bearer my-secret-token`. Everything except
@@ -354,9 +365,9 @@ per-stage timeout counts and breaker state.
   performance numbers, testing
 - **[Protocol comparison](docs/protocols.en.md)** — endpoints, usage-field
   mapping, cache ownership per protocol, upstream quirks (measured numbers)
-- **`llm-passthrough analyze-cache --hours 24`** — cache-miss attribution from
+- **`simple-llm-router analyze-cache --hours 24`** — cache-miss attribution from
   the metrics database
-- **`llm-passthrough mock`** — fake upstream for development and load testing,
+- **`simple-llm-router mock`** — fake upstream for development and load testing,
   costs nothing
 - **`go test ./...`** — full suite including end-to-end (builds the real binary,
   runs two instances from two directories on two ports);

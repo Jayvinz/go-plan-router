@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Jayvinz/llm-passthrough/internal/usage"
+	"github.com/Jayvinz/simple-llm-router/internal/usage"
 )
 
 func benchStore(b *testing.B) *Store {

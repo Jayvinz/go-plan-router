@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Jayvinz/llm-passthrough/internal/session"
-	"github.com/Jayvinz/llm-passthrough/internal/usage"
+	"github.com/Jayvinz/simple-llm-router/internal/session"
+	"github.com/Jayvinz/simple-llm-router/internal/usage"
 )
 
 func msg(role, content string) map[string]any {
