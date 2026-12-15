@@ -3903,7 +3903,7 @@ class Store:
                        AVG(CASE WHEN status BETWEEN 200 AND 299 AND ttft_ms IS NOT NULL THEN ttft_ms END) ttft,
                        AVG(CASE WHEN status BETWEEN 200 AND 299 AND duration_ms IS NOT NULL THEN duration_ms END) dur,
                        -- 端到端吞吐: 输出 token / 总耗时, 含着首字的等待,
-                       -- 与"我等了多久"同量纲, 面板主数字用它。
+                       -- 与"我等了多久"同量纲。面板上与解码并列成列, 不再当主数字。
                        -- 分子分母必须取同一组行; 旧写法分子是全量 output,
                        -- 分母只统计 gen_ms>0 的行, 有 token 却没计入时间的请求
                        -- 就把平均值抬高, 且抬多少随数据分布漂移。
@@ -3956,8 +3956,9 @@ class Store:
             "avg_ttft_ms": r["ttft"],
             "avg_duration_ms": r["dur"],
             # 两个口径, 别混用:
-            #   speed_e2e_tps = 输出 / 总耗时, 含首字等待 —— 面板主数字
+            #   speed_e2e_tps = 输出 / 总耗时, 含首字等待 —— 体感
             #   speed_tps     = 输出 / 纯生成耗时 —— 模型解码能力, 数值必然更高
+            # 面板把两者并列成列: 卡片给解码(主)+端到端(副), 两张表各一列。
             "speed_e2e_tps": r["tps_e2e"],
             "speed_tps": r["tps_dec"] if r["tps_dec"] is not None else r["tps_avg"],
             "speed_tps_avg": r["tps_avg"],
@@ -4226,7 +4227,7 @@ class Store:
         w.writerow(["时间", "模型", "流式", "协议", "Agent", "首轮", "回退", "压缩",
                     "空闲min",
                     "状态", "Key", "首字ms", "持续ms",
-                    "生成ms", "速度t/s", "输入", "缓存命中", "命中率", "输出",
+                    "生成ms", "解码t/s", "端到端t/s", "输入", "缓存命中", "命中率", "输出",
                     "推理", "实扣USD", "牌价USD", "额度USD", "计费来源",
                     "图片", "模态", "会话", "匹配", "错误"])
         for r in rs:
@@ -4246,6 +4247,11 @@ class Store:
                 None if r["duration_ms"] is None else round(r["duration_ms"], 1),
                 None if r["gen_ms"] is None else round(r["gen_ms"], 1),
                 None if r["speed_tps"] is None else round(r["speed_tps"], 2),
+                # 端到端 = 输出 / 总耗时, 与面板 / /api/requests 同口径同门槛:
+                # 总耗时不足 6ms 时测不出真实吞吐, 留空而不是编一个数。
+                (round((r["output_tokens"] or 0) / (r["duration_ms"] / 1000.0), 2)
+                 if (r["duration_ms"] or 0) >= 6 and (r["output_tokens"] or 0)
+                 else None),
                 p, c, f"{(c / p * 100):.1f}%" if p else "",
                 r["output_tokens"],
                 r["reasoning_tokens"],
@@ -4683,7 +4689,7 @@ tbody tr:hover .cpbtn{color:var(--dim);border-color:var(--line)}
             title="X-Agent-Type: main / subagent / team / compacting。首轮=该会话第一条请求; 回退=历史比上轮短">Agent</th>
         <th scope="col">状态</th>
         <th class="g" scope="col">首字</th><th scope="col">持续</th>
-        <th scope="col" title="解码: 输出 token / 生成耗时(不含首字) —— 模型吐字能力">解码 t/s</th>
+        <th scope="col" title="解码: 输出 token / 生成耗时(不含首字) —— 模型吐字能力。非流式没有可观测的首字时刻, 这一列与端到端相同">解码 t/s</th>
         <th scope="col" title="端到端: 输出 token / 总耗时(含首字等待) —— 体感速度">端到端 t/s</th>
         <th class="g" scope="col">输出</th><th scope="col">命中</th>
         <th scope="col">命中率</th><th scope="col">输入</th><th scope="col">推理</th>
@@ -5161,7 +5167,7 @@ async function tick(){
         <td class="l">${esc(x.model)}</td>
         <td>${num(x.total)}</td><td class="ok">${num(x.ok)}</td>
         <td class="g ${tpsBad(x.speed_tps)?'dim':'ok'}">${tpsCell(x.speed_tps)}</td>
-        <td class="g ${tpsBad(x.speed_e2e_tps)?'dim':'ok'}">${e2eCell(x.speed_e2e_tps)}</td>
+        <td class="${tpsBad(x.speed_e2e_tps)?'dim':'ok'}">${e2eCell(x.speed_e2e_tps)}</td>
         <td class="g">${tok(x.output_tokens, true)}</td>
         <td class="${x.cached_tokens?'ok':'dim'}">${tok(x.cached_tokens, true)}</td>
         <td class="${rate>0?'ok':'dim'}"><span class="bar"><i style="width:${Math.min(100,rate)}%"></i></span>${rate.toFixed(1)}%</td>

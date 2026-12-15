@@ -170,6 +170,33 @@ def test_dashboard_metric_choice():
     ok("不再把纯解码标成裸的\"速度 t/s\"", ">速度 t/s</th>" not in src)
 
 
+def test_export_csv_has_both(st):
+    """导出必须和面板同口径。
+
+    面板加了端到端列、导出却只有解码, 是最容易漏的一处: 两者走完全不同
+    的代码路径 (前端渲染 vs export_csv 拼列), 谁也不会因为另一处没改而报错。
+    列名也要是「解码 t/s」「端到端 t/s」, 不能再留一个含糊的「速度 t/s」。
+    """
+    print("\n-- 导出的两个口径与面板一致")
+    text = st.export_csv(24).decode("utf-8-sig")
+    lines = text.strip().splitlines()
+    head = lines[0].split(",")
+    ok("导出有「解码t/s」列", "解码t/s" in head, "head=%r" % head[:17])
+    ok("导出有「端到端t/s」列", "端到端t/s" in head)
+    ok("导出不再有含糊的「速度t/s」", "速度t/s" not in head)
+    di, ei = head.index("解码t/s"), head.index("端到端t/s")
+    rows = {r.split(",")[head.index("输出")]: r.split(",")
+            for r in lines[1:]}
+    # A 行: 100 tok / 生成 9s / 总 10s
+    a = rows["100"]
+    ok("A 行导出解码 = 100/9s", near(float(a[di]), 100 / 9.0, 0.02), "got %s" % a[di])
+    ok("A 行导出端到端 = 100/10s", near(float(a[ei]), 10.0, 0.02), "got %s" % a[ei])
+    # B 行: gen 0.2ms 被拦, 端到端仍是 100
+    b = rows["2000"]
+    ok("B 行导出解码留空", b[di] == "", "got %r" % b[di])
+    ok("B 行导出端到端照常", near(float(b[ei]), 100.0, 0.05), "got %s" % b[ei])
+
+
 def main():
     print("=" * 62)
     print("面板速度口径回归")
@@ -182,6 +209,7 @@ def main():
         test_degenerate_row_ignored(st)
         test_same_row_set(st)
         test_requests_expose_both(st)
+        test_export_csv_has_both(st)
         test_dashboard_metric_choice()
     finally:
         try:
