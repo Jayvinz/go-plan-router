@@ -2,7 +2,7 @@
 //
 // 它实现三套协议的原生端点（chat / responses / messages）、流式与非流式、
 // 用量与缓存命中字段，以及几种故障注入（首字慢、吐字慢、固定状态码、
-// 按 key 淘汰）。集成测试拿它当上游，`llm-passthrough mock` 拿它当手动
+// 按 key 淘汰）。集成测试拿它当上游，`simple-llm-router mock` 拿它当手动
 // 调试目标。
 package mockupstream
 

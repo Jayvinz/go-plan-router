@@ -7,19 +7,20 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
-	"github.com/Jayvinz/llm-passthrough/internal/cachediag"
-	"github.com/Jayvinz/llm-passthrough/internal/config"
-	"github.com/Jayvinz/llm-passthrough/internal/instance"
-	"github.com/Jayvinz/llm-passthrough/internal/keypool"
-	"github.com/Jayvinz/llm-passthrough/internal/logx"
-	"github.com/Jayvinz/llm-passthrough/internal/portutil"
-	"github.com/Jayvinz/llm-passthrough/internal/server"
-	"github.com/Jayvinz/llm-passthrough/internal/session"
-	"github.com/Jayvinz/llm-passthrough/internal/store"
-	"github.com/Jayvinz/llm-passthrough/internal/upstream"
+	"github.com/Jayvinz/simple-llm-router/internal/cachediag"
+	"github.com/Jayvinz/simple-llm-router/internal/config"
+	"github.com/Jayvinz/simple-llm-router/internal/instance"
+	"github.com/Jayvinz/simple-llm-router/internal/keypool"
+	"github.com/Jayvinz/simple-llm-router/internal/logx"
+	"github.com/Jayvinz/simple-llm-router/internal/portutil"
+	"github.com/Jayvinz/simple-llm-router/internal/server"
+	"github.com/Jayvinz/simple-llm-router/internal/session"
+	"github.com/Jayvinz/simple-llm-router/internal/store"
+	"github.com/Jayvinz/simple-llm-router/internal/upstream"
 )
 
 func main() {
@@ -31,7 +32,7 @@ func run(args []string) int {
 	if len(args) > 0 {
 		switch args[0] {
 		case "version", "--version", "-version":
-			fmt.Printf("llm-passthrough %s\n", config.Version)
+			fmt.Printf("simple-llm-router %s\n", config.Version)
 			return 0
 		case "autostart":
 			return autostartMain(args[1:])
@@ -53,7 +54,7 @@ func run(args []string) int {
 	opts, err := config.Parse(args)
 	if err != nil {
 		if errors.Is(err, config.ErrVersionRequested) {
-			fmt.Printf("llm-passthrough %s\n", config.Version)
+			fmt.Printf("simple-llm-router %s\n", config.Version)
 			return 0
 		}
 		fmt.Fprintf(os.Stderr, "[proxy] 参数错误: %v\n", err)
@@ -439,7 +440,9 @@ func trimFloat(v float64) string {
 }
 
 func usage() {
-	name := filepath.Base(os.Args[0])
+	// Windows 上 Args[0] 带 .exe，帮助文本里一路带着它很吵，也让人以为要连后缀
+	// 一起敲。只去掉后缀，路径和别名保持原样。
+	name := strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe")
 	fmt.Printf(`%s %s — 把三套协议 (chat / responses / messages) 原样转发出去
 
 用法:

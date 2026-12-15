@@ -22,9 +22,30 @@ The short version — install it, connect a client, read the dashboard — is in
 - [Performance](#performance)
 - [Security](#security)
 - [Limitations](#limitations)
+- [Where the effort went](#where-the-effort-went)
 - [CLI and environment](#cli-and-environment)
 - [Development and testing](#development-and-testing)
 - [Contributing](#contributing)
+
+---
+
+## Where the effort went
+
+Three-protocol passthrough and the dashboard are table stakes and are not
+repeated here. These four are where the work actually went, and what separates
+this from "any reverse proxy":
+
+| Capability | In one line | Details |
+|---|---|---|
+| **Dedicated OpenCode Go support** | four derivation modes for `x-opencode-session`; the same session is still recognised after a restart | [How the header is attached](#how-the-header-is-attached) |
+| **Weak-network first** | separate connect / first-byte / inter-chunk idle timeouts, per-host breaker, in-stream watchdog | [Timeouts split by stage](#timeouts-are-split-by-phase) |
+| **Connection reuse** | keep-alive pool plus TLS session tickets, so a reconnect skips the full handshake | [Connection keepalive and the pool](#connection-keepalive-and-the-pool) |
+| **Upstream proxy** | HTTP CONNECT / SOCKS5 (with auth) when a direct path jitters | [How the proxy is used](#how-the-proxy-is-applied) |
+
+None of these come for free from a config switch: the session key must survive a
+restart, the timeouts must name the stage that stalled, reuse must not
+double-bill a retry, and the proxy has to carry the TLS handshake inside the
+tunnel too.
 
 ---
 
@@ -125,7 +146,7 @@ label, what follows is long enough to be a key, and does not itself start with
 Or on the command line, repeatable:
 
 ```bash
-llm-passthrough --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
+simple-llm-router --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
                  --api-keys spare=oc_sk_cccc
 ```
 
@@ -277,8 +298,8 @@ investigated as a bug.
 Both are configurable. Precedence is command line > environment > default:
 
 ```bash
-llm-passthrough --port 45104 --host 127.0.0.1     # flags
-PORT=45104 HOST=127.0.0.1 llm-passthrough         # environment (or .env)
+simple-llm-router --port 45104 --host 127.0.0.1     # flags
+PORT=45104 HOST=127.0.0.1 simple-llm-router         # environment (or .env)
 ```
 
 | `--host` | Who can reach it | When to use |
@@ -301,7 +322,7 @@ so you can copy it straight into a client:
 ```
 [proxy] 监听     http://192.168.5.13:45104   (v6.0.0 / sqlite)
 [proxy] 绑定     0.0.0.0:45104 (对外可访问)
-[proxy] 实例     work · /home/me/llm-passthrough
+[proxy] 实例     work · /home/me/simple-llm-router
 ```
 
 ### Multiple instances: one directory each
@@ -329,13 +350,13 @@ which pid and port. `--force` overrides when you really do want a shared databas
 
 ```bash
 # instance A: production account, port 45104
-cd ~/svc/opencode-proxy && llm-passthrough --name prod
+cd ~/svc/opencode-proxy && simple-llm-router --name prod
 
 # instance B: another directory, another key set, another port
-cd ~/svc/opencode-proxy-test && llm-passthrough --name test --port 45204
+cd ~/svc/opencode-proxy-test && simple-llm-router --name test --port 45204
 
 # or point at a directory without cd-ing
-llm-passthrough --dir ~/svc/opencode-proxy-test --port 45204
+simple-llm-router --dir ~/svc/opencode-proxy-test --port 45204
 ```
 
 Dashboards cannot be confused: `/health` carries an `instance` object,
@@ -354,8 +375,8 @@ A busy port is a hard failure by default (with an owner report). To let it walk
 upward instead:
 
 ```bash
-llm-passthrough --auto-port                    # from --port upward
-llm-passthrough --auto-port --auto-port-span 50
+simple-llm-router --auto-port                    # from --port upward
+simple-llm-router --auto-port --auto-port-span 50
 ```
 
 The actual port is written to `.instance.json` and printed in the banner
@@ -374,9 +395,9 @@ spending it. If the proxy listens on anything other than localhost
 (`--host 0.0.0.0`), turn on the gate:
 
 ```bash
-llm-passthrough --access-key my-secret-token
+simple-llm-router --access-key my-secret-token
 # or, equivalently:
-PROXY_ACCESS_KEYS=my-secret-token llm-passthrough
+PROXY_ACCESS_KEYS=my-secret-token simple-llm-router
 ```
 
 Now every client must send `Authorization: Bearer my-secret-token`. Multiple
@@ -423,7 +444,7 @@ so in four lines:
 [proxy] !! 只想本机用 -> 改回 --host 127.0.0.1
 ```
 
-`llm-passthrough autostart install --host 0.0.0.0` goes further and **refuses to
+`simple-llm-router autostart install --host 0.0.0.0` goes further and **refuses to
 install** unless `PROXY_ACCESS_KEYS` is in `.env` — it will not leave behind a
 service that only becomes exposed at the next logon.
 
@@ -548,7 +569,7 @@ thousand lines, and `grep MISS!` tells you which turns went wrong.
 Switch to **debug** when you need to know *which stage* is slow:
 
 ```bash
-llm-passthrough --log-mode debug --log-file app.log
+simple-llm-router --log-mode debug --log-file app.log
 ```
 
 ```
@@ -595,7 +616,7 @@ give "why did this turn miss the cache" one more hard signal.
 ### Rotation
 
 ```bash
-llm-passthrough --log-file app.log --log-max-mb 8 --log-backups 3
+simple-llm-router --log-file app.log --log-max-mb 8 --log-backups 3
 ```
 
 At `8MB`, `app.log` becomes `app.log.1`, the old `.1` becomes `.2`, and the
@@ -614,7 +635,7 @@ valuable part.
 ### Offline report
 
 ```bash
-llm-passthrough analyze-cache --hours 24
+simple-llm-router analyze-cache --hours 24
 ```
 
 ```
@@ -680,17 +701,17 @@ decode:
 ```
 [proxy] 启动失败: 端口 127.0.0.1:45104 无法绑定 (...)
 [proxy] 端口 45104 上已经有一个本程序的实例在运行
-[proxy]   数据库 /home/me/llm-passthrough/metrics.db
+[proxy]   数据库 /home/me/simple-llm-router/metrics.db
 [proxy]   会话数 1
 [proxy]   PID      28820
 [proxy]   实例名   prod
 [proxy]   实例目录 /home/me/svc/opencode-proxy
 [proxy]   数据库   /home/me/svc/opencode-proxy/metrics.db
 [proxy]   PID      28820
-[proxy]   进程     llm-passthrough
-[proxy]   路径     /home/me/bin/llm-passthrough
+[proxy]   进程     simple-llm-router
+[proxy]   路径     /home/me/bin/simple-llm-router
 [proxy]   启动于   2026-12-10 21:25:11
-[proxy]   命令行   llm-passthrough --dir /home/me/svc/opencode-proxy --port 45104
+[proxy]   命令行   simple-llm-router --dir /home/me/svc/opencode-proxy --port 45104
 [proxy]   结束它   kill -9 28820
 [proxy] 处理: 先结束上面那个实例再启动; 或在另一个目录用另一个端口起一个新实例
 ```
@@ -756,8 +777,8 @@ For end-to-end load, start the fake upstream and point any HTTP load tool at the
 proxy — it costs nothing:
 
 ```bash
-llm-passthrough mock --addr 127.0.0.1:45999 &
-llm-passthrough --dir ./bench --port 45104 --no-sync &
+simple-llm-router mock --addr 127.0.0.1:45999 &
+simple-llm-router --dir ./bench --port 45104 --no-sync &
 hey -n 200 -c 20 -m POST -T application/json \
   -d '{"model":"m","messages":[{"role":"user","content":"hi"}]}' \
   http://127.0.0.1:45104/v1/chat/completions
@@ -959,6 +980,13 @@ There used to be one 600-second socket timeout, which on a weak link means
 - Keepalive only covers "a middlebox silently dropped the connection". A peer
   that closed cleanly is still handled by the one-shot retry on a fresh
   connection after a send failure.
+- Connections are reused, but **handshakes are not free**. `net/http.Transport`
+  ships with no client session cache, so every new connection performs a full
+  handshake (two round trips on TLS 1.3). This sets
+  `tls.NewLRUClientSessionCache`: 1.3 resumes via PSK, 1.2 via session tickets,
+  so even the first connection after the pool empties costs one round trip.
+  Measured on the same gateway: full handshake 0.5–5.9 s against a 0.6 s TTFB —
+  on a bad link the handshake is the part worth saving.
 
 ### Upstream circuit breaker
 
@@ -1006,11 +1034,11 @@ silent), then `breaker`.
 ## CLI and environment
 
 ```
-llm-passthrough [options]
-llm-passthrough autostart install|status|uninstall [options]
-llm-passthrough analyze-cache [--hours N] [--csv out.csv]
-llm-passthrough mock [--addr 127.0.0.1:45999]
-llm-passthrough version
+simple-llm-router [options]
+simple-llm-router autostart install|status|uninstall [options]
+simple-llm-router analyze-cache [--hours N] [--csv out.csv]
+simple-llm-router mock [--addr 127.0.0.1:45999]
+simple-llm-router version
 
   --dir PATH            instance directory (.env / metrics.db / .instance.json)
                                                   (default: cwd, env PROXY_DIR)
@@ -1109,17 +1137,17 @@ non-streaming, with injectable delays and failures.
 
 ```bash
 # fake upstream (900 cached tokens, 7 output tokens)
-llm-passthrough mock --addr 127.0.0.1:45999
+simple-llm-router mock --addr 127.0.0.1:45999
 
 # slow first byte / slow chunks / upstream-wide 503
-llm-passthrough mock --ttft-delay 2s
-llm-passthrough mock --chunk-delay 300ms
-llm-passthrough mock --status 503
+simple-llm-router mock --ttft-delay 2s
+simple-llm-router mock --chunk-delay 300ms
+simple-llm-router mock --status 503
 
 # point the proxy at it (costs nothing)
 UPSTREAM_BASE_URL=http://127.0.0.1:45999/v1 \
 UPSTREAM_PROVIDER=generic UPSTREAM_API_KEY=dummy \
-llm-passthrough --dir ./dev --port 8792 --no-sync --log-file dev.log
+simple-llm-router --dir ./dev --port 8792 --no-sync --log-file dev.log
 ```
 
 The fake upstream also records every request it receives (path, model, stream
@@ -1187,11 +1215,11 @@ path ended up in the wrong file, that build fails.
 tests, then attaches **compiled binaries** to a GitHub Release:
 
 ```
-llm-passthrough-v1.2.3-windows-amd64.zip
-llm-passthrough-v1.2.3-linux-amd64.tar.gz
-llm-passthrough-v1.2.3-linux-arm64.tar.gz
-llm-passthrough-v1.2.3-darwin-amd64.tar.gz
-llm-passthrough-v1.2.3-darwin-arm64.tar.gz
+simple-llm-router-v1.2.3-windows-amd64.zip
+simple-llm-router-v1.2.3-linux-amd64.tar.gz
+simple-llm-router-v1.2.3-linux-arm64.tar.gz
+simple-llm-router-v1.2.3-darwin-amd64.tar.gz
+simple-llm-router-v1.2.3-darwin-arm64.tar.gz
 SHA256SUMS.txt
 ```
 

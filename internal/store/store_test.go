@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Jayvinz/llm-passthrough/internal/keypool"
-	"github.com/Jayvinz/llm-passthrough/internal/usage"
+	"github.com/Jayvinz/simple-llm-router/internal/keypool"
+	"github.com/Jayvinz/simple-llm-router/internal/usage"
 )
 
 func newStore(t *testing.T) *Store {

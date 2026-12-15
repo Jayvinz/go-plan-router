@@ -3,6 +3,7 @@ package upstream
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -11,10 +12,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/Jayvinz/llm-passthrough/internal/config"
+	"github.com/Jayvinz/simple-llm-router/internal/config"
 )
 
 func newTestClient(p config.ProxyConfig, open time.Duration) *Client {
@@ -464,5 +466,91 @@ func TestMetricsSnapshot(t *testing.T) {
 	}
 	if _, ok := st["breaker"]; !ok {
 		t.Fatal("stats 里必须带熔断状态（面板顶部要显示）")
+	}
+}
+
+// TestConnectionReuse 守住"连续请求不重新建连"。弱网下每建一次连就要握一次
+// 手，而握手是整条链路上最脆的一段，复用是这里最省命的优化。
+func TestConnectionReuse(t *testing.T) {
+	var accepts atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "pong")
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			accepts.Add(1)
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	c := newTestClient(config.ProxyConfig{}, time.Second)
+	defer c.Close()
+	for i := range 3 {
+		resp, err := c.Do(context.Background(), "GET", srv.URL, nil, nil)
+		if err != nil {
+			t.Fatalf("第 %d 次: %v", i+1, err)
+		}
+		_, _ = c.ReadAll(resp.Body, time.Second)
+		_ = resp.Body.Close()
+	}
+	if got := accepts.Load(); got != 1 {
+		t.Fatalf("3 次请求建了 %d 条连接, 应该复用成 1 条", got)
+	}
+}
+
+// TestTLSSessionResumed 守住"连接池空了之后重连也不做完整握手"。
+//
+// Go 的 Transport 默认不带 ClientSessionCache —— 不配的话，每条新连接都要走
+// 完整握手（TLS 1.3 两个 RTT、1.2 也是两个）。实测同一个网关握手 0.5~5.9s，
+// 比 TTFB 还长，弱网下这就是"看着像卡死"的主因。配上会话缓存后，重连可以命中
+// 票据，只花 1 个 RTT。
+//
+// 断言方式：第一次握手不该 resume（没有票据），清空连接池后再来一次必须
+// resume（票据已在缓存里）。
+func TestTLSSessionResumed(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "pong")
+	}))
+	t.Cleanup(srv.Close)
+
+	c := newTestClient(config.ProxyConfig{}, 3*time.Second)
+	defer c.Close()
+
+	var mu sync.Mutex
+	var handshakes []bool
+	c.transport.TLSClientConfig.InsecureSkipVerify = true
+	c.transport.TLSClientConfig.VerifyConnection = func(cs tls.ConnectionState) error {
+		mu.Lock()
+		handshakes = append(handshakes, cs.DidResume)
+		mu.Unlock()
+		return nil
+	}
+
+	one := func() {
+		t.Helper()
+		resp, err := c.Do(context.Background(), "GET", srv.URL, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = c.ReadAll(resp.Body, time.Second)
+		_ = resp.Body.Close()
+	}
+
+	one()
+	// 强制新建连接：池里没有可复用连接时才需要握手，也就是真实"重新建连"场景。
+	c.transport.CloseIdleConnections()
+	one()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(handshakes) != 2 {
+		t.Fatalf("握手 %d 次, 期望 2 次: %v", len(handshakes), handshakes)
+	}
+	if handshakes[0] {
+		t.Fatalf("首次握手不该是 resume")
+	}
+	if !handshakes[1] {
+		t.Fatalf("重连没命中会话票据 (DidResume=false), 说明 TLS 会话缓存没生效")
 	}
 }
