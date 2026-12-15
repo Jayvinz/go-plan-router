@@ -206,6 +206,19 @@ func (l *Logger) Raw(line string) {
 	}
 }
 
+// ToFile 只落文件，不写控制台。
+//
+// 给那些"已经用 Raw 印给用户看了，但还想留一份档"的行用。直接调 Error 会把
+// 同一条失败信息在终端打两遍 —— 而且第二遍还带着时间戳，看起来像发生了两次。
+func (l *Logger) ToFile(line string) {
+	if l == nil || l.file == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.file.Write(time.Now().Format("01-02 15:04:05") + " " + line)
+}
+
 // Close 关闭底层文件。
 func (l *Logger) Close() {
 	if l.file != nil {

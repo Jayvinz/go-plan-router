@@ -94,6 +94,8 @@ func run(args []string) int {
 			log.Raw("[proxy]   同一个目录共享一份 metrics.db, 不允许两个进程同时写")
 			log.Raw("[proxy]   处理: 先结束那个实例; 或在另一个目录启动 (--dir <目录>)")
 			log.Raw("[proxy]   确认要用同一个库: 加 --force")
+			log.ToFile(fmt.Sprintf("启动失败: 目录 %s 下已有实例在运行 (name=%s pid=%d port=%d)",
+				opts.Dir, cur.Name, cur.PID, cur.Port))
 			return 1
 		}
 	}
@@ -101,6 +103,7 @@ func run(args []string) int {
 	st, err := store.Open(opts.DBPath)
 	if err != nil {
 		log.Raw(fmt.Sprintf("[proxy] 启动失败: 指标库 %s 打不开: %v", opts.DBPath, err))
+		log.ToFile(fmt.Sprintf("启动失败: 指标库 %s 打不开: %v", opts.DBPath, err))
 		return 1
 	}
 	defer st.Close()
@@ -245,6 +248,7 @@ func listen(opts *config.Options, log *logx.Logger) (string, int, net.Listener, 
 		ln, err := portutil.Listen(host, 0)
 		if err != nil {
 			log.Raw(fmt.Sprintf("[proxy] 启动失败: 无法在 %s 上监听: %v", host, err))
+			log.ToFile(fmt.Sprintf("启动失败: 无法在 %s 上监听: %v", host, err))
 			return "", 0, nil, err
 		}
 		port := 0
@@ -299,10 +303,13 @@ func listen(opts *config.Options, log *logx.Logger) (string, int, net.Listener, 
 			log.Raw(ln)
 		}
 		// 落盘只记第一行: 完整报告是给人当场看的，写进日志会把一次启动失败
-		// 变成十几行噪音。
-		log.Error("%s", lines[0])
+		// 变成十几行噪音。用 ToFile 而不是 Error —— 上面已经用 Raw 印过了，
+		// 再走一次控制台就会打两遍。
+		log.ToFile(lines[0])
 	} else {
 		log.Raw(fmt.Sprintf("[proxy] 启动失败: 从 %d 起连续 %d 个端口都不可用 (%s)",
+			opts.Port, span+1, lastReason))
+		log.ToFile(fmt.Sprintf("启动失败: 从 %d 起连续 %d 个端口都不可用 (%s)",
 			opts.Port, span+1, lastReason))
 	}
 	return "", 0, nil, errors.New("port unavailable")
