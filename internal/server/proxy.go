@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -525,52 +526,90 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 	probe := make([]byte, 0, 4096)
 	seen := false
 	writeErr := error(nil)
+	deliveredFinish := false
 
-	streamErr := s.client.Stream(resp.Body, s.opts.TimeoutIdle, func(chunk []byte) error {
-		if !seen {
-			probe = append(probe, chunk...)
-			for {
-				idx := indexByte(probe, '\n')
-				if idx < 0 {
-					break
+	// 流式尾帧合并：finish_reason 帧与 [DONE] 若拆成两块到达（实测
+	// deepseek-v4.1-flash-eco 相隔约 1ms），而客户端收到 finish_reason 就关流，
+	// 逐块写回时第二块会撞上关闭的连接被记成 499。攒到 [DONE] 或 200ms 到期
+	// 再写；同时记录“已送达终止帧”，这样即便之后再也写不出去，也能按成功记账。
+	const finishCoalesceGrace = 200 * time.Millisecond
+	upScan := &sseScanner{proto: proto}
+	deliveredScan := &sseScanner{proto: proto}
+	classify := func(chunk []byte) (finish, done bool) {
+		return upScan.feed(chunk)
+	}
+
+	streamErr := s.client.StreamCoalesced(resp.Body, s.opts.TimeoutIdle,
+		finishCoalesceGrace, classify, func(chunk []byte) error {
+			if !seen {
+				probe = append(probe, chunk...)
+				for {
+					idx := indexByte(probe, '\n')
+					if idx < 0 {
+						break
+					}
+					line := probe[:idx]
+					probe = probe[idx+1:]
+					if usage.SSEHasContent(line, proto) {
+						v := msSince(t0)
+						ttft = &v
+						seen = true
+						break
+					}
 				}
-				line := probe[:idx]
-				probe = probe[idx+1:]
-				if usage.SSEHasContent(line, proto) {
+				// 有些实现一整个响应就是一行（没有换行）：超大探针就认定已开始，
+				// 免得为了等换行把 TTFT 算到流结束。
+				if !seen && len(probe) > (1<<20) {
 					v := msSince(t0)
 					ttft = &v
 					seen = true
-					break
+				}
+				if seen {
+					probe = probe[:0]
 				}
 			}
-			// 有些实现一整个响应就是一行（没有换行）：超大探针就认定已开始，
-			// 免得为了等换行把 TTFT 算到流结束。
-			if !seen && len(probe) > (1<<20) {
-				v := msSince(t0)
-				ttft = &v
-				seen = true
+			if _, err := w.Write(chunk); err != nil {
+				writeErr = err
+				return err
 			}
-			if seen {
-				probe = probe[:0]
+			// tail 只收“确实写给客户端”的字节，usage 解析不能把写失败的那块算进去。
+			tail = append(tail, chunk...)
+			if len(tail) > 16384 {
+				tail = append(tail[:0], tail[len(tail)-16384:]...)
 			}
-		}
-		tail = append(tail, chunk...)
-		if len(tail) > 16384 {
-			tail = append(tail[:0], tail[len(tail)-16384:]...)
-		}
-		if _, err := w.Write(chunk); err != nil {
-			writeErr = err
-			return err
-		}
-		if flusher != nil {
-			flusher.Flush()
-		}
-		return nil
-	})
+			if term, _ := deliveredScan.feed(chunk); term {
+				deliveredFinish = true
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return nil
+		})
 	_ = resp.Body.Close()
 
 	switch {
 	case writeErr != nil || r.Context().Err() != nil:
+		// 终止帧已经完整写给客户端：客户端侧这次请求是成功的。常见于客户端
+		// 收到 finish_reason 就立即关流、不等 data: [DONE]（WorkBuddy 即是如此）。
+		// 若仍记 499，成功率被污染且 usage/tokens 会丢成 0。
+		if deliveredFinish {
+			endMs := msSince(t0)
+			gen := endMs
+			if ttft != nil {
+				gen = endMs - *ttft
+			}
+			if gen < 0 {
+				gen = 0
+			}
+			u := usage.ScanUsage(tail, proto)
+			s.store.Finish(rowid, store.FinishArgs{Status: resp.Status,
+				DurationMs: endMs, TTFTms: ttft, GenMs: &gen, Usage: u, KeyID: acq.Kid})
+			tim.genMs = &gen
+			s.logDiag(diag, u, ttft, endMs, resp.Status, tim, rid)
+			s.log.Emit(fmt.Sprintf("[DONE] %s 终止帧已送达, 客户端提前关流按成功记 (in=%d out=%d)",
+				rid, u.PromptTokens, u.OutputTokens), logx.LevelDebug)
+			return
+		}
 		// Windows 上客户端中途关连接抛的是 connection abort（WinError 10053），
 		// 不显式归到 499 就会被记成上游的 200 —— 把"用户取消"算成"成功"，
 		// 污染成功率、token 与费用统计。
@@ -672,3 +711,35 @@ func indexByte(b []byte, c byte) int {
 }
 
 func jsonUnmarshal(data []byte, v any) error { return json.Unmarshal(data, v) }
+
+// sseScanner 在任意分块的字节流上按行识别 SSE 控制帧（终止帧 / [DONE]）。
+// 行可能被拆到两块里，所以未完成的行留在 buf 里等下一块。
+type sseScanner struct {
+	proto string
+	buf   []byte
+}
+
+// feed 追加一块数据，返回这一块里是否出现了终止帧、是否出现了 [DONE]。
+func (s *sseScanner) feed(chunk []byte) (terminal, done bool) {
+	s.buf = append(s.buf, chunk...)
+	for {
+		i := bytes.IndexByte(s.buf, '\n')
+		if i < 0 {
+			break
+		}
+		line := bytes.TrimRight(s.buf[:i], "\r")
+		s.buf = s.buf[i+1:]
+		if usage.SSEIsDone(line) {
+			done = true
+			continue
+		}
+		if usage.SSEIsTerminal(line, s.proto) {
+			terminal = true
+		}
+	}
+	// 上游一直不给换行（异常实现）时别把内存撑爆；这不是正常 SSE，丢掉即可。
+	if len(s.buf) > 1<<20 {
+		s.buf = s.buf[:0]
+	}
+	return terminal, done
+}

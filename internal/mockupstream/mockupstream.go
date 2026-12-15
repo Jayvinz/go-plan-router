@@ -35,6 +35,11 @@ type Config struct {
 	TTFTDelay time.Duration
 	// ChunkDelay 是流内每一块之间的间隔，用来测流内 idle 超时。
 	ChunkDelay time.Duration
+	// SplitFinish 为 true 时，chat 流式在内容块之后单独发一帧带
+	// finish_reason 的结束块，再隔 SplitFinishDelay 发 data: [DONE]
+	// （复刻 deepseek-v4.1-flash-eco 的真实分块方式）。
+	SplitFinish      bool
+	SplitFinishDelay time.Duration
 	// Status 非 0 时所有生成端点都回这个状态码（4xx/5xx 注入）。
 	Status int
 	// StatusBody 是注入错误时的响应体。
@@ -277,6 +282,23 @@ func (s *Server) chat(w http.ResponseWriter, model string, stream bool, prompt i
 		if s.cfg.ChunkDelay > 0 {
 			time.Sleep(s.cfg.ChunkDelay)
 		}
+	}
+	if s.cfg.SplitFinish {
+		// eco 的真实分块：finish_reason 与 usage 在同一帧，[DONE] 另起一块、晚一点到。
+		writeSSE(w, "", map[string]any{
+			"id": id, "object": "chat.completion.chunk", "model": model,
+			"choices": []any{map[string]any{
+				"index": 0, "finish_reason": "stop", "delta": map[string]any{},
+			}},
+			"usage": s.usageBlock(prompt),
+		})
+		flusher.Flush()
+		if s.cfg.SplitFinishDelay > 0 {
+			time.Sleep(s.cfg.SplitFinishDelay)
+		}
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		flusher.Flush()
+		return
 	}
 	// 上游只有在 stream_options.include_usage 时才会吐这一帧 —— 代理必须
 	// 自己补上，否则拿不到 token 与缓存数据。

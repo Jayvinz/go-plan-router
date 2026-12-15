@@ -224,3 +224,30 @@ func contains(s, sub string) bool {
 	}
 	return false
 }
+
+func TestSSETerminalAndDone(t *testing.T) {
+	chatFinish := []byte(`data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`)
+	chatDelta := []byte(`data: {"choices":[{"index":0,"delta":{"content":"x"},"finish_reason":null}]}`)
+	if !SSEIsTerminal(chatFinish, ProtoChat) {
+		t.Fatal("chat 的 finish_reason 应判为终止帧")
+	}
+	if SSEIsTerminal(chatDelta, ProtoChat) || SSEIsTerminal(chatDelta, ProtoMessages) {
+		t.Fatal("finish_reason:null 不是终止帧")
+	}
+	if SSEIsTerminal(chatFinish, ProtoMessages) {
+		t.Fatal("chat 帧不该按 messages 判终止")
+	}
+	if !SSEIsTerminal([]byte(`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}`), ProtoMessages) ||
+		!SSEIsTerminal([]byte(`data: {"type":"message_stop"}`), ProtoMessages) {
+		t.Fatal("messages 的 stop_reason / message_stop 应判为终止帧")
+	}
+	if SSEIsTerminal([]byte(`data: {"type":"message_delta","delta":{"stop_reason":null}}`), ProtoMessages) {
+		t.Fatal("stop_reason:null 不是终止帧")
+	}
+	if !SSEIsTerminal([]byte(`data: {"type":"response.completed","response":{"id":"r"}}`), ProtoResponses) {
+		t.Fatal("response.completed 应判为终止帧")
+	}
+	if !SSEIsDone([]byte(`data: [DONE]`)) || SSEIsDone(chatFinish) {
+		t.Fatal("SSEIsDone 只认 data: [DONE]")
+	}
+}

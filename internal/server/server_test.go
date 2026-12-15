@@ -970,3 +970,91 @@ func TestIdentityAppliesToModelsEndpoint(t *testing.T) {
 		t.Fatalf("目录请求缺身份头: %v", models.Headers)
 	}
 }
+
+// readUntilFinishLine 读到带 finish_reason 的 SSE 行就返回，模拟 WorkBuddy
+// 收到终止帧后立刻关流的客户端行为。
+func readUntilFinishLine(t *testing.T, resp *http.Response) {
+	t.Helper()
+	br := bufio.NewReader(resp.Body)
+	for {
+		line, err := br.ReadString('\n')
+		if strings.Contains(line, `"finish_reason":"stop"`) {
+			return
+		}
+		if err != nil {
+			t.Fatalf("没读到 finish_reason 流就断了: %v", err)
+		}
+	}
+}
+
+func waitFinishedRow(t *testing.T, h *harness, wantStatus int64) map[string]any {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		rows := h.rows()
+		if len(rows) == 1 && rows[0]["status"] != nil {
+			if rows[0]["status"] != wantStatus {
+				t.Fatalf("状态应记 %d, 得到 %v (%v)", wantStatus,
+					rows[0]["status"], rows[0]["error"])
+			}
+			return rows[0]
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("等待状态 %d 落库超时", wantStatus)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestSplitFinishCoalescedToClient 复刻 eco 的分块：finish_reason 帧与 [DONE]
+// 相隔一小段到达。代理应把它们合并成一次下发，客户端收到 finish_reason 就关流
+// 也能正常记 200 且带上 usage。
+func TestSplitFinishCoalescedToClient(t *testing.T) {
+	h := setup(t, mockupstream.Config{
+		SplitFinish: true, SplitFinishDelay: 10 * time.Millisecond,
+		PromptTokens: 100, CachedTokens: 60, OutputTokens: 7,
+	})
+	req, _ := http.NewRequest("POST", h.url("/v1/chat/completions"),
+		strings.NewReader(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readUntilFinishLine(t, resp)
+	_ = resp.Body.Close()
+
+	row := waitFinishedRow(t, h, 200)
+	if row["output_tokens"] != int64(7) || row["prompt_tokens"] != int64(100) ||
+		row["cached_tokens"] != int64(60) {
+		t.Fatalf("合并尾帧后 usage 应完整落库: %v", row)
+	}
+}
+
+// TestClientCloseAfterFinishStillRecordsSuccess 覆盖兜底分支：上游在
+// finish_reason 之后拖得比 grace 还久才发 [DONE]，终止帧先被单独写出，客户端
+// 收到后关流；随后写 [DONE] 失败也不能再把这次成功记成 499、丢 tokens。
+func TestClientCloseAfterFinishStillRecordsSuccess(t *testing.T) {
+	h := setup(t, mockupstream.Config{
+		SplitFinish: true, SplitFinishDelay: 450 * time.Millisecond,
+		PromptTokens: 120, CachedTokens: 80, OutputTokens: 9,
+	})
+	req, _ := http.NewRequest("POST", h.url("/v1/chat/completions"),
+		strings.NewReader(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readUntilFinishLine(t, resp)
+	_ = resp.Body.Close()
+
+	row := waitFinishedRow(t, h, 200)
+	if row["output_tokens"] != int64(9) || row["prompt_tokens"] != int64(120) ||
+		row["cached_tokens"] != int64(80) {
+		t.Fatalf("终止帧已送达的请求 usage 应按成功落库: %v", row)
+	}
+	if e, _ := row["error"].(string); e != "" {
+		t.Fatalf("成功请求不该带错误信息: %q", e)
+	}
+}
