@@ -439,7 +439,18 @@ const tok = (n, withTitle) => {
   return `<span${t}>${v}${u?`<span class="u">${u}</span>`:''}</span>`;
 };
 const num = n => (Number(n)||0).toLocaleString('en-US');
-const pct = v => (Number(v)*100 || 0).toFixed(1);
+// 命中率百分比: 最多 3 位小数, 去掉末位的 0 (100 就写 "100", 不写 "100.0")。
+// 原来固定 1 位小数, 99.96% 会被印成 "100.0%" —— 面板上大量行都是 99.9x,
+// 一眼扫过去全是"满命中", 反倒把真正 100% 的行埋掉了, 也容易误判成 bug。
+// 三位小数能把 99.96 与 100 分开; 更细的差别对缓存排查没有意义。
+const rateTxt = v => {
+  const n = Number(v);
+  if(!isFinite(n)) return '0';
+  let s = n.toFixed(3);
+  if(s.indexOf('.') >= 0) s = s.replace(/0+$/,'').replace(/\.$/,'');
+  return s;
+};
+const pct = v => rateTxt((Number(v)||0)*100);
 const durParts = n => n==null ? ['—',''] : (n>=1000 ? [(n/1000).toFixed(2),'s'] : [String(Math.round(n)),'ms']);
 // 速度显示: 把不可能的吞吐当成"没测到"。
 // 上游偶尔把整个响应用一个 TCP 包发完, 首字与结尾同一瞬间, 生成耗时
@@ -521,7 +532,7 @@ function rowText(x){
   // agent 以为这是一次真 miss。整行略过, 由下面的错误行交代发生了什么。
   const used = prompt || cached || n(x.output_tokens) || n(x.reasoning_tokens);
   if(used) out.push(`用量  prompt ${num(prompt)} / cached ${num(cached)}`
-    + ` (${prompt ? rate.toFixed(1) + '%' : '—'})`
+    + ` (${prompt ? rateTxt(rate) + '%' : '—'})`
     + ` / output ${num(x.output_tokens)} / 推理 ${num(x.reasoning_tokens)}`
     + (n(x.image_count) ? ` / 图片 ${n(x.image_count)}` : ''));
   const cost = [];
@@ -696,7 +707,7 @@ function renderKeys(d){
       <td>${num(k.total)}</td>
       <td class="ok">${num(k.ok)}</td>
       <td class="g">${tok(k.output_tokens, true)}</td>
-      <td class="${k.cache_rate>0?'ok':'dim'}">${(k.cache_rate*100).toFixed(1)}%</td>
+      <td class="${k.cache_rate>0?'ok':'dim'}">${rateTxt(k.cache_rate*100)}%</td>
       <td class="g dim">${k.allowance_usd?money(k.allowance_usd):'—'}</td>
       <td class="l dim">${k.last_ts?new Date(k.last_ts*1000).toLocaleTimeString('zh-CN',{hour12:false}):'—'}</td>
       <td class="l">${err}</td>
@@ -875,7 +886,7 @@ async function tick(){
         <td class="${tpsBad(x.speed_e2e_tps)?'dim':'ok'}">${e2eCell(x.speed_e2e_tps)}</td>
         <td class="g">${tok(x.output_tokens, true)}</td>
         <td class="${x.cached_tokens?'ok':'dim'}">${tok(x.cached_tokens, true)}</td>
-        <td class="${rate>0?'ok':'dim'}"><span class="bar"><i style="width:${Math.min(100,rate)}%"></i></span>${rate.toFixed(1)}%</td>
+        <td class="${rate>0?'ok':'dim'}"><span class="bar"><i style="width:${Math.min(100,rate)}%"></i></span>${rateTxt(rate)}%</td>
         <td class="dim">${tok(x.prompt_tokens, true)}</td>
         <td class="g dim">${x.allowance_usd?money(x.allowance_usd):'—'}</td>
         <td class="dim">${x.list_cost_usd?money(x.list_cost_usd):'—'}</td>
@@ -934,7 +945,7 @@ async function tick(){
         <td class="${tpsBad(x.speed_e2e_tps)?'dim':'ok'}">${inflight?'<span class="dim">…</span>':e2eCell(x.speed_e2e_tps)}</td>
         <td class="g">${x.output_tokens?tok(x.output_tokens,true):'<span class="dim">0</span>'}</td>
         <td class="${x.cached_tokens?'ok':'dim'}">${x.cached_tokens?tok(x.cached_tokens,true):'0'}</td>
-        <td class="${rate>0?'ok':'dim'}"><span class="bar"><i style="width:${Math.min(100,rate)}%"></i></span>${rate.toFixed(1)}%</td>
+        <td class="${rate>0?'ok':'dim'}"><span class="bar"><i style="width:${Math.min(100,rate)}%"></i></span>${rateTxt(rate)}%</td>
         <td class="dim">${tok(x.prompt_tokens, true)}</td>
         <td class="dim">${tok(x.reasoning_tokens, true)}</td>
         <td class="g ${x.allowance_usd?'':'dim'}">${x.allowance_usd?money(x.allowance_usd):(x.list_cost_usd?money(x.list_cost_usd):'—')}</td>
