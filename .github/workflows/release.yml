@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to release (e.g. v6.0.0)"
+        description: "Tag to release (e.g. v1.0.0)"
         required: true
 
 permissions:
@@ -90,6 +90,10 @@ jobs:
           generate_release_notes: true
           body: |
             单文件二进制，`CGO_ENABLED=0`，无运行时依赖。
+
+            **关于版本号**：`v1.0.0` 是改名 `simple-llm-router` 后的第一个正式
+            版本。Go 重写期间内部版本串用过 6.0.0（承接 Python 版的 5.x），但
+            从未对外发布；对外只有 `v0.1.0`（Python 时代）与这次的 `v1.0.0`。
 
             解压后直接运行；`scripts/start.sh` / `scripts/start.bat` 会先确认
             二进制存在再启动。配置见 `README.md`，完整选项见 `docs/reference.md`。

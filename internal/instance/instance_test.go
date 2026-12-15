@@ -8,7 +8,7 @@ import (
 
 func TestSaveLoadRemove(t *testing.T) {
 	dir := t.TempDir()
-	info := New("inst1", "127.0.0.1", 45104, dir, filepath.Join(dir, "metrics.db"), "6.0.0")
+	info := New("inst1", "127.0.0.1", 45104, dir, filepath.Join(dir, "metrics.db"), "1.0.0")
 	info.URL = "http://127.0.0.1:45104"
 	if err := Save(dir, info); err != nil {
 		t.Fatal(err)

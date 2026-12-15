@@ -21,10 +21,14 @@ const (
 	DefaultPort = 45104
 	DefaultHost = "127.0.0.1"
 
-	// Redirect / 内部标识用的版本串。
-	Version = "6.0.0"
-	// UserAgent 是打给上游的 UA。
-	UserAgent = "simple-llm-router/6.0"
+	// Version 是程序版本，同时写进 .instance.json、/health 与启动横幅。
+	//
+	// 这是以 simple-llm-router 名义发的第一个正式版本，所以回到 1.0.0。
+	// Go 重写期间内部用过 6.0.0（承接 Python 版的 5.x），但那段从未对外发布；
+	// 对外只有 v0.1.0（Python 时代）与这次的 v1.0.0，版本线不该出现断层。
+	Version = "1.0.0"
+	// UserAgent 是 identity=generic 时打给上游的 UA。
+	UserAgent = "simple-llm-router/1.0"
 )
 
 // ProxyConfig 描述上游网络代理（只影响打给上游的流量，不影响本机监听）。

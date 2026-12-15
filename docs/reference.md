@@ -339,7 +339,7 @@ PORT=45104 HOST=127.0.0.1 simple-llm-router         # 环境变量（.env 里也
 绑到非回环地址时，启动横幅会直接打出**本机的局域网地址**，抄给客户端就能用：
 
 ```
-[proxy] 监听     http://192.168.5.13:45104   (v6.0.0 / sqlite)
+[proxy] 监听     http://192.168.5.13:45104   (v1.0.0 / sqlite)
 [proxy] 绑定     0.0.0.0:45104 (对外可访问)
 [proxy] 实例     work · /home/me/simple-llm-router
 ```
