@@ -410,6 +410,19 @@ OPENCODE_KEY_MODE=serial          # 或 balance
 `serial` 把一个 key 用尽再换下一个；`balance` 把会话固定在某个 key 上，中途换 key
 不会毁掉前缀缓存。label 可以省，它只决定面板上怎么显示。
 
+余额不同的号可以给权重，让它们按比例分摊（竖线后是相对权重，余额百分比也行，
+只看比例；省略等于 1）：
+
+```bash
+OPENCODE_API_KEYS=main=oc_sk_aaaa|40, backup=oc_sk_bbbb|100
+OPENCODE_KEY_MODE=balance
+```
+
+40 与 100 意味着 `main` 只承接约 28.6% 的会话，`backup` 承接 71.4%。权重变化只
+迁移"本该挪动"的会话，其余原地不动 —— 这正是 rendezvous 相比取模的价值。某个号
+烧完被上游拒绝后，它的会话会自动迁移给剩下的 key。面板的 Key 表会并排显示
+「权重 / 期望占比」，悬停可看实际占比，用来确认配置真的生效了。
+
 **必须写在一行里**：`.env` 是逐行解析的，折行会把第二行当成另一个变量，那几个 key
 就静默丢了。淘汰由上游判决（`402` / `429` / `401`），冷却时间逐次翻倍，状态重启
 不丢 —— [完整规则](docs/reference.md#上游-api-key)。

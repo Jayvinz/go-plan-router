@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -131,12 +132,27 @@ func run(args []string) int {
 		mode := "串行 (用完一个换下一个)"
 		if keys.Mode() == keypool.ModeBalance {
 			mode = "负载均衡 (同一会话固定同一个 key)"
+			for _, k := range keys.Snapshot() {
+				if k.Weight != 1 {
+					mode += " · 按权重分摊"
+					break
+				}
+			}
 		}
 		log.Raw(fmt.Sprintf("[proxy] 已配置 %d 个上游 key · %s", n, mode))
 	}
 	if keys.Len() > 1 {
+		bal := keys.Mode() == keypool.ModeBalance
 		for _, k := range keys.Snapshot() {
-			log.Raw(fmt.Sprintf("[proxy]   %-10s %-18s %s", k.Label, k.Masked, k.StateLabel))
+			extra := ""
+			if bal {
+				// 期望占比直接印出来: 配错权重时（比如两份都漏写）第一眼就能
+				// 看出"说好的 28.6%"根本没生效。
+				extra = fmt.Sprintf(" · 权重 %s (期望 %.1f%%)",
+					strconv.FormatFloat(k.Weight, 'f', -1, 64), k.Share*100)
+			}
+			log.Raw(fmt.Sprintf("[proxy]   %-10s %-18s %-10s%s",
+				k.Label, k.Masked, k.StateLabel, extra))
 		}
 	}
 

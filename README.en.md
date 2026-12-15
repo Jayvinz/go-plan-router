@@ -289,6 +289,20 @@ to one key, because switching keys mid-conversation throws away the upstream
 prefix cache. Eviction is decided by the upstream (`402` / `429` / `401`) with
 doubling cooldowns that survive restarts.
 
+Keys with different remaining balance can be given relative weights so they
+share traffic proportionally instead of 50/50 (`|` suffix, percentages are fine
+too, omitted = 1):
+
+```bash
+OPENCODE_API_KEYS=main=oc_sk_aaaa|40, backup=oc_sk_bbbb|100
+OPENCODE_KEY_MODE=balance
+```
+
+40 vs 100 means `main` takes about 28.6% of sessions. Weighted rendezvous only
+moves the sessions that have to move, and equal weights reproduce the previous
+behaviour exactly. The key table shows weight plus expected share, with the
+actual share on hover.
+
 **Keep it on one line**: `.env` is parsed line by line, so a wrapped value becomes
 a different variable and those keys are silently dropped.
 

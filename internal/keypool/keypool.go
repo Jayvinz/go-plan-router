@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -20,10 +21,13 @@ const (
 	// ModeSerial 串行：按配置顺序永远先用第一个，额度用完才轮到下一个。
 	// 好处是账单集中、容易算清“这个月用了几个号”；坏处是后面的 key 平时闲置。
 	ModeSerial Mode = "serial"
-	// ModeBalance 负载均衡：按会话 id 做 rendezvous 哈希，同一个会话尽量
-	// 落在同一个 key 上。这一点是硬要求，不是优化：上游是**前缀缓存**，
+	// ModeBalance 负载均衡：按会话 id 做**加权** rendezvous 哈希，同一个会话
+	// 尽量落在同一个 key 上。这一点是硬要求，不是优化：上游是**前缀缓存**，
 	// 同一个会话中途换 key 等于换了一份缓存，命中率会从 95% 掉到 0，
 	// 费用涨 5~25 倍。所以不能用纯轮询。
+	//
+	// 权重让余额不同的 key 按比例分摊：权重 40 与 100 意味着前者只该承接约
+	// 28.6% 的会话。没有权重时（都为 1）选到的 key 与老版本逐位一致。
 	ModeBalance Mode = "balance"
 )
 
@@ -70,7 +74,17 @@ func LooksLikeQuota(msg string) bool {
 // 自己那一行写法的锅。所以只在“前缀像标签（且不像 key 的开头）、后半段
 // >= 8 字符、后半段不以 = 开头”时才当作 label=key。
 func SplitSpecs(raw string) []Spec {
+	out, _ := SplitSpecsWarn(raw)
+	return out
+}
+
+// SplitSpecsWarn 同 SplitSpecs，但把权重写法的错误一并返回。
+//
+// 权重写错必须报出来：用户以为配了 40/100 分流，实际按 1/1 平分，
+// 余额还是会被烧穿 —— 这种错静默吞掉最难查。
+func SplitSpecsWarn(raw string) ([]Spec, []string) {
 	var out []Spec
+	var warns []string
 	for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
 		return r == ',' || r == '\n' || r == '\r'
 	}) {
@@ -90,17 +104,35 @@ func SplitSpecs(raw string) []Spec {
 				label, key = cand, rest
 			}
 		}
+		weight := 0.0
+		// 权重写法: key|w 或 key|w%。用最后一个竖线切 —— key 本身是 bearer
+		// token（sk-... / oc_sk_...），正常不含 '|'。不写权重不算错。
+		if i := strings.LastIndex(key, "|"); i > 0 {
+			wraw := strings.TrimSuffix(strings.TrimSpace(key[i+1:]), "%")
+			if w, err := strconv.ParseFloat(strings.TrimSpace(wraw), 64); err == nil &&
+				w > 0 && w <= 1000 {
+				key, weight = strings.TrimSpace(key[:i]), w
+			} else {
+				warns = append(warns, fmt.Sprintf(
+					"key %q 的权重 %q 不是 0~1000 的正数, 该项按等权处理",
+					mask(strings.TrimSpace(key[:i])), key[i+1:]))
+				key = strings.TrimSpace(key[:i])
+			}
+		}
 		if key != "" {
-			out = append(out, Spec{Label: label, Key: key})
+			out = append(out, Spec{Label: label, Key: key, Weight: weight})
 		}
 	}
-	return out
+	return out, warns
 }
 
 // Spec 是一条原始配置。
 type Spec struct {
 	Label string
 	Key   string
+	// Weight 是相对权重（balance 模式生效）：按余额给不同 key 分摊会话。
+	// 0 或省略都表示 1（等权），所以老配置不用改。
+	Weight float64
 }
 
 // Kid 由 key 的哈希前 8 位构成 —— 面板、指标库、过滤参数都用它，明文 key
@@ -127,14 +159,20 @@ type Entry struct {
 	LastUsed    float64 `json:"last_used"`
 	lastUsedAt  time.Time
 	MaskedValue string `json:"masked"`
+	// Weight 是分摊权重（相对值），serial 模式不参与计算。
+	Weight float64 `json:"weight"`
 }
 
 // NewEntry 造一个可用状态的条目。
-func NewEntry(key, label string) *Entry {
+func NewEntry(key, label string, weight float64) *Entry {
 	if label == "" {
 		label = mask(key)
 	}
-	e := &Entry{Key: key, Label: label, Kid: Kid(key), State: StateActive}
+	if weight <= 0 {
+		weight = 1
+	}
+	e := &Entry{Key: key, Label: label, Kid: Kid(key), State: StateActive,
+		Weight: weight}
 	e.MaskedValue = mask(key)
 	return e
 }
@@ -205,6 +243,10 @@ type View struct {
 	CacheRate    float64 `json:"cache_rate"`
 	AllowanceUSD float64 `json:"allowance_usd"`
 	LastTS       float64 `json:"last_ts"`
+	Weight       float64 `json:"weight"`
+	// Share 是期望承接占比（weight / 全部权重之和），面板拿它跟实际请求占比
+	// 对照，一眼能看出"配的是 28.6%、实际跑成 40%"。
+	Share float64 `json:"share"`
 }
 
 func (e *Entry) view(now time.Time) View {
@@ -218,6 +260,7 @@ func (e *Entry) view(now time.Time) View {
 		StateLabel: e.StateLabelAt(now), Available: e.AvailableAt(now),
 		RetryInS: left, Until: e.Until, Fails: e.Fails,
 		LastStatus: e.LastStatus, LastError: e.LastError, LastUsed: e.LastUsed,
+		Weight: e.Weight,
 	}
 }
 
@@ -271,7 +314,7 @@ func New(specs []Spec, mode string) (*Pool, string) {
 		if label == "" {
 			label = "key" + strconv.Itoa(i+1)
 		}
-		p.entries = append(p.entries, NewEntry(s.Key, label))
+		p.entries = append(p.entries, NewEntry(s.Key, label, s.Weight))
 	}
 	return p, warn
 }
@@ -281,13 +324,20 @@ func New(specs []Spec, mode string) (*Pool, string) {
 // 优先级：UPSTREAM_API_KEYS 里列了就用它；没列才退回单个 UPSTREAM_API_KEY。
 // 这样老配置的行为一字不变，新配置也不用为了多 key 去删老变量。
 func Build(multi, single, mode string) (*Pool, string) {
-	specs := SplitSpecs(multi)
+	specs, warns := SplitSpecsWarn(multi)
 	if len(specs) == 0 {
 		if s := strings.TrimSpace(single); s != "" {
 			specs = []Spec{{Key: s}}
 		}
 	}
-	return New(specs, mode)
+	p, warn := New(specs, mode)
+	if len(warns) > 0 {
+		if warn != "" {
+			warn += "; "
+		}
+		warn += strings.Join(warns, "; ")
+	}
+	return p, warn
 }
 
 func (p *Pool) Len() int {
@@ -339,16 +389,31 @@ func (p *Pool) pickLocked(sid string, exclude map[string]bool, now time.Time) *E
 		return cands[0] // 配置顺序即优先级
 	}
 	if sid != "" {
-		// rendezvous (highest random weight) 哈希：每个 key 对同一会话算一个
-		// 分，取最高分。少一个 key 时只有原本落在它身上的会话迁移，其余保持
-		// 不变 —— 取模做不到这一点。
+		// 加权 rendezvous（HRW）：每个 key 对同一会话算一个分数，取最高分。
+		//
+		//   h = 哈希(key|sid) / 2^64  ∈ (0,1)
+		//   score = ln(h) / weight
+		//
+		// 这是标准做法：h 在 (0,1) 均匀分布时，key i 胜出的概率正好是
+		// w_i / Σw，而少一个 key 或改权重时只有"本该变"的会话迁移，其余
+		// 原地不动 —— 取模做不到这一点。权重都为 1 时 ln 单调，选出的 key
+		// 与老版本完全一致。
 		var best *Entry
-		var bestScore uint64
+		var bestScore float64
 		for _, e := range cands {
 			sum := sha256.Sum256([]byte(e.Kid + "|" + sid))
-			score := uint64(sum[0])<<56 | uint64(sum[1])<<48 | uint64(sum[2])<<40 |
+			u := uint64(sum[0])<<56 | uint64(sum[1])<<48 | uint64(sum[2])<<40 |
 				uint64(sum[3])<<32 | uint64(sum[4])<<24 | uint64(sum[5])<<16 |
 				uint64(sum[6])<<8 | uint64(sum[7])
+			h := float64(u) / 18446744073709551616.0 // 2^64
+			if h <= 0 {
+				h = 1.0 / 18446744073709551616.0
+			}
+			w := e.Weight
+			if w <= 0 {
+				w = 1
+			}
+			score := math.Log(h) / w
 			if best == nil || score > bestScore {
 				best, bestScore = e, score
 			}
@@ -534,8 +599,22 @@ func (p *Pool) Snapshot() []View {
 	defer p.mu.Unlock()
 	now := time.Now()
 	out := make([]View, 0, len(p.entries))
+	sum := 0.0
 	for _, e := range p.entries {
-		out = append(out, e.view(now))
+		w := e.Weight
+		if w <= 0 {
+			w = 1
+		}
+		sum += w
+	}
+	for _, e := range p.entries {
+		v := e.view(now)
+		w := e.Weight
+		if w <= 0 {
+			w = 1
+		}
+		v.Share = w / sum
+		out = append(out, v)
 	}
 	return out
 }
