@@ -62,7 +62,7 @@ def main():
     sec = sec[:sec.find("</table>")]
     thead = sec[sec.find("<thead>"):sec.find("</thead>")]
     ncol = len(re.findall(r"<th\b", thead))
-    ok("请求明细表头有 18 列", ncol == 18, "实际 %d 列" % ncol)
+    ok("请求明细表头有 19 列", ncol == 19, "实际 %d 列" % ncol)
     ok("表头最后一列是复制占位 (只有 sr-only 文字)",
        'aria-label="复制排查信息"' in thead or "复制排查信息" in thead)
     colspans = [int(x) for x in re.findall(r'<td colspan="(\d+)"', sec)]

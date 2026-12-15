@@ -199,16 +199,23 @@ Open <http://127.0.0.1:45104/> while the proxy runs.
 
 - Token and cost totals per model, over a selectable window, plus today / month
   cards with deltas
-- Per-request table: TTFT, duration, decode t/s, cache hit rate, status — filter
-  by model, status or upstream key, export to CSV
+- Per-request table: TTFT, duration, decode t/s and end-to-end t/s, cache hit
+  rate, status — filter by model, status or upstream key, export to CSV
 - Upstream key table: state, cooldown countdown, per-key usage, enable/disable
 - Concurrency gauge; model catalog synced from upstream at startup
 - Everything lands in `metrics.db` and survives restarts. Nothing is uploaded.
 
-Throughput is reported as **decode t/s** (output ÷ generation time, first-token
-wait excluded). The end-to-end figure, which includes that wait, sits in the
-hover value — on measured traffic the first token took 48% of the wall clock, so
-the two differ by ~1.9× and mixing them would mislead.
+Two throughput figures are shown **side by side**, never mixed:
+
+| Column | Formula | Meaning |
+|---|---|---|
+| **decode t/s** | output ÷ generation time | first-token wait excluded — model's token rate |
+| **end-to-end t/s** | output ÷ total duration | includes that wait — what you actually waited |
+
+On measured traffic the first token took 48% of the wall clock, so the two differ
+by ~1.9×. The card shows decode as the main number with end-to-end underneath,
+and both tables carry one column each — so "slow to start" and "slow to stream"
+stay distinguishable.
 
 ### Endpoints
 

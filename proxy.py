@@ -4418,6 +4418,7 @@ select:hover,.btn:hover{background-color:#1e2533;border-color:#394354}
   font-variant-numeric:tabular-nums;letter-spacing:-.02em}
 .kpi .sub{margin-top:1px;font:10px/1.35 var(--mono);color:var(--dim);
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi .sub .u{font-size:9.5px}
 .u{font-size:11px;font-weight:500;color:var(--dim);margin-left:1px;letter-spacing:0}
 
 /* ---------- 表格 ---------- */
@@ -4606,7 +4607,7 @@ tbody tr:hover .cpbtn{color:var(--dim);border-color:var(--line)}
   <div class="kpi-group" data-tone="warn">
     <div class="kg-head"><i></i>性能</div>
     <div class="kg-body">
-      <div class="kpi" title="主数字: 纯解码 = 输出 token / 生成耗时(总耗时减首字)。副行: 端到端 = 输出 token / 总耗时, 含首字等待 —— 首字越长, 两个数差得越多。"><div class="k">平均速度</div><div class="v" id="c-tps">—</div>
+      <div class="kpi" title="主数字: 解码速度 = 输出 token / 生成耗时(总耗时减首字), 反映模型吐字能力。副行: 端到端速度 = 输出 token / 总耗时, 含首字等待, 反映体感 —— 首字越长, 两个数差得越多。"><div class="k">解码速度</div><div class="v" id="c-tps">—</div>
         <div class="sub" id="c-tps-sub"></div></div>
       <div class="kpi"><div class="k">平均首字</div><div class="v" id="c-ttft">—</div></div>
       <div class="kpi"><div class="k">平均持续</div><div class="v" id="c-dur">—</div></div>
@@ -4652,7 +4653,8 @@ tbody tr:hover .cpbtn{color:var(--dim);border-color:var(--line)}
       <caption class="sr-only">按模型聚合的请求量、Token、缓存命中与费用</caption>
       <thead><tr>
         <th class="l" scope="col">模型</th><th scope="col">请求</th><th scope="col">成功</th>
-        <th class="g" scope="col" title="纯解码: 输出 token / 生成耗时(不含首字)">解码 t/s</th>
+        <th class="g" scope="col" title="解码: 输出 token / 生成耗时(不含首字) —— 模型吐字能力">解码 t/s</th>
+        <th class="g" scope="col" title="端到端: 输出 token / 总耗时(含首字等待) —— 体感速度">端到端 t/s</th>
         <th class="g" scope="col">输出</th><th scope="col">命中</th>
         <th scope="col">命中率</th><th scope="col">输入</th>
         <th class="g" scope="col">额度$</th><th scope="col">牌价$</th>
@@ -4681,14 +4683,15 @@ tbody tr:hover .cpbtn{color:var(--dim);border-color:var(--line)}
             title="X-Agent-Type: main / subagent / team / compacting。首轮=该会话第一条请求; 回退=历史比上轮短">Agent</th>
         <th scope="col">状态</th>
         <th class="g" scope="col">首字</th><th scope="col">持续</th>
-        <th scope="col" title="纯解码: 输出 token / 生成耗时(不含首字)">解码 t/s</th>
+        <th scope="col" title="解码: 输出 token / 生成耗时(不含首字) —— 模型吐字能力">解码 t/s</th>
+        <th scope="col" title="端到端: 输出 token / 总耗时(含首字等待) —— 体感速度">端到端 t/s</th>
         <th class="g" scope="col">输出</th><th scope="col">命中</th>
         <th scope="col">命中率</th><th scope="col">输入</th><th scope="col">推理</th>
         <th class="g" scope="col">额度$</th>
         <th class="g" scope="col">模态</th><th class="l" scope="col">会话/匹配</th>
         <th scope="col"><span class="sr-only">复制排查信息</span></th>
       </tr></thead>
-      <tbody id="rows"><tr><td colspan="18" class="empty">等待请求…</td></tr></tbody>
+      <tbody id="rows"><tr><td colspan="19" class="empty">等待请求…</td></tr></tbody>
     </table>
   </div>
 </section>
@@ -4753,14 +4756,12 @@ const durParts = n => n==null ? ['—',''] : (n>=1000 ? [(n/1000).toFixed(2),'s'
 // 卡片和两张表共用 tpsBad 这一个判定, 免得改阈值时漏掉其中一处。
 const tpsBad = v => v==null || v>=5000;
 const tpsTxt = v => tpsBad(v) ? '—' : v.toFixed(1);
-// 速度列一律用端到端(输出/总耗时), 因为它和"我等了多久"同一个量纲。
-// 纯解码(输出/生成耗时)放在悬停里: 它去掉首字等待, 数值必然更高,
-// 之前把它当"速度"直接显示, 在没有首字占一半的负载下会显得虚高近一倍。
-const tpsCell = (dec, e2e) => tpsBad(dec)
-  ? '<span class="dim">—</span>'
-  : `<span title="解码 ${dec.toFixed(1)} t/s`
-    + (tpsBad(e2e) ? ' · 端到端不可测' : ` · 端到端 ${e2e.toFixed(1)} t/s`) + '">'
-    + `${dec.toFixed(1)}</span>`;
+// 两列并列显示, 不再用一个数去代表"速度":
+//   解码   = 输出 / 生成耗时, 去掉首字等待 —— 模型吐字能力, 数值必然更高
+//   端到端 = 输出 / 总耗时, 含首字等待 —— 用户真正等的那个时间
+// 首字常占总耗时一半, 两个数差一倍很正常; 只显示一个就会误判慢在哪。
+const tpsCell = dec => tpsBad(dec) ? '<span class="dim">—</span>' : dec.toFixed(1);
+const e2eCell = e2e => tpsBad(e2e) ? '<span class="dim">—</span>' : e2e.toFixed(1);
 // 美元金额: 定点小数, 最多 5 位, 去掉末位的 0。
 //   不用科学计数法: 单次成本常在 1e-5 量级, "1.3e-5" 与 "2.1e-5" 哪个大
 //   要靠心算, 而 "0.000013" 与 "0.000021" 一眼就能比。
@@ -4840,6 +4841,7 @@ function rowText(x){
   if(x.ttft_ms != null) t.push(`首字 ${Math.round(x.ttft_ms)}ms`);
   if(x.duration_ms != null) t.push(`总 ${Math.round(x.duration_ms)}ms`);
   if(!tpsBad(x.speed_tps)) t.push(`解码 ${x.speed_tps.toFixed(1)} t/s`);
+  if(!tpsBad(x.speed_e2e_tps)) t.push(`端到端 ${x.speed_e2e_tps.toFixed(1)} t/s`);
   if(t.length) out.push('耗时  ' + t.join(' · '));
   // label 和 kid 可能相同 (没配置 label 时), 那就别印两遍。
   const kn = keyName(x.key_id);
@@ -5139,10 +5141,10 @@ async function tick(){
     $('c-rate').innerHTML = pct(s.cache_rate)+'<span class="u">%</span>';
     $('c-tps').innerHTML = tpsBad(s.speed_tps) ? '<span class="dim">—</span>'
       : `${s.speed_tps.toFixed(1)}<span class="u">t/s</span>`;
-    // 副行给出解码速度: 主数字是体感, 这个才是模型吐字能力, 两个都要有,
-    // 不然只看到一个数就分不清"慢在首字"还是"慢在吐字"。
-    $('c-tps-sub').textContent = tpsBad(s.speed_e2e_tps) ? ''
-      : `端到端 ${tpsTxt(s.speed_e2e_tps)}`;
+    // 主数字是解码速度(模型吐字能力), 副行是端到端速度(含首字, 体感)。
+    // 两个都要有, 不然只看到一个数就分不清"慢在首字"还是"慢在吐字"。
+    $('c-tps-sub').innerHTML = tpsBad(s.speed_e2e_tps) ? ''
+      : `端到端 ${tpsTxt(s.speed_e2e_tps)}<span class="u">t/s</span>`;
     $('c-allow').innerHTML = money(s.allowance_usd)+'<span class="u">$</span>';
     $('c-list').innerHTML  = money(s.list_cost_usd)+'<span class="u">$</span>';
     setDur('c-ttft', s.avg_ttft_ms);
@@ -5158,7 +5160,8 @@ async function tick(){
       return `<tr>
         <td class="l">${esc(x.model)}</td>
         <td>${num(x.total)}</td><td class="ok">${num(x.ok)}</td>
-        <td class="g ${tpsBad(x.speed_tps)?'dim':'ok'}">${tpsCell(x.speed_tps, x.speed_e2e_tps)}</td>
+        <td class="g ${tpsBad(x.speed_tps)?'dim':'ok'}">${tpsCell(x.speed_tps)}</td>
+        <td class="g ${tpsBad(x.speed_e2e_tps)?'dim':'ok'}">${e2eCell(x.speed_e2e_tps)}</td>
         <td class="g">${tok(x.output_tokens, true)}</td>
         <td class="${x.cached_tokens?'ok':'dim'}">${tok(x.cached_tokens, true)}</td>
         <td class="${rate>0?'ok':'dim'}"><span class="bar"><i style="width:${Math.min(100,rate)}%"></i></span>${rate.toFixed(1)}%</td>
@@ -5168,7 +5171,7 @@ async function tick(){
         <td class="g ${x.image_count?'':'dim'}">${num(x.image_count)}</td>
         <td class="g">${t1}${u1}</td>
         <td>${t2}${u2}</td>
-      </tr>`;}).join('') : '<tr><td colspan="13" class="empty">暂无数据</td></tr>';
+      </tr>`;}).join('') : '<tr><td colspan="14" class="empty">暂无数据</td></tr>';
 
     // ---- 明细 ----
     // ---- 明细分页 ----
@@ -5179,7 +5182,7 @@ async function tick(){
     $('pg-next').disabled = page >= pages - 1;
     const tb = $('rows');
     if(!r.length){
-      tb.innerHTML = '<tr><td colspan="18" class="empty">'
+      tb.innerHTML = '<tr><td colspan="19" class="empty">'
         + (lastTotal ? '本页没有记录' : '暂无记录') + '</td></tr>';
       return;
     }
@@ -5216,7 +5219,8 @@ async function tick(){
         <td class="${cls}">${st}</td>
         <td class="g ${x.ttft_ms==null?'dim':''}">${x.ttft_ms==null?'—':durParts(x.ttft_ms).join('')}</td>
         <td>${inflight?'<span class="warn">进行中</span>':durParts(x.duration_ms).join('')}</td>
-        <td class="${tpsBad(x.speed_tps)?'dim':'ok'}">${inflight?'<span class="dim">…</span>':tpsCell(x.speed_tps, x.speed_e2e_tps)}</td>
+        <td class="${tpsBad(x.speed_tps)?'dim':'ok'}">${inflight?'<span class="dim">…</span>':tpsCell(x.speed_tps)}</td>
+        <td class="${tpsBad(x.speed_e2e_tps)?'dim':'ok'}">${inflight?'<span class="dim">…</span>':e2eCell(x.speed_e2e_tps)}</td>
         <td class="g">${x.output_tokens?tok(x.output_tokens,true):'<span class="dim">0</span>'}</td>
         <td class="${x.cached_tokens?'ok':'dim'}">${x.cached_tokens?tok(x.cached_tokens,true):'0'}</td>
         <td class="${rate>0?'ok':'dim'}"><span class="bar"><i style="width:${Math.min(100,rate)}%"></i></span>${rate.toFixed(1)}%</td>

@@ -927,7 +927,7 @@ CI 在 Linux 和 Windows 上跑这些脚本。你也可以直接跑 —— 都�
 | `ci_logging.py` | 日志级别、轮转上限、并发下不写半行 |
 | `ci_port_busy.py` | 第二次启动退出码为 1，并报出占用端口的进程 |
 | `ci_cache_diag.py` | 共享前缀不误报 `MISS!`；`gen` 近零时不把吞吐吹上天 |
-| `ci_speed_metric.py` | 解码与端到端两个口径不会被混用 |
+| `ci_speed_metric.py` | 解码 / 端到端两个口径并列显示，不被混用 |
 | `ci_money_format.py` | 定点格式化；付费请求不会显示成 `0` |
 | `ci_autostart.py` | 生成出来的 systemd unit / launchd plist / `.vbs` 格式正确 |
 | `ci_dotenv.py` | `.env` 的加载在 `proxy.py` 里，不只存在于 shell 脚本 |
