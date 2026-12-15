@@ -56,7 +56,10 @@ type Call struct {
 	Stream  bool
 	Auth    string
 	Session string
-	Body    map[string]any
+	// AnthropicVersion / AnthropicBeta 用来断言协议头有没有被透传。
+	AnthropicVersion string
+	AnthropicBeta    string
+	Body             map[string]any
 }
 
 // Server 是假上游的运行时。
@@ -126,10 +129,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	stream, _ := body["stream"].(bool)
 	auth := r.Header.Get("Authorization")
 	sid := r.Header.Get("x-opencode-session")
+	anthropicVersion := r.Header.Get("anthropic-version")
+	anthropicBeta := r.Header.Get("anthropic-beta")
 
 	s.mu.Lock()
 	s.calls = append(s.calls, Call{Path: path, Model: model, Stream: stream,
-		Auth: auth, Session: sid, Body: body})
+		Auth: auth, Session: sid, AnthropicVersion: anthropicVersion,
+		AnthropicBeta: anthropicBeta, Body: body})
 	s.mu.Unlock()
 
 	if s.cfg.RequireKey != "" && auth != "Bearer "+s.cfg.RequireKey {

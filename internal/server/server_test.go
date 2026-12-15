@@ -698,3 +698,166 @@ func TestStreamParsingSurvivesSplitChunks(t *testing.T) {
 		t.Fatalf("SSE 行数 = %d", dataLines)
 	}
 }
+
+// TestProtocolHeadersForwarded 守住一个曾经真的坏过的点:
+// 旧实现只发自己拼的五个头, 客户端的 anthropic-version 被整个丢掉 —— 而
+// Messages API 把它列为必填, 严格的上游直接 400, 于是三套协议里 messages
+// 一条都走不通。实测 amr-link 就是这个行为。
+func TestProtocolHeadersForwarded(t *testing.T) {
+	h := setup(t, mockupstream.Config{})
+	resp := h.post("/v1/messages", map[string]any{
+		"model":    "m",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}, map[string]string{
+		"anthropic-version": "2023-06-01",
+		"anthropic-beta":    "prompt-caching-2024-07-31",
+	})
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != 200 {
+		t.Fatalf("状态码 = %d, body=%s", resp.StatusCode, readAll(t, resp.Body))
+	}
+	calls := h.mock.Calls()
+	if len(calls) != 1 {
+		t.Fatalf("上游收到 %d 次请求", len(calls))
+	}
+	if calls[0].AnthropicVersion != "2023-06-01" {
+		t.Fatalf("anthropic-version 没透传: %q", calls[0].AnthropicVersion)
+	}
+	if calls[0].AnthropicBeta != "prompt-caching-2024-07-31" {
+		t.Fatalf("anthropic-beta 没透传: %q", calls[0].AnthropicBeta)
+	}
+	// 客户端不能覆盖服务端的 key —— 这是整个代代理的前提。
+	if calls[0].Auth != "Bearer oc_sk_main_1111" {
+		t.Fatalf("上游拿到的是 %q, 应该始终是池里的 key", calls[0].Auth)
+	}
+}
+
+// TestAnthropicVersionDefaulted 手写 curl 常常漏掉 anthropic-version。
+// 这个头的取值是固定协议常量, 补默认值不改变语义, 只是把必然 400 变成能通。
+func TestAnthropicVersionDefaulted(t *testing.T) {
+	h := setup(t, mockupstream.Config{})
+	for _, path := range []string{"/v1/messages", "/v1/messages/count_tokens"} {
+		resp := h.post(path, map[string]any{
+			"model":    "m",
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		}, nil)
+		_ = resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s 状态码 = %d", path, resp.StatusCode)
+		}
+	}
+	calls := h.mock.Calls()
+	if len(calls) != 2 {
+		t.Fatalf("上游收到 %d 次请求", len(calls))
+	}
+	for _, c := range calls {
+		if c.AnthropicVersion != anthropicDefaultVersion {
+			t.Fatalf("%s 没补默认版本: %q", c.Path, c.AnthropicVersion)
+		}
+	}
+}
+
+// TestAnthropicVersionNotInjectedElsewhere 反向断言: chat / responses 属于
+// 别的协议族, 不该凭空多出一个 Anthropic 的头。
+func TestAnthropicVersionNotInjectedElsewhere(t *testing.T) {
+	h := setup(t, mockupstream.Config{})
+	for _, path := range []string{"/v1/chat/completions", "/v1/responses"} {
+		resp := h.post(path, map[string]any{
+			"model":    "m",
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		}, nil)
+		_ = resp.Body.Close()
+	}
+	for _, c := range h.mock.Calls() {
+		if c.AnthropicVersion != "" {
+			t.Fatalf("%s 不该带 anthropic-version, 实得 %q", c.Path, c.AnthropicVersion)
+		}
+	}
+}
+
+// TestRequestsStatusFilterValidated 守住"写错 status 值不许静默返回全量"。
+// 静默忽略的结果是调用方以为过滤生效了，实际看到的是所有记录。
+func TestRequestsStatusFilterValidated(t *testing.T) {
+	h := setup(t, mockupstream.Config{})
+	for range 2 {
+		resp := h.post("/v1/chat/completions", map[string]any{
+			"model":    "m",
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		}, nil)
+		_ = resp.Body.Close()
+	}
+	get := func(q string) (*http.Response, []byte) {
+		resp, err := http.Get(h.url("/api/requests?limit=50" + q))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp, raw
+	}
+
+	resp, raw := get("&status=ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("status=ok 状态码 = %d", resp.StatusCode)
+	}
+	var okRows []map[string]any
+	if err := json.Unmarshal(raw, &okRows); err != nil {
+		t.Fatal(err)
+	}
+	if len(okRows) != 2 {
+		t.Fatalf("status=ok 应返回 2 行, 实得 %d", len(okRows))
+	}
+
+	resp, raw = get("&status=err")
+	if resp.StatusCode != 200 {
+		t.Fatalf("status=err 状态码 = %d", resp.StatusCode)
+	}
+	var errRows []map[string]any
+	_ = json.Unmarshal(raw, &errRows)
+	if len(errRows) != 0 {
+		t.Fatalf("status=err 应返回 0 行, 实得 %d", len(errRows))
+	}
+
+	resp, raw = get("&status=200")
+	if resp.StatusCode != 400 {
+		t.Fatalf("status=200 应被拒为 400, 实得 %d, body=%s", resp.StatusCode, raw)
+	}
+	if !bytes.Contains(raw, []byte("ok / err")) {
+		t.Fatalf("错误信息该说清可选值: %s", raw)
+	}
+}
+
+// TestErrorResponseReadableWithBody 守住"带请求体打到错路径, 响应必须能读回来"。
+//
+// 早退路径不读请求体, 连接就带着未读数据关闭。Windows 下那是 RST 而不是 FIN,
+// 客户端可能连响应都收不到, 报 ECONNRESET —— 看起来像代理没回话。curl 手测
+// 是好的, 换个客户端就随机失败, 属于最难查的那类。
+func TestErrorResponseReadableWithBody(t *testing.T) {
+	h := setup(t, mockupstream.Config{})
+	cases := []struct {
+		path string
+		body string
+		want int
+	}{
+		{"/v1/nope", `{"a":1}`, 404},
+		{"/api/nope", `{"a":1}`, 404},
+	}
+	for _, c := range cases {
+		resp, err := http.Post(h.url(c.path), "application/json",
+			strings.NewReader(c.body))
+		if err != nil {
+			t.Fatalf("POST %s: %v", c.path, err)
+		}
+		raw, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			t.Fatalf("POST %s 响应读不回来: %v", c.path, readErr)
+		}
+		if resp.StatusCode != c.want {
+			t.Fatalf("POST %s 状态码 = %d, want %d", c.path, resp.StatusCode, c.want)
+		}
+		if !bytes.Contains(raw, []byte("error")) {
+			t.Fatalf("POST %s 响应体异常: %s", c.path, raw)
+		}
+	}
+}

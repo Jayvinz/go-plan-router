@@ -135,7 +135,8 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, 400, "invalid json: "+err.Error(), "invalid_request_error")
 		return
 	}
-	headers := s.upstreamHeaders(acq.Key, sid, false)
+	// count_tokens 是 Messages 协议族的一员, 同样需要 anthropic-version。
+	headers := s.upstreamHeaders(r, usage.ProtoMessages, acq.Key, sid, false)
 	resp, err := s.client.Do(r.Context(), "POST", endpoint, payload, headers)
 	if err != nil {
 		breaker.RecordFailure()
@@ -167,8 +168,23 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 	s.writeRaw(w, resp.Status, data, ctype, nil)
 }
 
+// protocolHeaders 是唯一允许从下游透传到上游的请求头白名单。
+//
+// 为什么必须透传: Messages API 的 anthropic-version 是协议必填项, 缺了严格的
+// 上游直接 400 (实测 amr-link 就是这个行为) —— 而 Claude 系客户端每一轮都会带
+// 它。anthropic-beta / openai-beta 是功能开关, 丢了不会报错, 只会让新特性静默
+// 失效, 更难查。
+//
+// 为什么只有这三个: Authorization / x-api-key 由服务端持有的 key 决定, 绝不能让
+// 客户端覆盖; Accept / Content-Type / Content-Length / User-Agent 由我们自己定,
+// 透传会和上游压缩、流式判定打架。
+var protocolHeaders = []string{"anthropic-version", "anthropic-beta", "openai-beta"}
+
+// anthropicDefaultVersion 是 Messages API 的协议版本常量。
+const anthropicDefaultVersion = "2023-06-01"
+
 // upstreamHeaders 是打给上游的请求头。
-func (s *Server) upstreamHeaders(key, sid string, stream bool) map[string]string {
+func (s *Server) upstreamHeaders(r *http.Request, proto, key, sid string, stream bool) map[string]string {
 	accept := "application/json"
 	if stream {
 		accept = "text/event-stream, application/json"
@@ -179,6 +195,21 @@ func (s *Server) upstreamHeaders(key, sid string, stream bool) map[string]string
 		"Accept":          accept,
 		"Accept-Encoding": "identity",
 		"User-Agent":      config.UserAgent,
+	}
+	for _, name := range protocolHeaders {
+		if vs := r.Header.Values(name); len(vs) > 0 {
+			if v := strings.TrimSpace(strings.Join(vs, ", ")); v != "" {
+				h[name] = v
+			}
+		}
+	}
+	// 客户端没带 anthropic-version 时补协议默认值。这个头的取值本来就是固定的
+	// 协议常量, 补它不改变语义, 只是把"必定 400"变成"能通" —— 手写 curl 和老
+	// SDK 经常漏这一个头。
+	if proto == usage.ProtoMessages {
+		if _, ok := h["anthropic-version"]; !ok {
+			h["anthropic-version"] = anthropicDefaultVersion
+		}
 	}
 	// OpenCode 靠这个头给上游缓存命名空间；通用服务商通常忽略它，但严格校验
 	// 未知头的上游会直接 400，所以按 provider 决定发不发。
@@ -349,7 +380,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 			tried[acq.Entry.Kid] = true
 		}
 		resp, lastErr = s.client.Do(r.Context(), "POST", endpoint, payload,
-			s.upstreamHeaders(acq.Key, sid, stream))
+			s.upstreamHeaders(r, proto, acq.Key, sid, stream))
 		if lastErr != nil {
 			break
 		}
