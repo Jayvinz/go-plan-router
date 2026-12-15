@@ -1,0 +1,310 @@
+package server
+
+import (
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Jayvinz/opencode-go-proxy/internal/config"
+)
+
+// floatQuery 读一个浮点查询参数，坏了就用默认值。
+func floatQuery(r *http.Request, name string, def float64) float64 {
+	raw := r.URL.Query().Get(name)
+	if raw == "" {
+		return def
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return def
+	}
+	return v
+}
+
+func intQuery(r *http.Request, name string, def int) int {
+	raw := r.URL.Query().Get(name)
+	if raw == "" {
+		return def
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return def
+	}
+	return v
+}
+
+// instanceInfo 是面板与 /health 上那份实例身份。
+func (s *Server) instanceInfo() map[string]any {
+	return map[string]any{
+		"name":    s.inst.Name,
+		"dir":     s.inst.Dir,
+		"pid":     s.inst.PID,
+		"port":    s.inst.Port,
+		"host":    s.inst.Host,
+		"started": s.inst.Started,
+		"version": s.inst.Version,
+		"up_s":    int(time.Since(s.started).Seconds()),
+	}
+}
+
+func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+
+	// /api/* 受访问鉴权保护。/ 和 /index.html 放行 —— 那只是静态页面，不含
+	// 数据；如果连页面都 401，浏览器就没有机会弹出输入口令的框了。
+	// /health 也不保护：它是存活探针，反代和监控要能直接打。
+	if strings.HasPrefix(path, "/api/") && len(s.access) > 0 {
+		if _, ok := s.gate(w, r); !ok {
+			return
+		}
+	}
+
+	switch path {
+	case "/", "/index.html":
+		s.writeRaw(w, 200, s.dashboard, "text/html; charset=utf-8", nil)
+		return
+
+	case "/health":
+		// 只回本进程的真实状态，不打上游 —— 探针要能秒回。
+		s.writeJSON(w, 200, map[string]any{
+			"ok":       true,
+			"sessions": s.reg.Size(),
+			"pool":     s.client.Stats(s.opts.Endpoints.Chat),
+			"db":       s.store.Path(),
+			"instance": s.instanceInfo(),
+		})
+		return
+
+	case "/api/summary":
+		sum := s.store.Summary(floatQuery(r, "hours", 24), r.URL.Query().Get("model"))
+		stats := s.reg.Stats()
+		sum.Sessions = stats["sessions"]
+		sum.NewSessions = stats["new_sessions"]
+		sum.Reused = stats["reused"]
+		sum.Recovered = stats["recovered"]
+		// 连接池指标放在这里而不是新开接口：面板本来就每秒拉一次 summary。
+		sum.Pool = s.client.Stats(s.opts.Endpoints.Chat)
+		sum.Instance = s.instanceInfo()
+		s.writeJSON(w, 200, sum)
+		return
+
+	case "/api/breakdown":
+		s.writeJSON(w, 200, s.store.Breakdown(floatQuery(r, "hours", 24)))
+		return
+
+	case "/api/callers":
+		s.writeJSON(w, 200, s.store.Callers(floatQuery(r, "hours", 24)))
+		return
+
+	case "/api/periods":
+		s.writeJSON(w, 200, s.store.Periods(r.URL.Query().Get("model")))
+		return
+
+	case "/api/cache-report":
+		rep := s.diag.Report()
+		rep["recent"] = s.diag.Recent(40)
+		s.writeJSON(w, 200, rep)
+		return
+
+	case "/api/requests":
+		// 分页: limit + offset，时间范围也在这里生效。总数走响应头
+		// X-Total-Count —— 不改"返回一个数组"的老契约。
+		limit := intQuery(r, "limit", 200)
+		offset := intQuery(r, "offset", 0)
+		hours := floatQuery(r, "hours", 0)
+		model := r.URL.Query().Get("model")
+		status := r.URL.Query().Get("status")
+		keyID := r.URL.Query().Get("key")
+		rows := s.store.Requests(limit, model, status, keyID, hours, offset)
+		total := s.store.CountRequests(model, status, keyID, hours)
+		s.writeJSON(w, 200, rows, map[string]string{"X-Total-Count": strconv.Itoa(total)})
+		return
+
+	case "/api/keys":
+		s.writeJSON(w, 200, s.keyPanel(floatQuery(r, "hours", 24)))
+		return
+
+	case "/api/models":
+		s.writeJSON(w, 200, s.store.Models())
+		return
+
+	case "/api/export.csv":
+		data := s.store.ExportCSV(floatQuery(r, "hours", 24), r.URL.Query().Get("key"))
+		name := time.Now().Format("opencode-20060102-150405.csv")
+		s.writeRaw(w, 200, data, "text/csv; charset=utf-8", map[string]string{
+			"Content-Disposition": fmt.Sprintf("attachment; filename=%q", name),
+		})
+		return
+	}
+
+	if strings.HasPrefix(path, "/v1/models") {
+		s.handleModels(w, r)
+		return
+	}
+
+	s.writeErr(w, 404, "not found", "proxy_error")
+}
+
+// keyPanel 是 key 状态 + 用量，面板 /api/keys 的数据源。
+//
+// 只统计池里的 key。老库里可能残留 caller_* 行（旧版允许客户端自带上游 key
+// 时留下的），它们不属于任何池 key，不会出现在这里。
+func (s *Server) keyPanel(hours float64) map[string]any {
+	if s.keys == nil {
+		return map[string]any{"mode": "serial", "count": 0, "available": 0,
+			"keys": []any{}}
+	}
+	views := s.keys.Snapshot()
+	byKid := make(map[string]int, len(views))
+	available := 0
+	for i := range views {
+		byKid[views[i].Kid] = i
+		if views[i].Available {
+			available++
+		}
+	}
+	for _, st := range s.store.KeyStats(hours) {
+		idx, ok := byKid[st.KeyID]
+		if !ok {
+			continue
+		}
+		v := &views[idx]
+		v.Total, v.OK = st.Total, st.OK
+		v.OutputTokens, v.CacheRate = st.OutputTokens, st.CacheRate
+		v.AllowanceUSD = st.AllowanceUSD
+		if st.LastTS != nil {
+			v.LastTS = *st.LastTS
+		}
+	}
+	return map[string]any{
+		"mode":      string(s.keys.Mode()),
+		"count":     len(views),
+		"available": available,
+		"keys":      views,
+	}
+}
+
+// handleModels 拉上游模型列表；上游不可用或熔断时回本地缓存。
+//
+// 列模型不花钱，没必要因为上游不可用就连模型列表都拿不到。真正花钱的
+// /v1/chat/completions 才会明确返回 503。
+func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
+	// 先过访问鉴权。口令错就直接 401 —— 否则未授权的人虽然拿不到上游数据，
+	// 却能读走本地缓存的模型目录，等于泄露了一份账户信息。
+	if len(s.access) > 0 {
+		if _, ok := s.gate(w, r); !ok {
+			return
+		}
+	}
+	breaker := s.client.BreakerFor(s.opts.Endpoints.Models)
+	allowed, _ := breaker.Allow()
+	var key string
+	if allowed {
+		key = s.pickKey("").Key
+	}
+	if key != "" {
+		headers := map[string]string{
+			"Authorization":   "Bearer " + key,
+			"Accept":          "application/json",
+			"Accept-Encoding": "identity",
+			"User-Agent":      config.UserAgent,
+		}
+		resp, err := s.client.Do(r.Context(), "GET", s.opts.Endpoints.Models, nil, headers)
+		if err == nil {
+			data, readErr := s.client.ReadAll(resp.Body, s.opts.TimeoutTTFT)
+			_ = resp.Body.Close()
+			if readErr == nil && resp.Status >= 200 && resp.Status < 300 {
+				var payload struct {
+					Data []map[string]any `json:"data"`
+				}
+				if jsonUnmarshal(data, &payload) == nil {
+					s.store.UpsertModels(payload.Data)
+					breaker.RecordSuccess()
+					s.writeRaw(w, 200, data, "application/json; charset=utf-8", nil)
+					return
+				}
+			}
+			// 口径和 POST 路径一致：5xx 说明这台上游现在不行，计入熔断；
+			// 4xx（含 key 无效/限流）说明它活着、能回话，反而要重置连续失败，
+			// 否则一个 4xx 夹在几次抖动之间就会误开。
+			if resp.Status == 502 || resp.Status == 503 || resp.Status == 504 {
+				breaker.RecordFailure()
+			} else {
+				breaker.RecordSuccess()
+			}
+		} else {
+			// 连不上 / 超时 / 返回的不是 JSON -> 上游确实不健康
+			breaker.RecordFailure()
+		}
+	}
+	cached := s.store.Models()
+	s.writeJSON(w, 200, map[string]any{"object": "list", "data": cached})
+}
+
+func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+
+	// /api/* 与 GET 侧同样受访问鉴权保护。这个分支必须放在 sync-models 之前
+	// —— 否则未授权的人也能触发一次上游同步，既泄露账户信息，又消耗额度。
+	if strings.HasPrefix(path, "/api/") && len(s.access) > 0 {
+		if _, ok := s.gate(w, r); !ok {
+			return
+		}
+	}
+
+	switch path {
+	case "/api/keys":
+		s.handleSetKey(w, r)
+		return
+	case "/api/sync-models":
+		n, errText := s.catalog.Sync("")
+		s.writeJSON(w, 200, map[string]any{
+			"ok": n > 0, "count": n, "error": errText,
+		})
+		return
+	}
+
+	if countTokensEndpoints[path] {
+		s.handleCountTokens(w, r)
+		return
+	}
+	if proto, ok := endpoints[path]; ok {
+		s.handleProxy(w, r, proto)
+		return
+	}
+	s.writeErr(w, 404, "not found", "proxy_error")
+}
+
+// handleSetKey 处理面板上的启用/停用。
+func (s *Server) handleSetKey(w http.ResponseWriter, r *http.Request) {
+	// 只接受 application/json：这是一个改状态的口子。浏览器里对被访问的
+	// 127.0.0.1 发 application/json 会先发 CORS 预检，而本代理不返回 CORS 头，
+	// 预检必失败 —— 等于挡住第三方页面顺手把它关掉。text/plain 的"简单请求"
+	// 过不了这道检查。
+	ctype := strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0])
+	if !strings.EqualFold(ctype, "application/json") {
+		s.writeErr(w, 415, "POST /api/keys requires Content-Type: application/json",
+			"invalid_request_error")
+		return
+	}
+	_, body, ok := readJSONBodyChecked(w, r)
+	if !ok {
+		return
+	}
+	if s.keys == nil {
+		s.writeErr(w, 400, "no key pool configured", "invalid_request_error")
+		return
+	}
+	kid, _ := body["kid"].(string)
+	action, _ := body["action"].(string)
+	entry, err := s.keys.SetState(kid, action)
+	if err != nil || entry == nil {
+		s.writeErr(w, 404, fmt.Sprintf("unknown key or action: %q / %q", kid, action),
+			"proxy_error")
+		return
+	}
+	s.writeJSON(w, 200, map[string]any{"ok": true,
+		"key": map[string]any{"kid": entry.Kid, "state": entry.State}})
+}

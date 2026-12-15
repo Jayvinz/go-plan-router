@@ -1,0 +1,399 @@
+// Package mockupstream 是一个"假上游"，用来在不花额度的前提下跑开发与测试。
+//
+// 它实现三套协议的原生端点（chat / responses / messages）、流式与非流式、
+// 用量与缓存命中字段，以及几种故障注入（首字慢、吐字慢、固定状态码、
+// 按 key 淘汰）。集成测试拿它当上游，`opencode-go-proxy mock` 拿它当手动
+// 调试目标。
+package mockupstream
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+// KeyFail 是"这个 key 一定会失败多少次"的注入。
+type KeyFail struct {
+	Status int
+	Times  int
+	Body   string
+}
+
+// Config 控制假上游的行为。
+type Config struct {
+	// CachedTokens 是回给下游的缓存命中 token 数，用来测缓存率与诊断。
+	CachedTokens int
+	// OutputTokens 是"生成"多少个 token（只影响 usage 数字）。
+	OutputTokens int
+	// PromptTokens 固定回这个输入长度；0 表示按请求体里消息数估一个。
+	PromptTokens int
+	// TTFTDelay 是"想清楚"的时间，用来测首字超时。
+	TTFTDelay time.Duration
+	// ChunkDelay 是流内每一块之间的间隔，用来测流内 idle 超时。
+	ChunkDelay time.Duration
+	// Status 非 0 时所有生成端点都回这个状态码（4xx/5xx 注入）。
+	Status int
+	// StatusBody 是注入错误时的响应体。
+	StatusBody string
+	// FailKeys 按 bearer token 注入"key 淘汰"：前 Times 次回 Status。
+	FailKeys map[string]*KeyFail
+	// RequireKey 非空时校验 Authorization 必须等于它（测访问口令与 key 传递）。
+	RequireKey string
+	// SessionHeader 为 true 时要求带 x-opencode-session，缺失即 400。
+	SessionHeader bool
+	// Models 是 /v1/models 回的内容。
+	Models []string
+}
+
+// Call 是收到的一次请求（给测试断言用）。
+type Call struct {
+	Path    string
+	Model   string
+	Stream  bool
+	Auth    string
+	Session string
+	Body    map[string]any
+}
+
+// Server 是假上游的运行时。
+type Server struct {
+	cfg Config
+
+	mu    sync.Mutex
+	calls []Call
+	usage map[string]int // key -> 已经失败过几次
+}
+
+// New 造一个假上游。
+func New(cfg Config) *Server {
+	if cfg.OutputTokens == 0 {
+		cfg.OutputTokens = 7
+	}
+	if cfg.Models == nil {
+		cfg.Models = []string{"deepseek-v4.1-flash", "subq-savant-1.4-free",
+			"claude-haiku-5-5"}
+	}
+	return &Server{cfg: cfg, usage: map[string]int{}}
+}
+
+// Calls 返回收到过的请求副本。
+func (s *Server) Calls() []Call {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Call, len(s.calls))
+	copy(out, s.calls)
+	return out
+}
+
+// SetStatus 运行期改注入的状态码（0 表示恢复正常）。测试用它模拟"上游挂了
+// 又活了"，不用重启服务。
+func (s *Server) SetStatus(status int) {
+	s.mu.Lock()
+	s.cfg.Status = status
+	s.mu.Unlock()
+}
+
+func (s *Server) status() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg.Status
+}
+
+// Reset 清空记录（测试的多个阶段之间用）。
+func (s *Server) Reset() {
+	s.mu.Lock()
+	s.calls = nil
+	s.usage = map[string]int{}
+	s.mu.Unlock()
+}
+
+func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serve) }
+
+func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	if path == "/v1/models" || strings.HasSuffix(path, "/models") {
+		s.handleModels(w)
+		return
+	}
+	raw, _ := io.ReadAll(r.Body)
+	var body map[string]any
+	_ = json.Unmarshal(raw, &body)
+	model, _ := body["model"].(string)
+	stream, _ := body["stream"].(bool)
+	auth := r.Header.Get("Authorization")
+	sid := r.Header.Get("x-opencode-session")
+
+	s.mu.Lock()
+	s.calls = append(s.calls, Call{Path: path, Model: model, Stream: stream,
+		Auth: auth, Session: sid, Body: body})
+	s.mu.Unlock()
+
+	if s.cfg.RequireKey != "" && auth != "Bearer "+s.cfg.RequireKey {
+		writeErr(w, 401, "invalid api key")
+		return
+	}
+	if s.cfg.SessionHeader && sid == "" {
+		writeErr(w, 400, "missing x-opencode-session")
+		return
+	}
+	if st := s.status(); st != 0 {
+		writeStatus(w, st, s.cfg.StatusBody)
+		return
+	}
+	if fail := s.nextKeyFail(auth); fail != nil {
+		writeStatus(w, fail.Status, fail.Body)
+		return
+	}
+	if s.cfg.TTFTDelay > 0 {
+		select {
+		case <-time.After(s.cfg.TTFTDelay):
+		case <-r.Context().Done():
+			return
+		}
+	}
+
+	prompt := s.cfg.PromptTokens
+	if prompt == 0 {
+		prompt = 1 + len(asList(body["messages"]))*3 + len(asList(body["input"]))
+	}
+	switch {
+	case strings.Contains(path, "count_tokens"):
+		writeJSON(w, 200, map[string]any{"input_tokens": prompt})
+	case strings.Contains(path, "responses"):
+		s.responses(w, model, stream, prompt)
+	case strings.Contains(path, "messages"):
+		s.messages(w, model, stream, prompt)
+	default:
+		s.chat(w, model, stream, prompt)
+	}
+}
+
+func (s *Server) nextKeyFail(auth string) *KeyFail {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fail, ok := s.cfg.FailKeys[auth]
+	if !ok {
+		return nil
+	}
+	if fail.Times <= 0 {
+		return nil
+	}
+	s.usage[auth]++
+	fail.Times--
+	body := fail.Body
+	if body == "" {
+		body = fmt.Sprintf(`{"error":{"type":"rate_limit_error","message":"mock quota exhausted for %s"}}`, auth)
+	}
+	return &KeyFail{Status: fail.Status, Times: fail.Times, Body: body}
+}
+
+func (s *Server) handleModels(w http.ResponseWriter) {
+	data := make([]map[string]any, 0, len(s.cfg.Models))
+	for _, id := range s.cfg.Models {
+		data = append(data, map[string]any{
+			"id": id, "name": id, "family": "mock",
+			"limit":        map[string]any{"context": 1000000, "output": 384000},
+			"capabilities": map[string]any{"tools": map[string]any{"supported": true}},
+			"modalities":   map[string]any{"input": []any{"text", "image"}},
+		})
+	}
+	writeJSON(w, 200, map[string]any{"object": "list", "data": data})
+}
+
+// cachedFor 是回给下游的缓存命中数，永远不超过 prompt —— 真实上游不可能
+// 命中比输入还多，假上游要是返回 900/4，面板会算出 22500% 的命中率，
+// 让人以为是代理算错了。
+func (s *Server) cachedFor(prompt int) int {
+	if s.cfg.CachedTokens > prompt {
+		return prompt
+	}
+	return s.cfg.CachedTokens
+}
+
+func (s *Server) usageBlock(prompt int) map[string]any {
+	oc := map[string]any{"list_cost": 0.0042, "allowance": 0.0021,
+		"billing_source": "go"}
+	return map[string]any{
+		"prompt_tokens":     prompt,
+		"completion_tokens": s.cfg.OutputTokens,
+		"total_tokens":      prompt + s.cfg.OutputTokens,
+		"prompt_tokens_details": map[string]any{
+			"cached_tokens": s.cachedFor(prompt),
+		},
+		"opencode": oc,
+	}
+}
+
+func (s *Server) chat(w http.ResponseWriter, model string, stream bool, prompt int) {
+	id := "chatcmpl-mock"
+	if !stream {
+		writeJSON(w, 200, map[string]any{
+			"id": id, "object": "chat.completion", "model": model,
+			"choices": []any{map[string]any{
+				"index": 0, "finish_reason": "stop",
+				"message": map[string]any{"role": "assistant", "content": "hello from mock"},
+			}},
+			"usage": s.usageBlock(prompt),
+		})
+		return
+	}
+	flusher := startSSE(w)
+	chunks := []string{"hello", " from", " mock"}
+	for _, c := range chunks {
+		writeSSE(w, "", map[string]any{
+			"id": id, "object": "chat.completion.chunk", "model": model,
+			"choices": []any{map[string]any{
+				"index": 0, "delta": map[string]any{"content": c},
+			}},
+		})
+		flusher.Flush()
+		if s.cfg.ChunkDelay > 0 {
+			time.Sleep(s.cfg.ChunkDelay)
+		}
+	}
+	// 上游只有在 stream_options.include_usage 时才会吐这一帧 —— 代理必须
+	// 自己补上，否则拿不到 token 与缓存数据。
+	writeSSE(w, "", map[string]any{
+		"id": id, "object": "chat.completion.chunk", "model": model,
+		"choices": []any{}, "usage": s.usageBlock(prompt),
+	})
+	flusher.Flush()
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	flusher.Flush()
+}
+
+func (s *Server) responses(w http.ResponseWriter, model string, stream bool, prompt int) {
+	usage := map[string]any{
+		"input_tokens":  prompt,
+		"output_tokens": s.cfg.OutputTokens,
+		"input_tokens_details": map[string]any{
+			"cached_tokens": s.cachedFor(prompt),
+		},
+	}
+	if !stream {
+		writeJSON(w, 200, map[string]any{
+			"id": "resp-mock", "object": "response", "model": model,
+			"status": "completed",
+			"output": []any{map[string]any{"type": "message", "role": "assistant",
+				"content": []any{map[string]any{"type": "output_text", "text": "hello from mock"}}}},
+			"usage": usage,
+		})
+		return
+	}
+	flusher := startSSE(w)
+	writeSSE(w, "response.created", map[string]any{
+		"type": "response.created", "response": map[string]any{"id": "resp-mock"}})
+	flusher.Flush()
+	for _, c := range []string{"hello", " from", " mock"} {
+		writeSSE(w, "response.output_text.delta", map[string]any{
+			"type": "response.output_text.delta", "delta": c})
+		flusher.Flush()
+		if s.cfg.ChunkDelay > 0 {
+			time.Sleep(s.cfg.ChunkDelay)
+		}
+	}
+	writeSSE(w, "response.completed", map[string]any{
+		"type":     "response.completed",
+		"response": map[string]any{"id": "resp-mock", "usage": usage},
+	})
+	flusher.Flush()
+}
+
+func (s *Server) messages(w http.ResponseWriter, model string, stream bool, prompt int) {
+	u := map[string]any{
+		"input_tokens":                prompt,
+		"output_tokens":               s.cfg.OutputTokens,
+		"cache_read_input_tokens":     s.cachedFor(prompt),
+		"cache_creation_input_tokens": 0,
+	}
+	if !stream {
+		writeJSON(w, 200, map[string]any{
+			"id": "msg-mock", "type": "message", "role": "assistant",
+			"model":   model,
+			"content": []any{map[string]any{"type": "text", "text": "hello from mock"}},
+			"usage":   u,
+		})
+		return
+	}
+	flusher := startSSE(w)
+	writeSSE(w, "message_start", map[string]any{
+		"type": "message_start",
+		"message": map[string]any{"id": "msg-mock", "type": "message",
+			"role": "assistant", "usage": map[string]any{
+				"input_tokens": prompt, "cache_read_input_tokens": s.cachedFor(prompt)}}})
+	writeSSE(w, "content_block_start", map[string]any{
+		"type": "content_block_start", "index": 0,
+		"content_block": map[string]any{"type": "text", "text": ""}})
+	flusher.Flush()
+	for _, c := range []string{"hello", " from", " mock"} {
+		writeSSE(w, "content_block_delta", map[string]any{
+			"type": "content_block_delta", "index": 0,
+			"delta": map[string]any{"type": "text_delta", "text": c}})
+		flusher.Flush()
+		if s.cfg.ChunkDelay > 0 {
+			time.Sleep(s.cfg.ChunkDelay)
+		}
+	}
+	writeSSE(w, "message_delta", map[string]any{
+		"type": "message_delta", "delta": map[string]any{"stop_reason": "end_turn"},
+		"usage": u})
+	writeSSE(w, "message_stop", map[string]any{"type": "message_stop"})
+	flusher.Flush()
+}
+
+func startSSE(w http.ResponseWriter) http.Flusher {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(200)
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+		return f
+	}
+	return nopFlusher{}
+}
+
+type nopFlusher struct{}
+
+func (nopFlusher) Flush() {}
+
+func writeSSE(w io.Writer, event string, payload any) {
+	raw, _ := json.Marshal(payload)
+	if event != "" {
+		_, _ = fmt.Fprintf(w, "event: %s\n", event)
+	}
+	_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
+}
+
+func writeJSON(w http.ResponseWriter, code int, payload any) {
+	raw, _ := json.Marshal(payload)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(raw)))
+	w.WriteHeader(code)
+	_, _ = w.Write(raw)
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]any{"error": map[string]any{
+		"type": "mock_error", "message": msg}})
+}
+
+func writeStatus(w http.ResponseWriter, code int, body string) {
+	if body == "" {
+		body = fmt.Sprintf(`{"error":{"type":"mock_error","message":"injected %d"}}`, code)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
+	w.WriteHeader(code)
+	_, _ = io.WriteString(w, body)
+}
+
+func asList(v any) []any {
+	if l, ok := v.([]any); ok {
+		return l
+	}
+	return nil
+}

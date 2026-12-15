@@ -158,8 +158,8 @@ Three boundaries, all of them important:
 ## 7. Reproducing this
 
 ```bash
-python scripts/ci_responses_protocol.py    # path / passthrough / usage / ttft / projection
-python scripts/ci_messages_protocol.py     # same, plus count_tokens and the cache sum
+go test -run "Protocol" ./internal/server  # path / passthrough / usage / ttft / projection
+                                          # plus count_tokens and the cache sum
 ```
 
 The cache tables need the real upstream: send the same body twice through the

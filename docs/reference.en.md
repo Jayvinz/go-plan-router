@@ -33,15 +33,16 @@ The short version — install it, connect a client, read the dashboard — is in
 Every outgoing header is assembled from scratch, and the session id is derived
 locally:
 
-```python
-headers = {
-    "Authorization": f"Bearer {up_key}",
-    "Content-Type": "application/json",
-    "Accept": ("text/event-stream, application/json"
-               if stream else "application/json"),
+```go
+h := map[string]string{
+    "Authorization":   "Bearer " + key,
+    "Content-Type":    "application/json",
+    "Accept":          accept,          // stream: "text/event-stream, application/json"
     "Accept-Encoding": "identity",
-    "User-Agent": "workbuddy-local-bridge/4.1",
-    "x-opencode-session": sid,
+    "User-Agent":      config.UserAgent,
+}
+if opts.SendSessionHeader {
+    h["x-opencode-session"] = sid
 }
 ```
 
@@ -124,7 +125,7 @@ label, what follows is long enough to be a key, and does not itself start with
 Or on the command line, repeatable:
 
 ```bash
-python3 proxy.py --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
+opencode-go-proxy --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
                  --api-keys spare=oc_sk_cccc
 ```
 
@@ -276,8 +277,8 @@ investigated as a bug.
 Both are configurable. Precedence is command line > environment > default:
 
 ```bash
-python3 proxy.py --port 45104 --host 127.0.0.1     # flags
-PORT=45104 HOST=127.0.0.1 python3 proxy.py         # environment (or .env)
+opencode-go-proxy --port 45104 --host 127.0.0.1     # flags
+PORT=45104 HOST=127.0.0.1 opencode-go-proxy         # environment (or .env)
 ```
 
 | `--host` | Who can reach it | When to use |
@@ -298,9 +299,73 @@ When bound to a non-loopback address the banner prints the actual LAN address,
 so you can copy it straight into a client:
 
 ```
-[proxy] 监听     http://192.168.5.13:45104   (v5 / sqlite)
+[proxy] 监听     http://192.168.5.13:45104   (v6.0.0 / sqlite)
 [proxy] 绑定     0.0.0.0:45104 (对外可访问)
+[proxy] 实例     work · /home/me/opencode-go-proxy
 ```
+
+### Multiple instances: one directory each
+
+The same binary can run many times from different directories, each with its own
+`.env`, its own `metrics.db` and its own port. That is how you keep a production
+account and a staging account (or two upstreams) on one machine without any of
+them seeing each other's data.
+
+The unit of identity is the **directory**, not the process and not the port:
+
+| Thing | Location | Why |
+|---|---|---|
+| `.env` | `<dir>/.env` | each instance may point at a different upstream with different keys |
+| metrics | `<dir>/metrics.db` | request rows and session digests live here; sharing them mixes the books |
+| instance record | `<dir>/.instance.json` | pid / port / start time, used to detect a second instance in the same dir |
+| log | whatever `--log-file` says | keep it in the instance directory too |
+
+**Two instances in one directory are refused.** SQLite would accept two writers
+(it simply queues them), but the result is two processes interleaving rows in one
+table, session ids colliding, and no way to tell whose request is whose — "it runs
+but the books are ruined" is far worse than a failed start. So start-up reads
+`.instance.json`: if a live instance owns this directory, exit with code 1 and say
+which pid and port. `--force` overrides when you really do want a shared database.
+
+```bash
+# instance A: production account, port 45104
+cd ~/svc/opencode-proxy && opencode-go-proxy --name prod
+
+# instance B: another directory, another key set, another port
+cd ~/svc/opencode-proxy-test && opencode-go-proxy --name test --port 45204
+
+# or point at a directory without cd-ing
+opencode-go-proxy --dir ~/svc/opencode-proxy-test --port 45204
+```
+
+Dashboards cannot be confused: `/health` carries an `instance` object,
+`/api/summary` carries an `instance` block, the dashboard header shows an
+`instance <name>:<port>` chip, and the port-conflict report names the instance and
+its directory.
+
+> The directory defaults to the **current working directory**, not the directory
+> holding the binary. That is deliberate: put one binary on `PATH` and every
+> instance still gets its own state. Prefixing with the executable's location
+> would make all of them fight over one `metrics.db`.
+
+### Automatic port selection
+
+A busy port is a hard failure by default (with an owner report). To let it walk
+upward instead:
+
+```bash
+opencode-go-proxy --auto-port                    # from --port upward
+opencode-go-proxy --auto-port --auto-port-span 50
+```
+
+The actual port is written to `.instance.json` and printed in the banner
+(`端口 45104 被占用 (in use), 自动改用 45105`). Client configuration has to follow,
+so this suits "just get it running"; a fixed port is better for long-lived
+deployments.
+
+`--port 0` is a different thing: it asks the OS for any free port instead of
+walking upward. Useful for a trial run or a one-shot integration test — read the
+port from `.instance.json` or the banner.
 
 ### Access control
 
@@ -309,9 +374,9 @@ spending it. If the proxy listens on anything other than localhost
 (`--host 0.0.0.0`), turn on the gate:
 
 ```bash
-python3 proxy.py --access-key my-secret-token
+opencode-go-proxy --access-key my-secret-token
 # or, equivalently:
-PROXY_ACCESS_KEYS=my-secret-token python3 proxy.py
+PROXY_ACCESS_KEYS=my-secret-token opencode-go-proxy
 ```
 
 Now every client must send `Authorization: Bearer my-secret-token`. Multiple
@@ -483,7 +548,7 @@ thousand lines, and `grep MISS!` tells you which turns went wrong.
 Switch to **debug** when you need to know *which stage* is slow:
 
 ```bash
-python3 proxy.py --log-mode debug --log-file app.log
+opencode-go-proxy --log-mode debug --log-file app.log
 ```
 
 ```
@@ -530,7 +595,7 @@ give "why did this turn miss the cache" one more hard signal.
 ### Rotation
 
 ```bash
-python3 proxy.py --log-file app.log --log-max-mb 8 --log-backups 3
+opencode-go-proxy --log-file app.log --log-max-mb 8 --log-backups 3
 ```
 
 At `8MB`, `app.log` becomes `app.log.1`, the old `.1` becomes `.2`, and the
@@ -549,31 +614,32 @@ valuable part.
 ### Offline report
 
 ```bash
-python3 analyze_cache.py --hours 24
+opencode-go-proxy analyze-cache --hours 24
 ```
 
 ```
-window: last 24h    samples: 60 requests
-prompt total 1,012,297   cached 920,320   hit rate 90.9%
+cache attribution · ./metrics.db · last 24h · 60 successful requests
 
-Go spend $0.012852
-without cache would be $0.066786  saved $0.053934 (81%)
+  bucket                     turns    input tok    cached tok     hit
+  first turn (normal)           21       38,412             0    0.0%
+  hit                           33      902,110       900,320   99.8%
+  prompt too short (normal)      4        1,205             0    0.0%
+  cache broken (investigate)     2       70,570             0    0.0%
+  total                         60    1,012,297       920,320   90.9%
 
-[REAL ISSUE] cache broken (previous turn had hits, this turn zero):
-  times  turns  hit   prompt  sid
-  1      3      26%   4,428   ses_91c60860bc02481e547a
-  look for: time/random id/username in the system prompt, or middleware
-            rewriting history between turns.
+  needs investigation:
+    cache broken 2 turns, 70,570 tokens recomputed — the prefix was rewritten
+      grep 'MISS!' cache.log — the line names the message where it diverged
 ```
 
-`--csv out.csv` exports the details.
+`--csv out.csv` exports the per-turn detail.
 
-`analyze_cache.py` reads only the database and answers "how bad". For "why" you
-need the verdict line from the log — `audit_cache_miss.py` joins both and ranks
-the wasted tokens and spend by cause:
+`analyze-cache` reads only the database and answers "how bad, and in which
+bucket". For "why", read the verdict line in the log — `[CACHE] MISS! ...
+分叉@3 role=assistant '...'` points at the first message that no longer matches:
 
 ```bash
-python3 scripts/audit_cache_miss.py --days 2
+grep 'MISS!' cache.log | tail -20
 ```
 
 Measured over 2026-12-10..12 (6,600 turns): misses are **1.7%** of the turns but
@@ -617,12 +683,16 @@ decode:
 [proxy]   数据库 /home/me/opencode-go-proxy/metrics.db
 [proxy]   会话数 1
 [proxy]   PID      28820
-[proxy]   进程     python.exe
-[proxy]   路径     C:\Users\me\miniforge3\python.exe
+[proxy]   实例名   prod
+[proxy]   实例目录 /home/me/svc/opencode-proxy
+[proxy]   数据库   /home/me/svc/opencode-proxy/metrics.db
+[proxy]   PID      28820
+[proxy]   进程     opencode-go-proxy
+[proxy]   路径     /home/me/bin/opencode-go-proxy
 [proxy]   启动于   2026-12-10 21:25:11
-[proxy]   命令行   "python.exe" proxy.py --port 45104 --log-file cache.log
-[proxy]   结束它   taskkill /PID 28820 /F
-[proxy] 处理: 先结束上面那个实例再启动; 或换端口 --port 45105
+[proxy]   命令行   opencode-go-proxy --dir /home/me/svc/opencode-proxy --port 45104
+[proxy]   结束它   kill -9 28820
+[proxy] 处理: 先结束上面那个实例再启动; 或在另一个目录用另一个端口起一个新实例
 ```
 
 Deliberate choices here:
@@ -651,31 +721,47 @@ Deliberate choices here:
 
 ## Performance
 
-This is a single-threaded-ish `ThreadingHTTPServer` in pure Python, and that is
-deliberate — it is not the bottleneck. Measured on a real workload (48 requests,
-1.14M prompt tokens):
+Start with the conclusion: **the proxy is not the bottleneck, and does not need
+to be.** On a real workload (48 requests, 1.14M prompt tokens) the upstream TTFT
+p50 was **1812 ms** while the proxy's own per-request overhead was **0.03 ms** —
+99.97% of its life is spent waiting on the network.
 
-| Metric | Value |
-|---|---|
-| Proxy CPU time over 10.6 min | 1.91 s (~0.3%) |
-| Proxy overhead per request | **0.03 ms** |
-| Upstream TTFT (p50) | 1812 ms |
-| Memory | 48 MB |
+The Go rewrite pushes that further (microseconds of CPU for the same work), but
+that is not why the rewrite happened. The reasons are engineering ones:
 
-The proxy spends 99.97% of its life waiting on the network. Rewriting it in Go
-or Rust would change 1812 ms into 1811.97 ms.
-
-What *was* worth optimizing, and was:
-
-| Problem | Before | After |
+| | Python version | Go version |
 |---|---|---|
-| commit-per-request (fsync) | 5,318 op/s | 32,948 op/s |
-| dashboard polling impact on writes | **−81%** | **−0.1%** |
-| signature rebuild (100 msgs / 458 KB) | 19 ms | 0.23 ms |
-| TLS handshake | 370 ms/req | 0 (connection pool) |
+| Distribution | needs Python 3.8+ and a source tree | one executable |
+| Startup | ~120 ms interpreter + imports | ~15 ms |
+| Concurrency | threads + the GIL | goroutines; signature hashing no longer competes for one GIL |
+| Failure surface | runtime + site-packages | statically linked, no runtime |
+| Cross-platform artifacts | source tarballs | real binaries (see release) |
 
-Run `python3 bench.py` for component benchmarks, `bench_live.py` for
-end-to-end. Both are self-contained.
+The optimizations that actually mattered are the same in both:
+
+| Problem | Fix |
+|---|---|
+| 370 ms TLS handshake per request | connection reuse (`http.Transport`, keyed by `host:port`) |
+| dashboard polling cut write throughput by 81% | split reads and writes: SQLite WAL + dedicated read-only connections |
+| signature rebuild (100 msgs / 458 KB) took 19 ms | incremental cache + bucketing, now sub-millisecond |
+| two commits per request | WAL + `synchronous=NORMAL` (no per-commit fsync); ~2.6k insert+finish pairs per second measured |
+
+Benchmarks are native Go benchmarks:
+
+```bash
+go test -bench . -benchmem ./internal/store ./internal/session
+```
+
+For end-to-end load, start the fake upstream and point any HTTP load tool at the
+proxy — it costs nothing:
+
+```bash
+opencode-go-proxy mock --addr 127.0.0.1:45999 &
+opencode-go-proxy --dir ./bench --port 45104 --no-sync &
+hey -n 200 -c 20 -m POST -T application/json \
+  -d '{"model":"m","messages":[{"role":"user","content":"hi"}]}' \
+  http://127.0.0.1:45104/v1/chat/completions
+```
 
 ---
 
@@ -920,49 +1006,62 @@ silent), then `breaker`.
 ## CLI and environment
 
 ```
-python proxy.py [options]
+opencode-go-proxy [options]
+opencode-go-proxy autostart install|status|uninstall [options]
+opencode-go-proxy analyze-cache [--hours N] [--csv out.csv]
+opencode-go-proxy mock [--addr 127.0.0.1:45999]
+opencode-go-proxy version
 
-  --port N              listen port                    (default 45104, env PORT)
-  --host ADDR           bind address                   (default 127.0.0.1,
-                                                         env HOST; 0.0.0.0 = LAN)
-  --db PATH             SQLite path                    (default ./metrics.db)
-  --log-file PATH       cache diagnosis log            (default: console only)
-  --session-mode MODE   conv | prefix | first-user | off  (default conv,
-                                                         env PROXY_SESSION_MODE)
-                        How the cache namespace is keyed: conv = the client's
-                        X-Conversation-ID (a pure function, so restarts and
-                        history edits keep the key; falls back to prefix when
-                        the header is absent); prefix = longest message
-                        fingerprint prefix (old behaviour); first-user = first
-                        three messages; off = a new key every time
-  --max-sessions N      fingerprint ring size          (default 1024)
-  --no-strip            don't normalize volatile text in fingerprints
-  --no-sync             skip model catalog sync at startup
-  --api-keys KEY        server upstream key, repeatable; "[LABEL=]KEY"
+  --dir PATH            instance directory (.env / metrics.db / .instance.json)
+                                                  (default: cwd, env PROXY_DIR)
+  --name NAME           instance name shown in the banner and dashboard
+                                                  (default: directory name, env PROXY_NAME)
+  --port N              listen port               (default 45104, env PORT)
+  --auto-port           walk upward when the port is busy
+  --auto-port-span N    how many ports to try     (default 20)
+  --force               skip the "another instance owns this dir" check
+  --host ADDR           bind address              (default 127.0.0.1, env HOST;
+                                                  0.0.0.0 = reachable on the LAN)
+  --db PATH             SQLite path               (default <dir>/metrics.db)
+  --log-file PATH       cache diagnostics log     (default: console only)
+  --session-mode MODE   conv | prefix | first-user | off
+                                                  (default conv, env PROXY_SESSION_MODE)
+                        how the cache namespace is keyed: conv = the client's
+                        X-Conversation-ID (pure function: restarts and content
+                        rewrites keep the key, falls back to prefix without the
+                        header); prefix = longest message-fingerprint prefix
+                        (legacy); first-user = first three messages; off = new
+                        key every request
+  --max-sessions N      fingerprint ring size     (default 1024)
+  --no-strip            do not normalize volatile text in fingerprints
+  --no-sync             skip the model catalogue at startup
+  --api-keys KEY        server-side upstream key, repeatable; "[LABEL=]KEY"
                         (overrides UPSTREAM_API_KEYS)
-  --key-mode MODE       serial | balance               (default serial,
-                                                         env UPSTREAM_KEY_MODE)
-  --upstream-provider   auto | opencode | generic       (default auto)
-                        auto infers the provider; also selects the base URL
-                        template and the session-header policy
-  --session-header      force sending x-opencode-session
-  --no-session-header   force skipping x-opencode-session
+  --key-mode MODE       serial | balance          (default serial, env UPSTREAM_KEY_MODE)
+  --upstream-provider   auto | opencode | generic (default auto)
+                        auto infers from the address; also picks the path
+                        template and whether the session header is sent
+  --session-header      always send x-opencode-session
+  --no-session-header   never send x-opencode-session
   --upstream-proxy URL  http://host:port or socks5://host:port
-                        (overrides UPSTREAM_PROXY, upstream traffic only)
+                        (overrides UPSTREAM_PROXY; upstream traffic only)
   --no-upstream-proxy   disable the upstream proxy
-  --timeout-connect SEC connect timeout (default 15; DNS/TCP/proxy/TLS)
+  --timeout-connect SEC connect timeout (default 15, incl. DNS/TCP/proxy/TLS)
   --timeout-ttft SEC    request sent -> response headers (default 65)
-  --timeout-idle SEC    max gap between streamed chunks (default 35)
-  --pool-idle SEC       idle connection recycle time (default 90)
+  --timeout-idle SEC    max gap between two streamed chunks (default 35)
+  --pool-idle SEC       idle connection reaping (default 90)
   --no-keepalive        disable TCP keepalive on upstream connections
-  --breaker-threshold N consecutive failures before opening (default 5; 0 = off)
-  --breaker-open SEC    how long the breaker stays open (default 15)
-  --access-key KEY      gate the proxy behind an access password (repeatable)
-  --public              force the access gate off, overriding PROXY_ACCESS_KEYS
-  --log-mode MODE       prod | debug                   (default prod)
-  --log-max-mb N        max size per log file, in MB   (default 8, 0 = no limit)
-  --log-backups N       rotated copies to keep         (default 3, 0 = truncate)
+  --breaker-threshold N consecutive failures before tripping (default 5; 0 = off)
+  --breaker-open SEC    fast-fail duration once tripped (default 15)
+  --access-key KEY      enable downstream access control (repeatable)
+  --public              force access control off, overriding PROXY_ACCESS_KEYS
+  --log-mode MODE       prod | debug             (default prod)
+  --log-max-mb N        per-file log size limit in MB (default 8, 0 = unlimited)
+  --log-backups N       rotation depth           (default 3, 0 = truncate)
   --debug               same as --log-mode debug
+  --version             print the version
+
+Go's `flag` package accepts both `-port` and `--port`.
 ```
 
 | Variable | Meaning |
@@ -972,6 +1071,9 @@ python proxy.py [options]
 | `OPENCODE_KEY_MODE` | `serial` / `balance` |
 | `PROXY_ACCESS_KEYS` | access passwords, comma or newline separated |
 | `PORT`, `HOST` | listen port and bind address |
+| `PROXY_DIR`, `PROXY_NAME` | instance directory and name (same as `--dir` / `--name`) |
+| `PROXY_AUTO_PORT`, `PROXY_AUTO_PORT_SPAN` | same as `--auto-port` / `--auto-port-span` |
+| `PROXY_NO_DOTENV` | when set, `.env` is not read (test isolation) |
 | `METRICS_DB` | SQLite path |
 | `PROXY_LOG`, `PROXY_LOG_MODE` | log file and `prod` / `debug` |
 | `PROXY_SESSION_MODE` | same as `--session-mode`, default `conv` |
@@ -1002,62 +1104,60 @@ one.
 
 ### Test without spending quota
 
-Two mock upstreams are included:
+Ships a fake upstream: native endpoints for all three protocols, streaming and
+non-streaming, with injectable delays and failures.
 
 ```bash
-# plain mock, echoes a fixed reply
-python3 mock_upstream.py --port 8899
+# fake upstream (900 cached tokens, 7 output tokens)
+opencode-go-proxy mock --addr 127.0.0.1:45999
 
-# cache-aware mock: simulates prefix-block cache semantics
-python3 mock_cache_upstream.py --port 8899
+# slow first byte / slow chunks / upstream-wide 503
+opencode-go-proxy mock --ttft-delay 2s
+opencode-go-proxy mock --chunk-delay 300ms
+opencode-go-proxy mock --status 503
 
-# point the proxy at it
-OPENCODE_API_KEY=dummy \
-OPENCODE_UPSTREAM=http://127.0.0.1:8899/v1/chat/completions \
-OPENCODE_UPSTREAM_MODELS=http://127.0.0.1:8899/v1/models \
-python3 proxy.py --port 8792 --db ./test.db --no-sync --log-file test.log
+# point the proxy at it (costs nothing)
+UPSTREAM_BASE_URL=http://127.0.0.1:45999/v1 \
+UPSTREAM_PROVIDER=generic UPSTREAM_API_KEY=dummy \
+opencode-go-proxy --dir ./dev --port 8792 --no-sync --log-file dev.log
 ```
 
-Use this to verify the diagnosis logic, or to develop without touching your real
-account.
+The fake upstream also records every request it receives (path, model, stream
+flag, `Authorization`, `x-opencode-session`), so "what headers does the proxy
+actually send" is an assertion in the test suite rather than a packet capture.
 
-### The CI checks, runnable locally
+### The tests are Go tests, not shell scripts
 
-CI runs these on Linux and Windows. You can run any of them yourself — none need
-a key or network access:
+```bash
+go test ./...                 # everything, including end-to-end (runs the real binary)
+go test -short ./...          # skip end-to-end
+go test -race ./internal/...  # race detector (needs cgo and a C compiler)
+go vet ./...
+gofmt -l .                    # must print nothing
+```
 
-| Script | Asserts |
+| Package | What it asserts |
 |---|---|
-| `ci_stdlib_only.py` | no third-party import anywhere |
-| `ci_e2e_cache.py` | starts both mocks, asserts the second call reports cached tokens |
-| `ci_access_key.py` | gating matrix; the outgoing `Authorization` is the pool key, never a password |
-| `ci_key_pool.py` | serial order, session-sticky balancing, eviction, persistence, filtering |
-| `ci_logging.py` | log levels, rotation caps, line atomicity under concurrency |
-| `ci_port_busy.py` | a second start exits 1 and names the process holding the port |
-| `ci_cache_diag.py` | no false `MISS!` on a shared prefix; no inflated throughput from a near-zero `gen` |
-| `ci_speed_metric.py` | decode and end-to-end definitions never get mixed |
-| `ci_money_format.py` | fixed-point costs; a paid request never renders as `0` |
-| `ci_autostart.py` | generated systemd unit / launchd plist / `.vbs` is well-formed |
-| `ci_dotenv.py` | `.env` loading lives inside `proxy.py`, not only the shell scripts |
-| `ci_upstream_proxy.py` | generic upstream config, HTTP/SOCKS5 proxy path, session-header switch (built-in fake upstream and proxies) |
-| `ci_upstream_resilience.py` | split timeouts (ttft/idle), SO_KEEPALIVE, breaker opening and recovery, pool metric fields, model-catalog ttft timeout and breaker fallback, breaker wiring per `host:port`, py3.8 `socket.timeout` compatibility |
-| `ci_pagination.py` | request-list pagination: no overlapping pages, `X-Total-Count` matches the filters, out-of-range offset, `hours` actually applies, pager controls present |
-| `ci_gbk_stdout.py` | unencodable output on a GBK console does not kill the process (Windows only) |
+| `internal/config` | endpoint derivation (base templates / explicit overrides / legacy variables), provider inference, session-header switch, `.env` parsing (`export`, quotes, `#` inside values), token splitting, proxy URL parsing, timeout floors |
+| `internal/keypool` | serial order, rendezvous stickiness and minimal disruption when a key disappears, eviction state machine (`402`/`429`/`401`/5xx), backoff that cannot overflow, state persistence, no plaintext leakage |
+| `internal/session` | signature stability and discrimination, volatile-text normalization, prefix mode reusing a session on append and switching on rewrite, conv mode as a pure function of the header, **recovering a session after a restart from stored digests**, projecting all three protocols into chat shape (tool loops included), compaction detection |
+| `internal/cachediag` | the five verdicts — first turn, append, divergence point, rewind, client compaction, idle expiry — plus "a short gap with hits collapsing must alert rather than blame the TTL" |
+| `internal/usage` | usage mapping for all three protocols (Anthropic's `input+read+creation`), first-content detection (`response.created` is not first content), tail usage scan, error extraction, request shape |
+| `internal/store` | begin/finish accounting, `in_flight` cleanup, first-turn labelled once, both throughput figures, pagination and filters, CSV with BOM, whole-table key-state writes, prefix digest round-trip, `mark_stale` |
+| `internal/upstream` | **SOCKS5 and HTTP CONNECT handshakes** (auth included, plus rejection paths), direct fallback, stream idle timeout, breaker lifecycle (closed→open→half_open→closed), connection-reuse metrics |
+| `internal/server` | all three protocols, chunk-by-chunk streaming, `stream_options.include_usage` injection, count_tokens never recorded, the auth matrix (a token is never sent upstream), key retry with reassigned ownership, breaker fast-fail, idle timeout as `504`, **client disconnect as `499`**, catalogue fallback, `X-Total-Count` |
+| `e2e` | builds the real binary: **two directories, two ports, two independent databases, refusing a second instance in one directory, `--auto-port` walking upward** |
 
-`ci_e2e_cache.py` starts the mock and the proxy itself, waits for the health
-endpoint instead of sleeping a fixed amount, and tears both down on the way out.
-It exits non-zero if the second call doesn't report cached tokens.
+The end-to-end test builds its own binary, starts processes on random ports,
+polls `/health` (never a fixed sleep), and kills them in cleanup — nothing is left
+behind on CI.
 
-> Python 3.8 support is load-bearing, not aspirational. Annotations like
-> `dict[str, int]` raise `TypeError` at function-definition time on 3.8, so every
-> file that uses them carries `from __future__ import annotations`. CI fails on a
-> missing one rather than leaving it for a 3.8 user to discover. The 3.8 leg is
-> pinned to `ubuntu-22.04`, since newer Ubuntu runners no longer ship that
-> interpreter.
-
----
-
----
+> Why these tests earn their keep: most of them encode a real incident. "A client
+> disconnect must be recorded as 499" is one — on Windows the error arrives as a
+> connection abort, and without an explicit branch it is filed as the upstream's
+> 200, so "the user cancelled" counts as a success and corrupts the success rate,
+> token counts and cost. Another is "parse `/proc/<pid>/stat` from after the last
+> `)`" — a space inside the comm field shifts every subsequent field by one.
 
 ## Contributing
 
@@ -1067,40 +1167,39 @@ benchmark or a log excerpt showing before/after — this codebase has a habit of
 
 ### What CI does, and what it publishes
 
-**`ci.yml` — tests only, publishes nothing.** Runs on every push and PR across
-Linux (Ubuntu 22.04 + latest) and Windows, on Python 3.8 and 3.12:
+**`ci.yml` — tests only, publishes nothing.** Runs on every push and PR:
 
 | Step | Checks |
 |---|---|
-| Syntax | everything compiles |
-| PEP 585 annotations | deferred via `from __future__ import annotations`, or 3.8 breaks at import |
-| Test suite | the twelve scripts in [the table above](#the-ci-checks-runnable-locally) |
-| Shell scripts | `bash -n scripts/start.sh` parses |
+| `gofmt -l .` | formatting is uniform (output must be empty) |
+| `go vet ./...` | static analysis |
+| `go test ./...` | the whole suite, end-to-end included |
+| `go test -race ./internal/...` | race detector, Linux leg only (Windows needs extra toolchain for it) |
+| cross-compile | `windows/amd64`, `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64` all build |
 
-There is deliberately **no macOS runner**. Hosted macOS minutes are billed at
-10× and the queue frequently fails to allocate one, so the job sits pending and
-then gets cancelled — a red X that says nothing about the code. Nothing here is
-macOS-specific enough to justify that: the Python is portable, and the shell
-scripts are syntax-checked.
+The matrix covers Ubuntu and Windows. There is deliberately **no macOS test
+runner**: hosted macOS minutes are billed at 10× and the queue frequently fails to
+allocate one, producing a red X that says nothing about the code. The macOS
+*binaries* are still produced by cross-compilation — if a platform-specific code
+path ended up in the wrong file, that build fails.
 
 **`release.yml` — publishes, on tags only.** Push `v1.2.3` and it re-runs the
-test suite, then attaches three archives to a GitHub Release:
+tests, then attaches **compiled binaries** to a GitHub Release:
 
 ```
-opencode-go-proxy-v1.2.3-linux.tar.gz
-opencode-go-proxy-v1.2.3-macos.tar.gz
-opencode-go-proxy-v1.2.3-windows.zip
+opencode-go-proxy-v1.2.3-windows-amd64.zip
+opencode-go-proxy-v1.2.3-linux-amd64.tar.gz
+opencode-go-proxy-v1.2.3-linux-arm64.tar.gz
+opencode-go-proxy-v1.2.3-darwin-amd64.tar.gz
+opencode-go-proxy-v1.2.3-darwin-arm64.tar.gz
 SHA256SUMS.txt
 ```
 
-**These are source packages, not compiled binaries.** That is a deliberate
-choice. The project has zero dependencies, so a PyInstaller/Nuitka build would
-add a per-platform build matrix, a Windows code-signing requirement to avoid
-SmartScreen warnings, and a slower download — to produce something that behaves
-identically to `git clone`. The OS-specific archives exist only so you get the
-right line endings (`start.sh` needs LF) and start script.
-
-If you would rather have a single-file executable, `pyinstaller --onefile
-proxy.py` works; it is just not what this repo ships.
+This is the opposite of the Python version, which could only ship source
+packages (a binary needed PyInstaller, code signing and a per-platform build
+matrix). Here **the build artifact is the product**: `CGO_ENABLED=0`, SQLite
+implemented in pure Go, no runtime dependency. Each archive carries the binary,
+the README, `.env.example` and the start scripts.
 
 ---
+

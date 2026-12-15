@@ -14,6 +14,8 @@
 - [请求头是怎么加上的](#请求头是怎么加上的)
 - [上游 API Key](#上游-api-key)
 - [部署与访问控制](#部署与访问控制)
+  - [多实例：一个目录一个实例](#多实例一个目录一个实例)
+  - [自动选端口](#自动选端口)
 - [提示词缓存](#提示词缓存)
 - [日志与报告](#日志与报告)
 - [故障排查](#故障排查)
@@ -30,15 +32,16 @@
 
 每个出站请求头都从零拼，会话 id 也在本地算出来：
 
-```python
-headers = {
-    "Authorization": f"Bearer {up_key}",
-    "Content-Type": "application/json",
-    "Accept": ("text/event-stream, application/json"
-               if stream else "application/json"),
+```go
+h := map[string]string{
+    "Authorization":   "Bearer " + key,
+    "Content-Type":    "application/json",
+    "Accept":          accept,          // 流式: "text/event-stream, application/json"
     "Accept-Encoding": "identity",
-    "User-Agent": "workbuddy-local-bridge/4.1",
-    "x-opencode-session": sid,
+    "User-Agent":      config.UserAgent,
+}
+if opts.SendSessionHeader {
+    h["x-opencode-session"] = sid
 }
 ```
 
@@ -46,7 +49,7 @@ headers = {
 
 1. **id 是推出来的，不是随手编的。** 对 messages 做前缀链指纹，一段对话得出一个
    id，并且跨轮次、跨模型切换保持不变。这里最容易做错：每个请求塞一个新
-   `uuid4()`，日志上看着毫无问题，命中率照样是 0 —— 那等于告诉上游「每一轮都是
+   随机 id，日志上看着毫无问题，命中率照样是 0 —— 那等于告诉上游「每一轮都是
    新对话」。
 2. **重试换 key 时也照带。** 一个 key 失效、同一个请求交给下一个 key 时，头会连同
    同一个 `sid` 重新拼一遍 —— 换 key 不该看起来像换了段对话，否则正好把要保住的
@@ -110,8 +113,8 @@ label 就是面板上显示的名字，只能是 1–32 个字母、数字、`_`
 也可以在命令行上给，可重复：
 
 ```bash
-python3 proxy.py --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
-                 --api-keys spare=oc_sk_cccc
+opencode-go-proxy --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
+                  --api-keys spare=oc_sk_cccc
 ```
 
 原有的 `OPENCODE_API_KEY` 仍然有效，会被当成「只有一个 key 的池」，老配置不受
@@ -245,8 +248,8 @@ python3 proxy.py --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
 两者都可以配置，命令行 > 环境变量 > 默认值：
 
 ```bash
-python3 proxy.py --port 45104 --host 127.0.0.1     # 命令行
-PORT=45104 HOST=127.0.0.1 python3 proxy.py         # 环境变量（.env 里也行）
+opencode-go-proxy --port 45104 --host 127.0.0.1     # 命令行
+PORT=45104 HOST=127.0.0.1 opencode-go-proxy         # 环境变量（.env 里也行）
 ```
 
 | `--host` | 谁能访问 | 说明 |
@@ -264,9 +267,66 @@ PORT=45104 HOST=127.0.0.1 python3 proxy.py         # 环境变量（.env 里也�
 绑到非回环地址时，启动横幅会直接打出**本机的局域网地址**，抄给客户端就能用：
 
 ```
-[proxy] 监听     http://192.168.5.13:45104   (v5 / sqlite)
+[proxy] 监听     http://192.168.5.13:45104   (v6.0.0 / sqlite)
 [proxy] 绑定     0.0.0.0:45104 (对外可访问)
+[proxy] 实例     work · /home/me/opencode-go-proxy
 ```
+
+### 多实例：一个目录一个实例
+
+同一个二进制可以在不同的目录里同时跑很多份，各自一份 `.env`、一份
+`metrics.db`、一个端口，互不干扰。这是"多套上游 / 多套账号并存"和"测试环境
+别污染生产数据"的最低成本做法。
+
+身份的边界是**目录**，不是进程，也不是端口：
+
+| 东西 | 位置 | 为什么 |
+|---|---|---|
+| `.env` | `<dir>/.env` | 每个实例可以接不同的上游、用不同的 key |
+| 指标库 | `<dir>/metrics.db` | 请求明细与会话摘要都在这里，混在一起就分不清是谁的账 |
+| 实例登记 | `<dir>/.instance.json` | 记录 pid / 端口 / 启动时间，用来发现"同目录已有实例" |
+| 日志 | `--log-file` 指定的路径 | 建议也放在实例目录下 |
+
+**同一个目录不允许两个实例。** 两个进程共用一个 `metrics.db` 时 SQLite 不会
+报错（它只是让写者排队），但结果是两边的请求混在一张表里、会话 id 互相串号、
+面板上分不清是谁的数据 —— 这种"能跑但账目全乱"的状态比启动失败糟得多。所以
+启动时会先读 `.instance.json`：同目录已有活实例就拒绝启动（退出码 1），并
+说明是哪个 pid、哪个端口。确实要共用一份库时加 `--force`。
+
+```bash
+# 实例 A：接正式账号，端口 45104
+cd ~/svc/opencode-proxy && opencode-go-proxy --name prod
+
+# 实例 B：另一个目录、另一套 key、另一个端口
+cd ~/svc/opencode-proxy-test && opencode-go-proxy --name test --port 45204
+
+# 也可以显式指定目录，不必 cd
+opencode-go-proxy --dir ~/svc/opencode-proxy-test --port 45204
+```
+
+两个实例在面板上不会认错：`/health` 的 `instance` 字段、`/api/summary` 的
+`instance` 块、以及面板顶部那枚 `实例 <name>:<port>` 标签都带着身份。端口冲突
+报告里也会直接写出占用者的实例名与目录。
+
+> 目录默认是**当前工作目录**，不是二进制所在目录。这一点是刻意的：把同一个
+> 二进制放进 PATH 或复制到几个目录里，各自跑起来天然互不干扰。用
+> "二进制所在目录"当前缀会让所有实例抢同一份 `metrics.db`。
+
+### 自动选端口
+
+端口被占用时默认是失败退出（并报出占用者）。想让它自己找：
+
+```bash
+opencode-go-proxy --auto-port                    # 从 --port 起向上找
+opencode-go-proxy --auto-port --auto-port-span 50
+```
+
+实际使用的端口会写进 `.instance.json`，横幅上也会打印
+（`端口 45104 被占用 (in use), 自动改用 45105`）。客户端配置需要跟着改 ——
+所以这个开关适合"先跑起来再说"的场景，长期部署还是建议固定端口。
+
+`--port 0` 是另一回事：它让系统直接分配一个空闲端口，不往上顺延。适合临时
+试跑或者跑一次性的集成测试 —— 端口从 `.instance.json` 和横幅里读。
 
 ### 访问鉴权
 
@@ -274,16 +334,16 @@ PORT=45104 HOST=127.0.0.1 python3 proxy.py         # 环境变量（.env 里也�
 127.0.0.1 以外（`--host 0.0.0.0`）时必须打开这一层：
 
 ```bash
-python3 proxy.py --access-key my-secret-token
+opencode-go-proxy --access-key my-secret-token
 # 等价地：
-PROXY_ACCESS_KEYS=my-secret-token python3 proxy.py
+PROXY_ACCESS_KEYS=my-secret-token opencode-go-proxy
 ```
 
 之后每个客户端都必须带 `Authorization: Bearer my-secret-token`。支持多个
 口令 —— 用逗号或换行分隔，`--access-key` 也可以重复写。口令错误或缺失返回
 `401`，并在消息里说明原因。
 
-口令只在本机用 `hmac.compare_digest` 比对，**绝不会被转发给上游**。这也正是
+口令只在本机用常量时间比较（`subtle.ConstantTimeCompare`）比对，**绝不会被转发给上游**。这也正是
 它不能兼作上游 key 的原因：一个头有两个含义，迟早会被发错地方。
 
 哪些入口受保护：
@@ -319,7 +379,7 @@ PROXY_ACCESS_KEYS=my-secret-token python3 proxy.py
 [proxy] !! 只想本机用 -> 改回 --host 127.0.0.1
 ```
 
-`scripts/autostart.py install --host 0.0.0.0` 比这更严格：`.env` 里没有
+`opencode-go-proxy autostart install --host 0.0.0.0` 比这更严格：`.env` 里没有
 `PROXY_ACCESS_KEYS` 时它**直接拒绝安装**，不会留一个「下次登录才暴露」的隐患。
 
 > 防火墙另说。Windows 首次监听新端口会弹「是否允许访问网络」，不点允许则只有
@@ -413,9 +473,9 @@ curl http://127.0.0.1:45104/api/callers?hours=24
 |---|---|
 | `init` | 首轮或 prompt ≤ 1k token —— miss 是物理规律，不是 bug |
 | `ok` | 缓存正常复用 |
-| `back` | 会话回退 / 历史被截断：本轮是上一轮的**完整前缀**，只是变短了。缓存的绝对量必然下降，但前缀没被破坏，不算 miss；`audit_cache_miss.py` 单独计数 |
-| `compact` | 客户端原地压缩：分叉点那条消息是 `compact-summary` 摘要，历史被替换、会话 id 未变。压缩点之前的字节仍然命中（常见 33.5k），其余重算。内容真的变了，任何键都救不了，不算 bug；`audit_cache_miss.py` 单独计数 |
-| `idle` | 空闲过期：与上一轮隔了几十分钟（阈值 30 分钟），内容与键都没变、前缀一条没改，是上游把缓存丢了。内存基线还在就用它的上轮时刻，丢了则回查库内上一轮 —— 没有这个分类，它只会被记成"首轮"或"前缀被破坏"，把真问题淹掉。面板上标 `闲 45m`，CSV 有 `空闲min` 列；`audit_cache_miss.py` 单独计数 |
+| `back` | 会话回退 / 历史被截断：本轮是上一轮的**完整前缀**，只是变短了。缓存的绝对量必然下降，但前缀没被破坏，不算 miss；`analyze-cache` 单独计数 |
+| `compact` | 客户端原地压缩：分叉点那条消息是 `compact-summary` 摘要，历史被替换、会话 id 未变。压缩点之前的字节仍然命中（常见 33.5k），其余重算。内容真的变了，任何键都救不了，不算 bug；`analyze-cache` 单独计数 |
+| `idle` | 空闲过期：与上一轮隔了几十分钟（阈值 30 分钟），内容与键都没变、前缀一条没改，是上游把缓存丢了。内存基线还在就用它的上轮时刻，丢了则回查库内上一轮 —— 没有这个分类，它只会被记成"首轮"或"前缀被破坏"，把真问题淹掉。面板上标 `闲 45m`，CSV 有 `空闲min` 列；`analyze-cache` 单独计数 |
 | `MISS!` | 缓存掉了或被破坏 —— 这是真问题，并附上肇事的那条消息 |
 
 ---
@@ -432,7 +492,7 @@ curl http://127.0.0.1:45104/api/callers?hours=24
 排查「慢在哪一段」时切到 **debug**：
 
 ```bash
-python3 proxy.py --log-mode debug --log-file app.log
+opencode-go-proxy --log-mode debug --log-file app.log
 ```
 
 ```
@@ -474,7 +534,7 @@ python3 proxy.py --log-mode debug --log-file app.log
 ### 轮转
 
 ```bash
-python3 proxy.py --log-file app.log --log-max-mb 8 --log-backups 3
+opencode-go-proxy --log-file app.log --log-max-mb 8 --log-backups 3
 ```
 
 达到 `8MB` 时 `app.log` → `app.log.1`，旧的 `.1` → `.2`，超出的最旧一份删除，
@@ -490,30 +550,32 @@ python3 proxy.py --log-file app.log --log-max-mb 8 --log-backups 3
 ### 离线报告
 
 ```bash
-python3 analyze_cache.py --hours 24
+opencode-go-proxy analyze-cache --hours 24
 ```
 
 ```
-窗口: 最近 24h    样本: 60 次请求
-prompt 总量 1,012,297   cached 总量 920,320   按 token 命中率 90.9%
+缓存归因 · ./metrics.db · 最近 24 小时 · 60 条成功请求
 
-Go 实耗合计 $0.012852
-若无缓存需 $0.066786  已省 $0.053934 (81%)
+  分类                         轮次      输入token      命中token    命中率
+  首轮 (正常)                    21         38,412              0     0.0%
+  命中                          33        902,110        900,320    99.8%
+  prompt 过短 (正常)              4          1,205              0     0.0%
+  缓存破坏 (需排查)                2         70,570              0     0.0%
+  合计                          60      1,012,297        920,320    90.9%
 
-【真问题】缓存被破坏 (上一轮有命中, 这一轮归零 -> 前缀被改):
-  次数  轮次  命中率   prompt总量  sid
-  1     3     26%      4,428       ses_91c60860bc02481e547a
-  排查方向: system prompt 里是否带了时间/随机 ID/用户昵称等易变文本;
-            历史是否被中间件改写或裁剪。
+  需要排查的部分:
+    缓存破坏 2 轮，重算了 70,570 token —— 前缀被改写了
+      去看 cache.log 里的 [CACHE] MISS! 行，它会指出分叉在第几条消息
 ```
 
-`--csv out.csv` 可导出明细。
+`--csv out.csv` 可导出逐行明细（时间 / 模型 / Agent / Key / 会话 / 命中率）。
 
-`analyze_cache.py` 只读库, 回答"有多糟"; 要回答"为什么", 得看日志里的结论行 ——
-`audit_cache_miss.py` 把两边合起来, 按原因排白读的 token 与额度:
+`analyze-cache` 只读库，回答"有多糟、坏在哪一类"；要回答"为什么"，得看日志里
+的结论行 —— `[CACHE] MISS! ... 分叉@3 role=assistant '...'` 会指出是哪一条消息
+开始不一致：
 
 ```bash
-python3 scripts/audit_cache_miss.py --days 2
+grep 'MISS!' cache.log | tail -20
 ```
 
 实测口径 (2026-12-10 ~ 12, 6600 轮): miss 占 **1.7%** 的轮次, 却吃掉 **21%** 的额度。
@@ -551,15 +613,16 @@ python3 scripts/audit_cache_miss.py --days 2
 ```
 [proxy] 启动失败: 端口 127.0.0.1:45104 无法绑定 (...)
 [proxy] 端口 45104 上已经有一个本程序的实例在运行
-[proxy]   数据库 /home/me/opencode-go-proxy/metrics.db
-[proxy]   会话数 1
+[proxy]   实例名   prod
+[proxy]   实例目录 /home/me/svc/opencode-proxy
+[proxy]   数据库   /home/me/svc/opencode-proxy/metrics.db
 [proxy]   PID      28820
-[proxy]   进程     python.exe
-[proxy]   路径     C:\Users\me\miniforge3\python.exe
+[proxy]   进程     opencode-go-proxy
+[proxy]   路径     /home/me/bin/opencode-go-proxy
 [proxy]   启动于   2026-12-10 21:25:11
-[proxy]   命令行   "python.exe" proxy.py --port 45104 --log-file cache.log
-[proxy]   结束它   taskkill /PID 28820 /F
-[proxy] 处理: 先结束上面那个实例再启动; 或换端口 --port 45105
+[proxy]   命令行   opencode-go-proxy --dir /home/me/svc/opencode-proxy --port 45104
+[proxy]   结束它   kill -9 28820
+[proxy] 处理: 先结束上面那个实例再启动; 或在另一个目录用另一个端口起一个新实例
 ```
 
 几个刻意的设计：
@@ -573,10 +636,11 @@ python3 scripts/audit_cache_miss.py --days 2
   时间、命令行一次给全，最后附一条能直接粘的结束命令。
 - **失败也写日志。** 自启场景没有控制台，事后唯一能确认原因的地方就是日志
   文件。所以这条失败信息以 `===== 启动失败 port=45104 =====` 开头落盘。
-- **不允许两个实例共享端口。** 代理显式关闭了 `allow_reuse_address`。
-  Windows 上 `SO_REUSEADDR` 的语义与 Linux 相反 —— 它允许**两个进程绑定同一
-  端口**，连接被随机分发。这曾经造成「面板有时能打开、有时连接中断」，极难
-  归因。现在冲突会在启动那一刻暴露。
+- **不允许两个实例共享端口。** Windows 上 `SO_REUSEADDR` 的语义与 POSIX
+  相反 —— 它允许**两个进程绑定同一端口**，连接被随机分发。这曾经造成「面板
+  有时能打开、有时连接中断」，极难归因。所以 Windows 上探测用
+  `SO_EXCLUSIVEADDRUSE` 真正独占一次；POSIX 上开 `SO_REUSEADDR`（只忽略
+  TIME_WAIT 残留，不允许活跃监听者共存）。冲突会在启动那一刻暴露。
 
 ---
 
@@ -584,28 +648,47 @@ python3 scripts/audit_cache_miss.py --days 2
 
 ## 性能
 
-这是一个纯 Python 的 `ThreadingHTTPServer`，看着朴素，但这是**刻意的** ——
-它根本不是瓶颈。真实负载实测（48 次请求，114 万 prompt token）：
+先说结论：**这个代理不是瓶颈，也不需要是。** 真实负载实测（48 次请求，
+114 万 prompt token）：上游首字延迟 p50 是 **1812 毫秒**，而代理自己的单请求
+开销是 **0.03 毫秒** —— 99.97% 的生命都在等网络。
 
-| 指标 | 值 |
-|---|---|
-| 代理 10.6 分钟累计 CPU 时间 | 1.91 秒（约 0.3%） |
-| 代理单请求开销 | **0.03 毫秒** |
-| 上游首字延迟 (p50) | 1812 毫秒 |
-| 内存 | 48 MB |
+Go 版本把这个数字进一步压到微秒级（同样的工作用更少的 CPU），但**这不是重写
+的理由**。真正的理由是工程性的：
 
-代理 99.97% 的生命都在等网络。换成 Go 或 Rust，1812 毫秒会变成 1811.97 毫秒。
-
-真正值得优化、并且已经优化过的：
-
-| 问题 | 优化前 | 优化后 |
+| | Python 版 | Go 版 |
 |---|---|---|
-| 每请求 commit（fsync） | 5,318 op/s | 32,948 op/s |
-| 看板轮询对写入的影响 | **−81%** | **−0.1%** |
-| 重建指纹（100 条 / 458KB） | 19 毫秒 | 0.23 毫秒 |
-| TLS 握手 | 370 毫秒/次 | 0（连接池复用） |
+| 分发 | 需要 Python 3.8+ 和一份源码树 | 一个可执行文件 |
+| 启动 | 解释器 ~120ms + 导入 | ~15ms |
+| 并发模型 | 线程 + GIL | goroutine，指纹计算不再抢同一把 GIL |
+| 崩溃面 | 依赖运行时与 site-packages | 静态链接，无运行时依赖 |
+| 跨平台产物 | 源码包 | 三个平台的二进制（见 release） |
 
-`python3 bench.py` 跑组件级压测，`bench_live.py` 跑端到端。都可独立运行。
+代理里真正值得优化的地方，两版都做了同样的事：
+
+| 问题 | 做法 |
+|---|---|
+| TLS 握手 370 毫秒/次 | 连接池复用（Go 用 `http.Transport`，按 `host:port` 分池） |
+| 看板轮询把写入吞吐打到 −81% | 读写分离：SQLite WAL + 独立只读连接 |
+| 重建指纹（100 条 / 458KB）19 毫秒 | 增量缓存 + 分桶，降到 0.2 毫秒级 |
+| 每请求两次提交 | WAL + `synchronous=NORMAL`（不逐次 fsync），实测约 2.6k 次"插入+收尾"/秒 |
+
+压测入口是 Go 的原生基准：
+
+```bash
+go test -bench . -benchmem ./internal/store ./internal/session
+go test -bench . ./...            # 全部
+```
+
+端到端压测用 `mock` 子命令起假上游，再用任何 HTTP 压测工具打代理 —— 不花
+额度：
+
+```bash
+opencode-go-proxy mock --addr 127.0.0.1:45999 &
+opencode-go-proxy --dir ./bench --port 45104 --no-sync &
+hey -n 200 -c 20 -m POST -T application/json \
+  -d '{"model":"m","messages":[{"role":"user","content":"hi"}]}' \
+  http://127.0.0.1:45104/v1/chat/completions
+```
 
 ---
 
@@ -625,7 +708,7 @@ python3 scripts/audit_cache_miss.py --days 2
   `PROXY_ACCESS_KEYS`）设上。当「配了上游 key + 监听地址不是回环 + 未开启
   鉴权」三者同时成立时，代理会在启动时明确告警。
 - **访问鉴权默认关闭。** 对本地工具来说这是刻意的，也保证了升级不改行为。
-  开启后口令只在本机用 `hmac.compare_digest` 比对，绝不会转发给上游。
+  开启后口令只在本机用常量时间比较（`subtle.ConstantTimeCompare`）比对，绝不会转发给上游。
 - **它不是一套完整的认证系统。** 只是一个共享口令白名单：没有账号体系、没有
   过期、没有限流、没有锁定，比对的是你手工维护的一串明文。真要公网部署，请
   在前面放一个真正做认证的反向代理，代理本身留在回环上。
@@ -647,7 +730,11 @@ python3 scripts/audit_cache_miss.py --days 2
 - **默认按流式设计。** 非流式也能用，但部分上游的非流式响应不带 `usage`；
   对流式请求代理会自动注入 `stream_options.include_usage`，保证拿得到 token 数。
 - **不改写工具调用。** 消息逐字节转发。模型不支持的能力，代理不会伪造。
-- **单进程。** 没有集群模式。几十个并发流没问题，不是为几百个客户端设计的。
+- **一个实例就是一个进程。** 没有集群模式，也没有"多进程共享一份指标库"的设计
+  —— 想同时跑多份，用多个目录（见[多实例](#多实例一个目录一个实例)），每份各有
+  自己的库与端口。几十个并发流没问题，不是为几百个客户端设计的。
+- **指标库是单写者。** SQLite 只允许一个写者，所以写入被串行化；实测约 2.6k 次
+  "插入+收尾"/秒，而真实负载是每天几千行，余量充足。
 - **费用是估算。** 来自上游 `usage` 字段。以 OpenCode 账单页为准。
 
 ---
@@ -823,12 +910,22 @@ closed --连续 N 次失败--> open --冷却 M 秒--> half_open --探测成功--
 ## 命令行与环境变量
 
 ```
-python proxy.py [选项]
+opencode-go-proxy [选项]
+opencode-go-proxy autostart install|status|uninstall [选项]
+opencode-go-proxy analyze-cache [--hours N] [--csv out.csv]
+opencode-go-proxy mock [--addr 127.0.0.1:45999]
+opencode-go-proxy version
 
+  --dir PATH            实例目录 (.env / metrics.db / .instance.json)
+                                                  (默认当前目录, 环境变量 PROXY_DIR)
+  --name NAME           实例名, 面板与横幅上显示   (默认目录名, 环境变量 PROXY_NAME)
   --port N              监听端口                  (默认 45104, 环境变量 PORT)
+  --auto-port           端口被占用时自动向上找
+  --auto-port-span N    最多向上试几个端口          (默认 20)
+  --force               忽略"同目录已有实例"的检查
   --host ADDR           绑定地址                  (默认 127.0.0.1, 环境变量
                                                   HOST; 0.0.0.0 = 局域网可访问)
-  --db PATH             SQLite 路径               (默认 ./metrics.db)
+  --db PATH             SQLite 路径               (默认 <dir>/metrics.db)
   --log-file PATH       缓存诊断日志              (默认只输出到控制台)
   --session-mode MODE   conv | prefix | first-user | off
                                                   (默认 conv, 环境变量
@@ -865,7 +962,10 @@ python proxy.py [选项]
   --log-max-mb N        单个日志文件上限, 单位 MB (默认 8, 0 为不限)
   --log-backups N       轮转保留份数              (默认 3, 0 为直接清空)
   --debug               等同 --log-mode debug
+  --version             打印版本
 ```
+
+Go 的 `flag` 包同时接受 `-port` 和 `--port`，两种写法都对。
 
 | 环境变量 | 含义 |
 |---|---|
@@ -874,6 +974,9 @@ python proxy.py [选项]
 | `OPENCODE_KEY_MODE` | `serial` / `balance` |
 | `PROXY_ACCESS_KEYS` | 访问口令，逗号或换行分隔 |
 | `PORT`、`HOST` | 监听端口与绑定地址 |
+| `PROXY_DIR`、`PROXY_NAME` | 实例目录与实例名（等于 `--dir` / `--name`） |
+| `PROXY_AUTO_PORT`、`PROXY_AUTO_PORT_SPAN` | 等价于 `--auto-port` / `--auto-port-span` |
+| `PROXY_NO_DOTENV` | 设为非空则不读 `.env`（测试隔离用） |
 | `METRICS_DB` | SQLite 路径 |
 | `PROXY_LOG`、`PROXY_LOG_MODE` | 日志文件与 `prod` / `debug` |
 | `PROXY_SESSION_MODE` | 同 `--session-mode`，默认 `conv` |
@@ -903,55 +1006,57 @@ python proxy.py [选项]
 
 ### 不花额度做测试
 
-附带两个 mock 上游：
+自带一个假上游：三套协议的原生端点、流式与非流式、可注入延迟与故障。
 
 ```bash
-# 普通 mock，固定回复
-python3 mock_upstream.py --port 8899
+# 起假上游（缓存命中 900、输出 7 个 token）
+opencode-go-proxy mock --addr 127.0.0.1:45999
 
-# 缓存感知 mock：模拟前缀块缓存语义
-python3 mock_cache_upstream.py --port 8899
+# 模拟慢首字 / 慢吐字 / 上游整体 503
+opencode-go-proxy mock --ttft-delay 2s
+opencode-go-proxy mock --chunk-delay 300ms
+opencode-go-proxy mock --status 503
 
-# 把代理指向它
-OPENCODE_API_KEY=dummy \
-OPENCODE_UPSTREAM=http://127.0.0.1:8899/v1/chat/completions \
-OPENCODE_UPSTREAM_MODELS=http://127.0.0.1:8899/v1/models \
-python3 proxy.py --port 8792 --db ./test.db --no-sync --log-file test.log
+# 把代理指向它（不花额度）
+UPSTREAM_BASE_URL=http://127.0.0.1:45999/v1 \
+UPSTREAM_PROVIDER=generic UPSTREAM_API_KEY=dummy \
+opencode-go-proxy --dir ./dev --port 8792 --no-sync --log-file dev.log
 ```
 
-用来验证诊断逻辑，或者在不碰真实账户的情况下开发。
+假上游还会记录收到的每一个请求（路径 / 模型 / 是否流式 / Authorization /
+`x-opencode-session`），所以"代理到底发了什么头"这种问题可以在集成测试里直接
+断言，而不是靠抓包。
 
-### CI 脚本本地也能跑
+### 测试是 Go 测试，不是脚本
 
-CI 在 Linux 和 Windows 上跑这些脚本。你也可以直接跑 —— 都不需要 key，也不
-联网：
+```bash
+go test ./...                 # 全部（含端到端：真的把二进制跑起来）
+go test -short ./...          # 跳过端到端
+go test -race ./internal/...  # 竞态检测（需要 cgo 与 gcc）
+go vet ./...
+gofmt -l .                    # 应为空
+```
 
-| 脚本 | 断言什么 |
+| 包 | 断言什么 |
 |---|---|
-| `ci_stdlib_only.py` | 全项目不引入任何第三方库 |
-| `ci_e2e_cache.py` | 自己拉起两个 mock，断言第二轮报告了 cached token |
-| `ci_access_key.py` | 鉴权矩阵；出网的 `Authorization` 是池里的 key，绝不是口令 |
-| `ci_key_pool.py` | 串行顺序、会话粘性均衡、淘汰判定、持久化、按 key 过滤 |
-| `ci_logging.py` | 日志级别、轮转上限、并发下不写半行 |
-| `ci_port_busy.py` | 第二次启动退出码为 1，并报出占用端口的进程 |
-| `ci_cache_diag.py` | 共享前缀不误报 `MISS!`；`gen` 近零时不把吞吐吹上天 |
-| `ci_speed_metric.py` | 解码 / 端到端两个口径并列显示，不被混用 |
-| `ci_money_format.py` | 定点格式化；付费请求不会显示成 `0` |
-| `ci_autostart.py` | 生成出来的 systemd unit / launchd plist / `.vbs` 格式正确 |
-| `ci_dotenv.py` | `.env` 的加载在 `proxy.py` 里，不只存在于 shell 脚本 |
-| `ci_upstream_proxy.py` | 通用上游配置、HTTP/SOCKS5 代理链路、会话头开关（内置假上游与假代理） |
-| `ci_upstream_resilience.py` | 超时分层（首字/流内）、SO_KEEPALIVE、熔断开启与恢复、池指标字段、模型目录的 ttft 超时与熔断回退、熔断器按 `host:port` 正确归属、py3.8 的 `socket.timeout` 兼容性 |
-| `ci_pagination.py` | 请求明细分页：翻页不重叠、`X-Total-Count` 与筛选同口径、越界 offset、`hours` 真的生效、面板有分页控件 |
-| `ci_gbk_stdout.py` | GBK 控制台下无法编码的输出不会让进程崩溃（仅 Windows） |
+| `internal/config` | 端点推导（base 拼接 / 显式覆盖 / 老变量兼容）、provider 推断、会话头开关、`.env` 解析（`export`、引号、值里的 `#`）、口令切分、代理 URL 解析、超时下限 |
+| `internal/keypool` | 串行顺序、rendezvous 粘性与"少一个 key 时最小迁移"、淘汰状态机（402/429/401/5xx）、指数退避不溢出、状态持久化、明文不泄露 |
+| `internal/session` | 指纹稳定性与区分度、易变文本归一化、前缀模式追加复用 / 改写换键、conv 模式纯函数定键、**重启后靠摘要认回会话**、三套协议投影成 chat 形状（含工具回环）、压缩摘要识别 |
+| `internal/cachediag` | 首轮 / 追加 / 分叉定位 / 会话回退 / 客户端压缩 / 空闲过期五种结论，以及"短空隙命中归零必须报警而不是归因于 TTL" |
+| `internal/usage` | 三套协议 usage 字段映射（Anthropic 的 `input+read+creation`）、流内首字判定（`response.created` 不算首字）、尾部 usage 扫描、错误体提取、请求体形状 |
+| `internal/store` | begin/finish 记账、`in_flight` 收尾、首轮只标一次、两个速度口径、分页与筛选、CSV 带 BOM、key 状态整表覆盖、前缀摘要读写、`mark_stale` |
+| `internal/upstream` | **SOCKS5 与 HTTP CONNECT 握手**（含认证、失败码）、直连回退、流内 idle 超时、熔断生命周期（closed→open→half_open→closed）、连接复用指标 |
+| `internal/server` | 三协议转发、流式逐块透传、`stream_options.include_usage` 注入、count_tokens 不记账、鉴权矩阵（口令绝不发往上游）、换 key 重试与归属改写、熔断快速失败、idle 超时记 504、**客户端断开记 499**、模型目录回退缓存、`X-Total-Count` |
+| `e2e` | 构建真实二进制：**两个目录两个端口并行跑、各自独立的库、同目录第二个实例被拒、`--auto-port` 顺延** |
 
-`ci_e2e_cache.py` 会自己启动 mock 和代理，轮询健康接口而不是固定 sleep，结束时
-无条件清理进程。第二轮没拿到 cached token 就以非零码退出。
+端到端测试会自己 `go build` 一份二进制、用随机端口起进程、轮询 `/health`
+（不是固定 sleep），结束时杀掉进程 —— 所以 CI 上不会有残留。
 
-> Python 3.8 支持不是写着好看的。`dict[str, int]` 这类注解在 3.8 上会在**定义
-> 函数时**就抛 `TypeError`，所以用到它们的文件都带了
-> `from __future__ import annotations`。CI 会在缺失时直接失败，而不是留给 3.8
-> 用户去踩。3.8 那条腿固定在 `ubuntu-22.04` —— 更新的 Ubuntu runner 已经不再
-> 提供这个版本。
+> 为什么这些测试值钱：它们大多对应过一次真实的故障。比如
+> "客户端断开必须记 499"那条 —— Windows 上抛的是 connection abort，不显式
+> 归到 499 就会被记成上游的 200，把"用户取消"算成"成功"，成功率、token 与
+> 费用统计一起被污染。又比如 "解析 `/proc/<pid>/stat` 要从最后一个 `)` 之后
+> 切" —— comm 字段里的空格会让字段整体错位。
 
 ---
 
@@ -964,37 +1069,34 @@ CI 在 Linux 和 Windows 上跑这些脚本。你也可以直接跑 —— 都�
 
 ### CI 做什么，发布什么产物
 
-**`ci.yml` —— 只跑测试，不发布任何东西。** 每次 push 和 PR 触发，覆盖
-Linux（Ubuntu 22.04 与 latest）和 Windows，Python 3.8 / 3.12：
+**`ci.yml` —— 只跑测试，不发布任何东西。** 每次 push 和 PR 触发：
 
 | 步骤 | 检查什么 |
 |---|---|
-| 语法 | 所有脚本能编译 |
-| PEP 585 注解 | 必须被 `from __future__ import annotations` 覆盖，否则 3.8 上 import 就炸 |
-| 测试套件 | [上面那张表](#ci-脚本本地也能跑)里的十二个脚本 |
-| shell 脚本 | `bash -n scripts/start.sh` 能通过 |
+| `gofmt -l .` | 格式统一，输出必须为空 |
+| `go vet ./...` | 静态检查 |
+| `go test ./...` | 全部测试（含端到端） |
+| `go test -race ./internal/...` | 竞态检测，只在 Linux 腿跑（Windows 上 race detector 需要额外工具链） |
+| `go build` 交叉编译 | `windows/amd64`、`linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64` 都能构建 |
 
-**刻意没有配 macOS runner。** 托管 macOS 按 10 倍计费，而且队列经常分配不到
-机器 —— 任务一直 pending，最后被 cancelled，得到一个和代码毫无关系的红叉。
-这个项目没有 macOS 特有的东西：Python 本身是可移植的，shell 脚本有语法检查。
+矩阵覆盖 Ubuntu 与 Windows；macOS 不进测试矩阵（托管 macOS 按 10 倍计费、
+队列经常分配不到机器，得到一个和代码无关的红叉），但**交叉编译产物里有 macOS**
+—— 编译能过就说明没有平台特有的代码路径被写在错误的文件里。
 
 **`release.yml` —— 只在打 tag 时发布。** push 一个 `v1.2.3`，它会先重跑测试，
-然后把三个压缩包挂到 GitHub Release：
+再把**编译好的二进制**挂到 GitHub Release：
 
 ```
-opencode-go-proxy-v1.2.3-linux.tar.gz
-opencode-go-proxy-v1.2.3-macos.tar.gz
-opencode-go-proxy-v1.2.3-windows.zip
+opencode-go-proxy-v1.2.3-windows-amd64.zip
+opencode-go-proxy-v1.2.3-linux-amd64.tar.gz
+opencode-go-proxy-v1.2.3-linux-arm64.tar.gz
+opencode-go-proxy-v1.2.3-darwin-amd64.tar.gz
+opencode-go-proxy-v1.2.3-darwin-arm64.tar.gz
 SHA256SUMS.txt
 ```
 
-**这些是源码包，不是编译好的二进制。** 这是刻意选的。项目零依赖，用
-PyInstaller / Nuitka 打包会额外引入：每平台一套构建矩阵、Windows 上为避免
-SmartScreen 警告所需的代码签名、以及更慢的下载 —— 最后得到一个和 `git clone`
-行为完全一样的东西。分平台打包的唯一理由是行尾符（`start.sh` 必须是 LF）和
-启动脚本要对得上。
+这与 Python 版相反：那边只能发源码包（打二进制要引入 PyInstaller、签名、
+每平台一套构建矩阵），这边**编译产物就是最终产物**，零运行时依赖
+（`CGO_ENABLED=0`，SQLite 用纯 Go 实现）。压缩包里是二进制 + `README` +
+`.env.example` + 三个平台的启动脚本。
 
-如果你确实想要单文件可执行程序，`pyinstaller --onefile proxy.py` 是能用的，
-只是本仓库不这么发。
-
----

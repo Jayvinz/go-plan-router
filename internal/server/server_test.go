@@ -1,0 +1,700 @@
+package server
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Jayvinz/opencode-go-proxy/internal/cachediag"
+	"github.com/Jayvinz/opencode-go-proxy/internal/config"
+	"github.com/Jayvinz/opencode-go-proxy/internal/instance"
+	"github.com/Jayvinz/opencode-go-proxy/internal/keypool"
+	"github.com/Jayvinz/opencode-go-proxy/internal/logx"
+	"github.com/Jayvinz/opencode-go-proxy/internal/mockupstream"
+	"github.com/Jayvinz/opencode-go-proxy/internal/session"
+	"github.com/Jayvinz/opencode-go-proxy/internal/store"
+	"github.com/Jayvinz/opencode-go-proxy/internal/upstream"
+)
+
+type harness struct {
+	t       *testing.T
+	proxy   *httptest.Server
+	mock    *mockupstream.Server
+	mockURL string
+	store   *store.Store
+	keys    *keypool.Pool
+	opts    *config.Options
+	srv     *Server
+	client  *upstream.Client
+}
+
+// setup 起一套"假上游 + 代理"，每个用例一套独立的状态（库、key 池、熔断器），
+// 互不影响。
+func setup(t *testing.T, mcfg mockupstream.Config, args ...string) *harness {
+	t.Helper()
+	mock := mockupstream.New(mcfg)
+	mockSrv := httptest.NewServer(mock.Handler())
+	t.Cleanup(mockSrv.Close)
+
+	dir := t.TempDir()
+	t.Setenv("UPSTREAM_BASE_URL", mockSrv.URL+"/v1")
+	t.Setenv("UPSTREAM_PROVIDER", "generic")
+	t.Setenv("UPSTREAM_API_KEYS", "main=oc_sk_main_1111, backup=oc_sk_backup_2222")
+	t.Setenv("PROXY_ACCESS_KEYS", "")
+	t.Setenv("PORT", "")
+
+	base := []string{"--dir", dir, "--db", filepath.Join(dir, "metrics.db"),
+		"--no-sync", "--timeout-idle", "2", "--timeout-ttft", "3",
+		"--breaker-threshold", "0"}
+	opts, err := config.Parse(append(base, args...))
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+
+	st, err := store.Open(opts.DBPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(st.Close)
+
+	keys, _ := keypool.Build(opts.KeysRaw, opts.SingleKey, opts.KeyMode)
+	client := upstream.New(upstream.Config{
+		Proxy: opts.Proxy, ConnectTimeout: opts.TimeoutConnect,
+		TTFTimeout: opts.TimeoutTTFT, IdleTimeout: opts.TimeoutIdle,
+		PoolIdle: opts.PoolIdle, MaxIdlePerHost: opts.PoolMaxIdle,
+		KeepAlive: opts.TCPKeepAlive, BreakerThreshold: opts.BreakerThreshold,
+		BreakerOpen: opts.BreakerOpen,
+	})
+	t.Cleanup(client.Close)
+
+	reg := session.NewRegistry(session.Mode(opts.SessionMode), 64, true, st)
+	diag := cachediag.New()
+	diag.AttachPrevLookup(st.PrevOfSID)
+
+	srv := New(Deps{
+		Opts: opts, Store: st, Keys: keys, Reg: reg, Diag: diag, Client: client,
+		Log: logx.Discard(),
+		Catalog: NewCatalog(st, keys, client, opts.Endpoints.Models,
+			opts.TimeoutTTFT, config.UserAgent),
+		Inst: instance.New("test", opts.Host, opts.Port, opts.Dir, opts.DBPath, config.Version),
+	})
+	proxy := httptest.NewServer(srv)
+	t.Cleanup(proxy.Close)
+
+	return &harness{t: t, proxy: proxy, mock: mock, mockURL: mockSrv.URL,
+		store: st, keys: keys, opts: opts, srv: srv, client: client}
+}
+
+func (h *harness) url(path string) string { return h.proxy.URL + path }
+
+func (h *harness) post(path string, body any, header map[string]string) *http.Response {
+	h.t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	req, err := http.NewRequest("POST", h.url(path), bytes.NewReader(raw))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range header {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		h.t.Fatalf("POST %s: %v", path, err)
+	}
+	return resp
+}
+
+func readAll(t *testing.T, r io.Reader) []byte {
+	t.Helper()
+	b, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("读响应体: %v", err)
+	}
+	return b
+}
+
+func (h *harness) rows() []map[string]any {
+	return h.store.Requests(50, "", "", "", 0, 0)
+}
+
+func TestChatNonStreamPassthrough(t *testing.T) {
+	h := setup(t, mockupstream.Config{CachedTokens: 600, PromptTokens: 1000})
+	resp := h.post("/v1/chat/completions", map[string]any{
+		"model":    "deepseek-v4.1-flash",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}, nil)
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != 200 {
+		t.Fatalf("状态码 = %d, body=%s", resp.StatusCode, readAll(t, resp.Body))
+	}
+	body := readAll(t, resp.Body)
+	if !strings.Contains(string(body), "hello from mock") {
+		t.Fatalf("上游响应应原样转发: %s", body)
+	}
+
+	calls := h.mock.Calls()
+	if len(calls) != 1 {
+		t.Fatalf("上游收到 %d 次请求", len(calls))
+	}
+	// 上游 key 只能来自服务端池，客户端永远不自带
+	if calls[0].Auth != "Bearer oc_sk_main_1111" {
+		t.Fatalf("上游收到的 Authorization = %q", calls[0].Auth)
+	}
+	// generic 上游默认不发会话头（严格校验未知头的上游会 400）
+	if calls[0].Session != "" {
+		t.Fatalf("generic 上游不该收到 x-opencode-session: %q", calls[0].Session)
+	}
+
+	rows := h.rows()
+	if len(rows) != 1 {
+		t.Fatalf("应记 1 行, 得到 %d", len(rows))
+	}
+	r := rows[0]
+	if r["status"] != int64(200) || r["protocol"] != "chat" {
+		t.Fatalf("记账错误: %+v", r)
+	}
+	if r["prompt_tokens"] != int64(1000) {
+		t.Fatalf("输入 token = %v", r["prompt_tokens"])
+	}
+	// 非流式没有逐字输出，TTFT 记为总耗时
+	if r["ttft_ms"] == nil {
+		t.Fatal("非流式也要记 TTFT（取总耗时）")
+	}
+	if r["first_turn"] != int64(1) {
+		t.Fatal("该会话的第一条请求应标记首轮")
+	}
+}
+
+func TestStreamingForwardsAllChunksAndScansUsage(t *testing.T) {
+	h := setup(t, mockupstream.Config{CachedTokens: 300, OutputTokens: 5,
+		PromptTokens: 1200})
+	resp := h.post("/v1/chat/completions", map[string]any{
+		"model":    "m",
+		"stream":   true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}, nil)
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != 200 {
+		t.Fatalf("状态码 = %d", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "event-stream") {
+		t.Fatalf("Content-Type = %q", ct)
+	}
+	body := readAll(t, resp.Body)
+	text := string(body)
+	for _, want := range []string{"hello", " mock", `"usage"`, "[DONE]"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("流里缺少 %q:\n%s", want, text)
+		}
+	}
+	// 代理必须自己补 stream_options.include_usage，否则上游不吐 usage
+	calls := h.mock.Calls()
+	so, _ := calls[0].Body["stream_options"].(map[string]any)
+	if so == nil || so["include_usage"] != true {
+		t.Fatalf("没注入 stream_options.include_usage: %+v", calls[0].Body["stream_options"])
+	}
+
+	rows := h.rows()
+	if len(rows) != 1 {
+		t.Fatalf("应记 1 行")
+	}
+	r := rows[0]
+	if r["stream"] != int64(1) {
+		t.Fatal("应记为流式")
+	}
+	if r["output_tokens"] != int64(5) {
+		t.Fatalf("输出 token = %v (尾部 usage 没扫到?)", r["output_tokens"])
+	}
+	if r["cached_tokens"] != int64(300) {
+		t.Fatalf("缓存命中 = %v", r["cached_tokens"])
+	}
+	if r["ttft_ms"] == nil {
+		t.Fatal("流式应记录首字延迟")
+	}
+}
+
+func TestResponsesAndMessagesProtocols(t *testing.T) {
+	h := setup(t, mockupstream.Config{CachedTokens: 200, PromptTokens: 1000})
+	resp := h.post("/v1/responses", map[string]any{
+		"model": "subq-savant-1.4-free", "input": "say hi",
+	}, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("responses 状态码 = %d, %s", resp.StatusCode, readAll(t, resp.Body))
+	}
+	_ = resp.Body.Close()
+
+	resp = h.post("/v1/messages", map[string]any{
+		"model": "claude-haiku-5-5", "max_tokens": 32,
+		"messages": []any{map[string]any{"role": "user", "content": "say ok"}},
+	}, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("messages 状态码 = %d", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+
+	calls := h.mock.Calls()
+	if len(calls) != 2 {
+		t.Fatalf("上游调用次数 = %d", len(calls))
+	}
+	if !strings.HasSuffix(calls[0].Path, "/v1/responses") {
+		t.Fatalf("responses 落点 = %q", calls[0].Path)
+	}
+	if !strings.HasSuffix(calls[1].Path, "/v1/messages") {
+		t.Fatalf("messages 落点 = %q", calls[1].Path)
+	}
+
+	rows := h.rows()
+	protos := map[string]bool{}
+	for _, r := range rows {
+		protos[r["protocol"].(string)] = true
+	}
+	if !protos["responses"] || !protos["messages"] {
+		t.Fatalf("协议没记全: %+v", protos)
+	}
+	// Anthropic 口径: 总输入 = input + cache_read + cache_creation。
+	// 假上游回的 input_tokens=1000、cache_read=200，所以总量必须是 1200；
+	// 直接拿 input_tokens 当输入会算出 20% 的假命中率。
+	for _, r := range rows {
+		if r["protocol"] == "messages" {
+			if r["prompt_tokens"] != int64(1200) {
+				t.Fatalf("messages 的总输入 = %v, want 1200", r["prompt_tokens"])
+			}
+			if r["cached_tokens"] != int64(200) {
+				t.Fatalf("messages 的命中 = %v, want 200", r["cached_tokens"])
+			}
+		}
+	}
+}
+
+func TestCountTokensIsForwardedButNotRecorded(t *testing.T) {
+	h := setup(t, mockupstream.Config{})
+	resp := h.post("/v1/messages/count_tokens", map[string]any{
+		"model":      "claude-haiku-5-5",
+		"messages":   []any{map[string]any{"role": "user", "content": "x"}},
+		"session_id": "should-be-stripped",
+	}, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("状态码 = %d", resp.StatusCode)
+	}
+	body := readAll(t, resp.Body)
+	_ = resp.Body.Close()
+	if !strings.Contains(string(body), "input_tokens") {
+		t.Fatalf("应透明转发上游响应: %s", body)
+	}
+	if len(h.rows()) != 0 {
+		t.Fatalf("count_tokens 不该进指标库（否则面板全是 prompt=0 的行）: %d 行", len(h.rows()))
+	}
+	if calls := h.mock.Calls(); len(calls) != 1 || calls[0].Body["session_id"] != nil {
+		t.Fatalf("session_id 应该被摘掉再转发: %+v", calls[0].Body)
+	}
+}
+
+func TestSessionHeaderSentForOpenCodeProvider(t *testing.T) {
+	h := setup(t, mockupstream.Config{RequireKey: "oc_sk_main_1111"},
+		"--upstream-provider", "opencode")
+	resp := h.post("/v1/chat/completions", map[string]any{
+		"model":    "m",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}, map[string]string{"X-Conversation-ID": "conv-1"})
+	if resp.StatusCode != 200 {
+		t.Fatalf("状态码 = %d, %s", resp.StatusCode, readAll(t, resp.Body))
+	}
+	_ = resp.Body.Close()
+	calls := h.mock.Calls()
+	if calls[0].Session == "" {
+		t.Fatal("opencode 上游必须收到 x-opencode-session（它决定缓存命名空间）")
+	}
+	if !strings.HasPrefix(calls[0].Session, "ses_") {
+		t.Fatalf("会话头 = %q", calls[0].Session)
+	}
+	// 同一个 X-Conversation-ID 两轮必须得到同一个会话头
+	resp = h.post("/v1/chat/completions", map[string]any{
+		"model": "m",
+		"messages": []any{
+			map[string]any{"role": "user", "content": "hi"},
+			map[string]any{"role": "assistant", "content": "hello"},
+			map[string]any{"role": "user", "content": "again"},
+		},
+	}, map[string]string{"X-Conversation-ID": "conv-1"})
+	_ = resp.Body.Close()
+	calls = h.mock.Calls()
+	if calls[0].Session != calls[1].Session {
+		t.Fatalf("同一会话的 sid 漂移了: %q -> %q", calls[0].Session, calls[1].Session)
+	}
+}
+
+func TestAccessKeyGate(t *testing.T) {
+	h := setup(t, mockupstream.Config{}, "--access-key", "s3cret")
+	// 没带口令
+	resp := h.post("/v1/chat/completions", map[string]any{"model": "m", "messages": []any{}},
+		nil)
+	if resp.StatusCode != 401 {
+		t.Fatalf("无口令应 401, 得到 %d", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+
+	// 带对口令
+	resp = h.post("/v1/chat/completions", map[string]any{
+		"model":    "m",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}, map[string]string{"Authorization": "Bearer s3cret"})
+	if resp.StatusCode != 200 {
+		t.Fatalf("带口令应 200, 得到 %d", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+	// 客户端带来的口令绝不能出现在上游请求里：上游 key 只来自服务端池
+	if calls := h.mock.Calls(); calls[0].Auth != "Bearer oc_sk_main_1111" {
+		t.Fatalf("上游收到了客户端口令? %q", calls[0].Auth)
+	}
+	// 指标里存的是口令哈希，不是明文
+	rows := h.rows()
+	if len(rows) != 1 || !strings.HasPrefix(rows[0]["caller"].(string), "caller_") {
+		t.Fatalf("caller 应为哈希短码: %v", rows[0]["caller"])
+	}
+
+	// 页面与健康检查不受保护（否则浏览器没机会弹口令框）
+	for _, path := range []string{"/", "/health"} {
+		resp, err := http.Get(h.url(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s 不该要口令, 得到 %d", path, resp.StatusCode)
+		}
+	}
+	// /api 受保护
+	resp, err := http.Get(h.url("/api/summary?hours=1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 401 {
+		t.Fatalf("/api 应受保护, 得到 %d", resp.StatusCode)
+	}
+}
+
+func TestKeyRetryOnQuotaExhausted(t *testing.T) {
+	h := setup(t, mockupstream.Config{
+		FailKeys: map[string]*mockupstream.KeyFail{
+			"Bearer oc_sk_main_1111": {Status: 429, Times: 1},
+		},
+	})
+	resp := h.post("/v1/chat/completions", map[string]any{
+		"model":    "m",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("换 key 后应成功, 得到 %d: %s", resp.StatusCode, readAll(t, resp.Body))
+	}
+	_ = resp.Body.Close()
+
+	calls := h.mock.Calls()
+	if len(calls) != 2 {
+		t.Fatalf("应重试一次, 上游收到 %d 次", len(calls))
+	}
+	if calls[1].Auth != "Bearer oc_sk_backup_2222" {
+		t.Fatalf("重试应换第二个 key, 实际 %q", calls[1].Auth)
+	}
+	// 第一个 key 被标记为额度耗尽
+	first := h.keys.ByKid(keypool.Kid("oc_sk_main_1111"))
+	if first.State != keypool.StateExhausted {
+		t.Fatalf("429 带额度字样应判额度耗尽, 实际 %q", first.State)
+	}
+	// 记账归属应改成真正服务的那个 key
+	rows := h.rows()
+	if rows[0]["key_id"] != keypool.Kid("oc_sk_backup_2222") {
+		t.Fatalf("key 归属 = %v, 应为 backup", rows[0]["key_id"])
+	}
+	if rows[0]["status"] != int64(200) {
+		t.Fatalf("最终状态应记 200, 得到 %v", rows[0]["status"])
+	}
+}
+
+func TestUpstream4xxPassthrough(t *testing.T) {
+	h := setup(t, mockupstream.Config{Status: 400,
+		StatusBody: `{"error":{"type":"validation_error","message":"input/6/output: must be string"}}`})
+	resp := h.post("/v1/responses", map[string]any{"model": "m", "input": "x"}, nil)
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != 400 {
+		t.Fatalf("状态码 = %d", resp.StatusCode)
+	}
+	body := readAll(t, resp.Body)
+	// 上游错误体要原样回给客户端 —— 用户需要看到上游的原文才能改请求
+	if !strings.Contains(string(body), "input/6/output") {
+		t.Fatalf("错误体没原样透传: %s", body)
+	}
+	rows := h.rows()
+	if rows[0]["status"] != int64(400) {
+		t.Fatalf("应记 400, 得到 %v", rows[0]["status"])
+	}
+	if !strings.Contains(rows[0]["error"].(string), "input/6/output") {
+		t.Fatalf("错误信息应落库: %v", rows[0]["error"])
+	}
+	// 4xx 是请求问题，不该把 key 判死
+	if e := h.keys.ByKid(keypool.Kid("oc_sk_main_1111")); e.State != keypool.StateActive {
+		t.Fatalf("400 不该动 key 状态: %q", e.State)
+	}
+}
+
+func TestCircuitBreakerFastFails(t *testing.T) {
+	h := setup(t, mockupstream.Config{Status: 503}, "--breaker-threshold", "2",
+		"--breaker-open", "30")
+	body := map[string]any{"model": "m",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}}}
+	for i := 0; i < 2; i++ {
+		resp := h.post("/v1/chat/completions", body, nil)
+		_ = resp.Body.Close()
+		if resp.StatusCode != 503 {
+			t.Fatalf("第 %d 次状态码 = %d", i+1, resp.StatusCode)
+		}
+	}
+	before := len(h.mock.Calls())
+	resp := h.post("/v1/chat/completions", body, nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 503 {
+		t.Fatalf("熔断期间应 503, 得到 %d", resp.StatusCode)
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatal("熔断响应必须带 Retry-After，让守规矩的客户端自己退避")
+	}
+	if after := len(h.mock.Calls()); after != before {
+		t.Fatalf("熔断期间不该再打上游: %d -> %d", before, after)
+	}
+	// 面板上能看到熔断状态
+	stats := h.client.Stats(h.opts.Endpoints.Chat)
+	breaker := stats["breaker"].(map[string]any)
+	if breaker["state"] != "open" {
+		t.Fatalf("熔断器状态 = %v", breaker["state"])
+	}
+}
+
+func TestIdleTimeoutEndsStream(t *testing.T) {
+	// 每块间隔 900ms，流内 idle 预算 300ms —— 上游一个字都没吐就该判死，
+	// 而不是让下游干等。
+	h := setup(t, mockupstream.Config{ChunkDelay: 900 * time.Millisecond},
+		"--timeout-idle", "0.3", "--breaker-threshold", "0")
+	resp := h.post("/v1/chat/completions", map[string]any{
+		"model":    "m",
+		"stream":   true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}, nil)
+	// 客户端会先收到一部分，然后流被代理掐断
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+
+	// idle 超时可能发生在第一个 chunk 之前也可能之后，两种都记 504
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		rows := h.rows()
+		if len(rows) == 1 && rows[0]["status"] != nil {
+			if rows[0]["status"] != int64(504) {
+				t.Fatalf("状态应记 504, 得到 %v (%v)", rows[0]["status"], rows[0]["error"])
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("等待 504 落库超时")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestClientDisconnectRecords499(t *testing.T) {
+	h := setup(t, mockupstream.Config{ChunkDelay: 60 * time.Millisecond})
+	ctx, cancel := context.WithCancel(context.Background())
+	raw := `{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	req, err := http.NewRequestWithContext(ctx, "POST", h.url("/v1/chat/completions"),
+		strings.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 读到第一块就断开
+	buf := make([]byte, 16)
+	_, _ = resp.Body.Read(buf)
+	cancel()
+	_ = resp.Body.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		rows := h.rows()
+		if len(rows) == 1 && rows[0]["status"] != nil {
+			if rows[0]["status"] != int64(499) {
+				t.Fatalf("客户端断开应记 499（不能算成功，否则污染成功率与费用）: %v %v",
+					rows[0]["status"], rows[0]["error"])
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("等待 499 落库超时")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestModelsEndpointFallsBackToCache(t *testing.T) {
+	h := setup(t, mockupstream.Config{}, "--breaker-threshold", "1")
+	// 先成功同步一次，把目录写进库
+	resp, err := http.Get(h.url("/v1/models"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := readAll(t, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "deepseek-v4.1-flash") {
+		t.Fatalf("首次拉目录失败: %d %s", resp.StatusCode, body)
+	}
+	if len(h.store.Models()) == 0 {
+		t.Fatal("目录应已落库")
+	}
+
+	// 上游挂了之后仍然要能列出模型（列模型不花钱，没必要连列表都拿不到）
+	h.mock.SetStatus(503)
+	resp, err = http.Get(h.url("/v1/models"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = readAll(t, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("上游不可用时应回本地缓存, 得到 %d", resp.StatusCode)
+	}
+	if !strings.Contains(string(body), "deepseek-v4.1-flash") {
+		t.Fatalf("缓存目录没回: %s", body)
+	}
+}
+
+func TestKeyPanelToggle(t *testing.T) {
+	h := setup(t, mockupstream.Config{})
+	kid := keypool.Kid("oc_sk_main_1111")
+	payload, _ := json.Marshal(map[string]any{"kid": kid, "action": "disable"})
+	req, _ := http.NewRequest("POST", h.url("/api/keys"), bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("停用 key 状态码 = %d", resp.StatusCode)
+	}
+	if e := h.keys.ByKid(kid); e.State != keypool.StateDisabled {
+		t.Fatalf("key 没被停用: %q", e.State)
+	}
+	// 非 JSON 的 Content-Type 必须被挡住：那是伪造简单请求绕 CORS 的唯一途径
+	req, _ = http.NewRequest("POST", h.url("/api/keys"),
+		bytes.NewReader([]byte(`{"kid":"x","action":"disable"}`)))
+	req.Header.Set("Content-Type", "text/plain")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 415 {
+		t.Fatalf("text/plain 应被 415 挡住, 得到 %d", resp.StatusCode)
+	}
+}
+
+func TestDashboardAndHealth(t *testing.T) {
+	h := setup(t, mockupstream.Config{})
+	resp, err := http.Get(h.url("/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := readAll(t, resp.Body)
+	_ = resp.Body.Close()
+	if !strings.Contains(string(page), "转发面板") {
+		t.Fatal("面板页没返回")
+	}
+
+	resp, err = http.Get(h.url("/health"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var health map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if health["ok"] != true {
+		t.Fatal("/health 应回 ok=true")
+	}
+	// 端口探查靠这两个字段认"自己人"
+	if _, ok := health["pool"]; !ok {
+		t.Fatal("/health 必须带 pool（端口冲突时用来识别是不是本程序的实例）")
+	}
+	inst, ok := health["instance"].(map[string]any)
+	if !ok || inst["dir"] == "" {
+		t.Fatalf("/health 必须带实例身份（多实例时用来区分是谁）: %+v", health["instance"])
+	}
+}
+
+func TestRequestsPaginationHeader(t *testing.T) {
+	h := setup(t, mockupstream.Config{})
+	for i := 0; i < 5; i++ {
+		resp := h.post("/v1/chat/completions", map[string]any{
+			"model":    "m",
+			"messages": []any{map[string]any{"role": "user", "content": fmt.Sprintf("第 %d 条", i)}},
+		}, nil)
+		_ = resp.Body.Close()
+	}
+	resp, err := http.Get(h.url("/api/requests?limit=2&offset=0&hours=24"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if got := resp.Header.Get("X-Total-Count"); got != "5" {
+		t.Fatalf("X-Total-Count = %q, want 5（面板分页靠它）", got)
+	}
+	var rows []map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("每页条数 = %d", len(rows))
+	}
+}
+
+func TestStreamParsingSurvivesSplitChunks(t *testing.T) {
+	// 上游把一行 SSE 拆成两个 TCP 包时，首字探测必须仍能认出来（探针按行缓存）。
+	h := setup(t, mockupstream.Config{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	raw := `{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	req, _ := http.NewRequestWithContext(ctx, "POST", h.url("/v1/chat/completions"),
+		strings.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	sc := bufio.NewScanner(resp.Body)
+	dataLines := 0
+	for sc.Scan() {
+		if strings.HasPrefix(sc.Text(), "data:") {
+			dataLines++
+		}
+	}
+	if dataLines < 4 {
+		t.Fatalf("SSE 行数 = %d", dataLines)
+	}
+}

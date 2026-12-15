@@ -134,8 +134,8 @@ sid = "ses_" + sha256("conv:" + X-Conversation-ID)[:32]
 ## 7. 怎么自己复现
 
 ```bash
-python scripts/ci_responses_protocol.py    # 路径/透传/用量/首字/投影
-python scripts/ci_messages_protocol.py     # 同上 + count_tokens + 缓存求和
+go test -run "Protocol" ./internal/server  # 路径/透传/用量/首字/投影
+                                          # 以及 count_tokens 与缓存求和
 ```
 
 缓存归属那几张表需要真实上游，用 `.env` 里的 key 直接打代理即可：把同一份 body 发

@@ -7,241 +7,95 @@ on:
   workflow_dispatch:
 
 jobs:
-  check:
-    name: ${{ matrix.os }} / py${{ matrix.python }}
+  test:
+    name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      # No macOS leg: hosted macOS runners are billed at 10x and the queue
-      # regularly fails to allocate one, so the job sits pending and then
-      # gets cancelled — a red X that says nothing about the code. Nothing
-      # here is platform-specific enough to justify that; the shell scripts
-      # are still syntax-checked, and the Windows/Linux legs cover the
-      # encoding and path differences that actually break.
-      #
-      # Explicit list rather than a cross-product: ubuntu-latest (26.04 and
-      # newer) no longer ships Python 3.8, so the 3.8 leg is pinned to
-      # ubuntu-22.04. Windows still has 3.8 in the tool cache.
+      # 没有 macOS 测试腿: 托管 macOS 按 10 倍计费, 而且队列经常分配不到机器,
+      # 任务一直 pending 最后被 cancelled —— 得到一个和代码毫无关系的红叉。
+      # macOS 的代码路径由下面的交叉编译覆盖: 平台特有的代码写错了文件,
+      # 编译就会失败。
       matrix:
-        include:
-          - { os: ubuntu-latest, python: "3.12" }
-          - { os: ubuntu-22.04, python: "3.8" }
-          - { os: ubuntu-22.04, python: "3.12" }
-          - { os: windows-latest, python: "3.12" }
-          - { os: windows-latest, python: "3.8" }
+        os: [ubuntu-latest, windows-latest]
 
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-go@v5
         with:
-          python-version: ${{ matrix.python }}
+          go-version: stable
+          cache: true
 
-      - name: Syntax check all scripts
+      - name: gofmt
         shell: bash
         run: |
-          python -m py_compile proxy.py analyze_cache.py bench.py \
-            bench_live.py mock_upstream.py mock_cache_upstream.py
-          python -m py_compile scripts/ci_stdlib_only.py \
-            scripts/ci_e2e_cache.py scripts/ci_gbk_stdout.py \
-            scripts/ci_access_key.py scripts/ci_autostart.py \
-            scripts/ci_logging.py scripts/ci_dotenv.py scripts/autostart.py \
-            scripts/ci_port_busy.py scripts/ci_money_format.py \
-            scripts/ci_cache_diag.py scripts/ci_key_pool.py \
-            scripts/ci_speed_metric.py scripts/ci_responses_protocol.py \
-            scripts/ci_messages_protocol.py scripts/ci_idle_restart.py \
-            scripts/ci_upstream_proxy.py scripts/ci_upstream_resilience.py \
-            scripts/ci_pagination.py
+          # gofmt -l 列出所有需要重新格式化的文件。输出必须为空 ——
+          # 格式在这里统一, 而不是靠每个提交者的编辑器设置。
+          out="$(gofmt -l .)"
+          if [ -n "$out" ]; then
+            echo "以下文件需要 gofmt:"
+            echo "$out"
+            exit 1
+          fi
 
-      # The Python 3.8 leg of the matrix is real, not decorative: PEP 585
-      # annotations like `dict[str, int]` raise TypeError at definition time
-      # on 3.8, so a missing `from __future__ import annotations` breaks
-      # import on that interpreter only. This step makes that failure local.
-      - name: PEP 585 annotations must be deferred
-        shell: bash
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        run: go test ./...
+
+      - name: go test -race
+        if: runner.os == 'Linux'
+        # 只跑 internal/*: 端到端测试会构建二进制并以子进程运行, 进程外的东西
+        # race 探测器看不到。Windows 上 -race 需要额外的 C 工具链, 跳过。
+        run: go test -race ./internal/...
+
+  cross-build:
+    name: cross-compile ${{ matrix.goos }}/${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: windows, goarch: amd64 }
+          - { goos: windows, goarch: arm64 }
+          - { goos: linux, goarch: amd64 }
+          - { goos: linux, goarch: arm64 }
+          - { goos: darwin, goarch: amd64 }
+          - { goos: darwin, goarch: arm64 }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: true
+
+      - name: Build
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        # -trimpath: 不在二进制里留下构建机的绝对路径
+        # -s -w:     去掉符号表与调试信息, 体积大约减半
+        run: go build -trimpath -ldflags "-s -w" -o /tmp/ogp ./cmd/opencode-go-proxy
+
+      - name: Smoke test the binary
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        # 交叉编译能过不代表能跑: 这里真的执行一次, 确认它至少能打印版本、
+        # 能启动并响应 /health。
         run: |
-          python - <<'PY'
-          import ast, pathlib
-          GENERIC = {"tuple", "list", "dict", "set", "frozenset", "type"}
-          files = ["proxy.py", "analyze_cache.py", "bench.py",
-                   "bench_live.py", "mock_upstream.py",
-                   "mock_cache_upstream.py"]
-          bad = []
-          for f in files:
-              tree = ast.parse(pathlib.Path(f).read_text(encoding="utf-8"))
-              future_ok = any(
-                  isinstance(n, ast.ImportFrom) and n.module == "__future__"
-                  and any(a.name == "annotations" for a in n.names)
-                  for n in tree.body)
-              for node in ast.walk(tree):
-                  anns = []
-                  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                      if node.returns:
-                          anns.append(node.returns)
-                      anns += [a.annotation for a in node.args.args
-                               if a.annotation]
-                  elif isinstance(node, ast.AnnAssign) and node.annotation:
-                      anns.append(node.annotation)
-                  for a in anns:
-                      if isinstance(a, ast.Subscript) \
-                              and isinstance(a.value, ast.Name) \
-                              and a.value.id in GENERIC and not future_ok:
-                          bad.append("%s:%d" % (f, node.lineno))
-          if bad:
-              print("generic annotations without 'from __future__ import "
-                    "annotations' would break on Python 3.8:")
-              for b in bad:
-                  print("  " + b)
-              raise SystemExit(1)
-          print("OK: annotations deferred")
-          PY
-
-      - name: Verify zero third-party dependencies
-        shell: bash
-        run: python scripts/ci_stdlib_only.py
-
-      # Kept as a single step: GitHub tears down the process group when a
-      # step ends, so a server started with `&` in one step is dead by the
-      # next. The script starts both processes, asserts, and cleans up.
-      - name: End-to-end cache reuse against mock upstream
-        shell: bash
-        run: python scripts/ci_e2e_cache.py
-
-      # POST /v1/responses exists because some models upstream are implemented
-      # on the Responses protocol, and their chat/completions path mangles tool
-      # results (`input/N/output` validation errors). Forwarding only works if
-      # the request really lands on the sibling /responses path — so the mock
-      # here 404s anything else instead of accepting it quietly.
-      - name: Responses protocol endpoint
-        shell: bash
-        run: python scripts/ci_responses_protocol.py
-
-      # Same shape as the responses endpoint, but with a different trap: the
-      # path swaps the *provider segment* too (openai -> anthropic), and
-      # Anthropic's input_tokens excludes cache hits, so prompt accounting has
-      # to add cache_read + cache_creation back. Both failures are silent, so
-      # both are asserted.
-      - name: Messages protocol endpoint
-        shell: bash
-        run: python scripts/ci_messages_protocol.py
-
-      - name: Downstream access-key gating
-        shell: bash
-        run: python scripts/ci_access_key.py
-
-      # Multi-key pool: serial order, session-sticky balancing, eviction by
-      # upstream verdict (402/429/401 vs 5xx), persistence across restarts,
-      # and per-key filtering. The eviction paths only trigger on rare
-      # upstream states, so they are far more likely to be changed wrongly
-      # than to be caught by hand.
-      - name: Upstream key pool
-        shell: bash
-        run: python scripts/ci_key_pool.py
-
-      # Log level split, rotation caps, and line atomicity under concurrency.
-      # A rotation bug only shows up after days of uptime, which is exactly
-      # when it cannot be reproduced by hand — so it gets a test here.
-      - name: Log levels and rotation
-        shell: bash
-        run: python scripts/ci_logging.py
-
-      # Starting twice on the same port used to silently work on Windows
-      # (SO_REUSEADDR lets both bind) and the only symptom was a dashboard
-      # that intermittently failed to load. Now the second start must exit 1
-      # and name the process holding the port.
-      - name: Port conflict is reported, not silent
-        shell: bash
-        run: python scripts/ci_port_busy.py
-
-      # Costs are printed in the dashboard, and tiny ones (1e-5) used to come
-      # out as "1.3e-5". Fixed-point only, 5 decimals max, but never rounded
-      # down to 0 -- showing a paid request as free is worse than ugly.
-      - name: Cost formatting
-        shell: bash
-        run: python scripts/ci_money_format.py
-
-      # The cache diagnostic decides whether a MISS is real. Two ways it lied
-      # in production, both covered here:
-      #
-      #   1. Treating any shared prefix as "the same conversation". Message 0
-      #      is always the same system prompt, so two unrelated requests share
-      #      at least one message -- a brand-new session got reported as
-      #      "prefix broken" and inherited some other session's cached count,
-      #      producing fake drops like (107264 -> 13056).
-      #   2. Recording a throughput from a near-zero generation time. When the
-      #      upstream flushes the whole response in one packet, first token and
-      #      last token land on the same timestamp, gen_ms ends up at 0.4ms,
-      #      and 141 tokens become 141000 t/s -- a number that looks plausible
-      #      enough to survive eyeballing and inflates the average 4x.
-      #
-      # A false alarm here is worse than no alarm: it sends people chasing a
-      # client bug that did not happen.
-      - name: Cache diagnostic must not cry wolf
-        shell: bash
-        run: python scripts/ci_cache_diag.py
-
-      # A restart used to reset the in-memory baseline, so the first turn
-      # afterwards was labelled "first turn (no reusable prefix, miss is
-      # normal)" no matter how deep the conversation was. Real case: turn 485
-      # of a 256k conversation, idle 45 minutes, 0.7% cached, 41x a normal
-      # turn -- the cache had simply expired upstream, and both the label and
-      # the "前缀匹配 0 条" next to it pointed at the wrong thing.
-      #
-      # This starts the proxy twice against the same database and asserts that
-      # (a) match_len is recovered from the persisted digest rather than
-      # reported as 0, and (b) the turn is tagged `idle` with its idle
-      # minutes, in the log, the database and the CSV export.
-      - name: Restart + idle reads as idle expiry, not a first turn
-        shell: bash
-        run: python scripts/ci_idle_restart.py
-
-      # The panel prints one "速度 t/s" per row, and for a while that meant
-      # decode-only: output / (total - first token). On a workload where the
-      # first token takes 48% of the wall clock (measured: 5967ms of 12493ms)
-      # that number reads about twice as fast as what the user actually waits
-      # for. Two named metrics now, and the row sets behind both must match --
-      # the old numerator took every output token while the denominator only
-      # counted rows that had a generation time, so requests with tokens but
-      # no measurable time silently inflated the average.
-      - name: Throughput metrics keep their definitions
-        shell: bash
-        run: python scripts/ci_speed_metric.py
-
-      # Generates (but does not register) the systemd unit / launchd plist /
-      # Windows launcher, so a quoting or XML bug fails here rather than on a
-      # user's first `autostart.py install`.
-      - name: Autostart definitions
-        shell: bash
-        run: python scripts/ci_autostart.py
-
-      # Autostart runs proxy.py directly, never through start.sh. If the .env
-      # loading lived only in the shell scripts, the service would boot
-      # healthy and then 401 every request — so this asserts the loader is
-      # inside the program.
-      - name: .env loading is self-contained
-        shell: bash
-        run: python scripts/ci_dotenv.py
-
-      - name: Upstream provider and network proxy
-        shell: bash
-        run: python scripts/ci_upstream_proxy.py
-
-      - name: Upstream timeouts, keepalive, breaker, metrics
-        shell: bash
-        run: python scripts/ci_upstream_resilience.py
-
-      - name: Request list pagination and time filter
-        shell: bash
-        run: python scripts/ci_pagination.py
-
-      - name: Unicode output on GBK console
-        if: runner.os == 'Windows'
-        shell: bash
-        run: PYTHONIOENCODING=gbk python scripts/ci_gbk_stdout.py
-
-      - name: Shell script syntax
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          bash -n scripts/start.sh
-          echo "OK: start.sh parses"
+          set -eu
+          /tmp/ogp version
+          /tmp/ogp mock --addr 127.0.0.1:45999 &
+          sleep 0.5
+          mkdir -p /tmp/inst
+          UPSTREAM_BASE_URL=http://127.0.0.1:45999/v1 UPSTREAM_PROVIDER=generic \
+            UPSTREAM_API_KEY=dummy /tmp/ogp --dir /tmp/inst --port 45104 &
+          sleep 1
+          curl -sf http://127.0.0.1:45104/health | tee /dev/stderr | grep -q '"ok":true'
+          curl -sf -X POST http://127.0.0.1:45104/v1/chat/completions \
+            -H 'Content-Type: application/json' \
+            -d '{"model":"m","messages":[{"role":"user","content":"hi"}]}' \
+            | grep -q 'hello from mock'

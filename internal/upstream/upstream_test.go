@@ -1,0 +1,468 @@
+package upstream
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Jayvinz/opencode-go-proxy/internal/config"
+)
+
+func newTestClient(p config.ProxyConfig, open time.Duration) *Client {
+	return New(Config{
+		Proxy: p, ConnectTimeout: 3 * time.Second, TTFTimeout: 3 * time.Second,
+		IdleTimeout: 2 * time.Second, PoolIdle: 30 * time.Second,
+		MaxIdlePerHost: 8, KeepAlive: true, BreakerThreshold: 2,
+		BreakerOpen: open,
+	})
+}
+
+// startEchoBackend 起一个只会回 "pong" 的 HTTP 服务，用来验证"请求真的穿过了
+// 代理隧道"。
+func startEchoBackend(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "pong")
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// startSocks5 起一个最小 SOCKS5 服务端：只实现 no-auth 与 user/pass 两种认证、
+// CONNECT 一种命令，成功后把两条 TCP 流对接。
+func startSocks5(t *testing.T, user, pass string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go handleSocks(conn, user, pass)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func handleSocks(conn net.Conn, user, pass string) {
+	defer func() { _ = conn.Close() }()
+	head := make([]byte, 2)
+	if _, err := io.ReadFull(conn, head); err != nil {
+		return
+	}
+	if head[0] != 0x05 {
+		return
+	}
+	methods := make([]byte, int(head[1]))
+	if _, err := io.ReadFull(conn, methods); err != nil {
+		return
+	}
+	useAuth := false
+	for _, m := range methods {
+		if m == 0x02 {
+			useAuth = true
+		}
+	}
+	if user == "" && !useAuth {
+		_, _ = conn.Write([]byte{0x05, 0x00})
+	} else if user != "" && useAuth {
+		_, _ = conn.Write([]byte{0x05, 0x02})
+		// user/pass 子协商
+		if _, err := io.ReadFull(conn, head); err != nil {
+			return
+		}
+		ulen := int(head[1])
+		ubuf := make([]byte, ulen)
+		if _, err := io.ReadFull(conn, ubuf); err != nil {
+			return
+		}
+		plenBuf := make([]byte, 1)
+		if _, err := io.ReadFull(conn, plenBuf); err != nil {
+			return
+		}
+		pbuf := make([]byte, int(plenBuf[0]))
+		if _, err := io.ReadFull(conn, pbuf); err != nil {
+			return
+		}
+		if string(ubuf) != user || string(pbuf) != pass {
+			_, _ = conn.Write([]byte{0x01, 0x01})
+			return
+		}
+		_, _ = conn.Write([]byte{0x01, 0x00})
+	} else {
+		_, _ = conn.Write([]byte{0x05, 0xFF})
+		return
+	}
+
+	req := make([]byte, 4)
+	if _, err := io.ReadFull(conn, req); err != nil {
+		return
+	}
+	var host string
+	switch req[3] {
+	case 0x01:
+		buf := make([]byte, 4)
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			return
+		}
+		host = net.IP(buf).String()
+	case 0x03:
+		n := make([]byte, 1)
+		if _, err := io.ReadFull(conn, n); err != nil {
+			return
+		}
+		buf := make([]byte, int(n[0]))
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			return
+		}
+		host = string(buf)
+	case 0x04:
+		buf := make([]byte, 16)
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			return
+		}
+		host = net.IP(buf).String()
+	default:
+		return
+	}
+	portBuf := make([]byte, 2)
+	if _, err := io.ReadFull(conn, portBuf); err != nil {
+		return
+	}
+	port := binary.BigEndian.Uint16(portBuf)
+
+	dst, err := net.Dial("tcp", net.JoinHostPort(host, fmt.Sprint(port)))
+	if err != nil {
+		_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	defer func() { _ = dst.Close() }()
+	_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+	var once sync.Once
+	pipe := func(a, b net.Conn) {
+		_, _ = io.Copy(a, b)
+		once.Do(func() { _ = a.Close(); _ = b.Close() })
+	}
+	go pipe(conn, dst)
+	pipe(dst, conn)
+}
+
+// startConnectProxy 起一个最小 HTTP CONNECT 代理。
+func startConnectProxy(t *testing.T, wantAuth string, failWith string) (string, *int32Counter) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	authSeen := &int32Counter{}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				br := bufio.NewReader(c)
+				line, err := br.ReadString('\n')
+				if err != nil {
+					return
+				}
+				var target string
+				if _, err := fmt.Sscanf(line, "CONNECT %s", &target); err != nil {
+					return
+				}
+				if failWith != "" {
+					_, _ = fmt.Fprintf(c, "HTTP/1.1 %s\r\n\r\n", failWith)
+					return
+				}
+				// 读掉剩余头，检查 Proxy-Authorization
+				for {
+					h, err := br.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if strings.TrimSpace(h) == "" {
+						break
+					}
+					if strings.HasPrefix(strings.ToLower(h), "proxy-authorization:") {
+						authSeen.set(1)
+					}
+				}
+				if wantAuth != "" && authSeen.get() == 0 {
+					_, _ = fmt.Fprint(c, "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+					return
+				}
+				dst, err := net.Dial("tcp", target)
+				if err != nil {
+					_, _ = fmt.Fprint(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+					return
+				}
+				defer func() { _ = dst.Close() }()
+				_, _ = fmt.Fprint(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				go func() { _, _ = io.Copy(dst, br) }()
+				_, _ = io.Copy(c, dst)
+			}(conn)
+		}
+	}()
+	return ln.Addr().String(), authSeen
+}
+
+type int32Counter struct {
+	mu sync.Mutex
+	v  int
+}
+
+func (c *int32Counter) set(v int) { c.mu.Lock(); c.v = v; c.mu.Unlock() }
+func (c *int32Counter) get() int  { c.mu.Lock(); defer c.mu.Unlock(); return c.v }
+
+func TestDirectRequest(t *testing.T) {
+	backend := startEchoBackend(t)
+	c := newTestClient(config.ProxyConfig{}, time.Second)
+	defer c.Close()
+	resp, err := c.Do(context.Background(), "GET", backend.URL, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := c.ReadAll(resp.Body, time.Second)
+	if string(body) != "pong" {
+		t.Fatalf("body = %q", body)
+	}
+}
+
+func TestSOCKS5Tunnel(t *testing.T) {
+	backend := startEchoBackend(t)
+	addr := startSocks5(t, "", "")
+	host, port, _ := net.SplitHostPort(addr)
+	var p int
+	_, _ = fmt.Sscanf(port, "%d", &p)
+
+	c := newTestClient(config.ProxyConfig{Scheme: "socks5", Host: host,
+		Port: p, IsSOCKS: true, Enabled: true}, time.Second)
+	defer c.Close()
+	resp, err := c.Do(context.Background(), "GET", backend.URL, nil, nil)
+	if err != nil {
+		t.Fatalf("SOCKS5 隧道失败: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := c.ReadAll(resp.Body, time.Second)
+	if string(body) != "pong" {
+		t.Fatalf("body = %q", body)
+	}
+}
+
+func TestSOCKS5WithAuth(t *testing.T) {
+	backend := startEchoBackend(t)
+	addr := startSocks5(t, "user", "p@ss")
+	host, port, _ := net.SplitHostPort(addr)
+	var p int
+	_, _ = fmt.Sscanf(port, "%d", &p)
+
+	c := newTestClient(config.ProxyConfig{Scheme: "socks5", Host: host, Port: p,
+		User: "user", Password: "p@ss", IsSOCKS: true, Enabled: true}, time.Second)
+	defer c.Close()
+	resp, err := c.Do(context.Background(), "GET", backend.URL, nil, nil)
+	if err != nil {
+		t.Fatalf("带认证的 SOCKS5 失败: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := c.ReadAll(resp.Body, time.Second)
+	if string(body) != "pong" {
+		t.Fatalf("body = %q", body)
+	}
+}
+
+func TestSOCKS5WrongPasswordFails(t *testing.T) {
+	backend := startEchoBackend(t)
+	addr := startSocks5(t, "user", "right")
+	host, port, _ := net.SplitHostPort(addr)
+	var p int
+	_, _ = fmt.Sscanf(port, "%d", &p)
+	c := newTestClient(config.ProxyConfig{Scheme: "socks5", Host: host, Port: p,
+		User: "user", Password: "wrong", IsSOCKS: true, Enabled: true}, time.Second)
+	defer c.Close()
+	if _, err := c.Do(context.Background(), "GET", backend.URL, nil, nil); err == nil {
+		t.Fatal("密码错时应当失败")
+	}
+}
+
+func TestHTTPConnectTunnel(t *testing.T) {
+	backend := startEchoBackend(t)
+	addr, authSeen := startConnectProxy(t, "basic", "")
+	host, port, _ := net.SplitHostPort(addr)
+	var p int
+	_, _ = fmt.Sscanf(port, "%d", &p)
+
+	c := newTestClient(config.ProxyConfig{Scheme: "http", Host: host, Port: p,
+		User: "u", Password: "p", Enabled: true}, time.Second)
+	defer c.Close()
+	resp, err := c.Do(context.Background(), "GET", backend.URL, nil, nil)
+	if err != nil {
+		t.Fatalf("HTTP CONNECT 隧道失败: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := c.ReadAll(resp.Body, time.Second)
+	if string(body) != "pong" {
+		t.Fatalf("body = %q", body)
+	}
+	if authSeen.get() == 0 {
+		t.Fatal("带凭据的 HTTP 代理必须收到 Proxy-Authorization")
+	}
+}
+
+func TestHTTPConnectFailureSurfaces(t *testing.T) {
+	backend := startEchoBackend(t)
+	addr, _ := startConnectProxy(t, "", "502 Bad Gateway")
+	host, port, _ := net.SplitHostPort(addr)
+	var p int
+	_, _ = fmt.Sscanf(port, "%d", &p)
+	c := newTestClient(config.ProxyConfig{Scheme: "http", Host: host, Port: p,
+		Enabled: true}, time.Second)
+	defer c.Close()
+	_, err := c.Do(context.Background(), "GET", backend.URL, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "CONNECT") {
+		t.Fatalf("代理拒绝时应报 CONNECT 失败, 得到 %v", err)
+	}
+}
+
+func TestDisabledProxyGoesDirect(t *testing.T) {
+	backend := startEchoBackend(t)
+	// 地址填了但 Enabled=false：必须直连，不能去连一个不存在的代理
+	c := newTestClient(config.ProxyConfig{Host: "127.0.0.1", Port: 1,
+		Enabled: false}, time.Second)
+	defer c.Close()
+	resp, err := c.Do(context.Background(), "GET", backend.URL, nil, nil)
+	if err != nil {
+		t.Fatalf("禁用代理后应直连: %v", err)
+	}
+	_ = resp.Body.Close()
+}
+
+func TestStreamIdleTimeout(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer func() { _ = pr.Close() }()
+	go func() {
+		_, _ = pw.Write([]byte("data: a\n\n"))
+		time.Sleep(300 * time.Millisecond)
+		_, _ = pw.Write([]byte("data: b\n\n"))
+	}()
+	c := newTestClient(config.ProxyConfig{}, time.Second)
+	var got []string
+	err := c.Stream(pr, 80*time.Millisecond, func(chunk []byte) error {
+		got = append(got, string(chunk))
+		return nil
+	})
+	if err != ErrIdle {
+		t.Fatalf("应返回 ErrIdle, 得到 %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("超时前应已收到第一块, 得到 %d 块", len(got))
+	}
+}
+
+func TestStreamForwardsAllChunks(t *testing.T) {
+	pr, pw := io.Pipe()
+	go func() {
+		for i := 0; i < 3; i++ {
+			_, _ = pw.Write([]byte(fmt.Sprintf("chunk%d", i)))
+			time.Sleep(10 * time.Millisecond)
+		}
+		_ = pw.Close()
+	}()
+	c := newTestClient(config.ProxyConfig{}, time.Second)
+	var sb strings.Builder
+	if err := c.Stream(pr, time.Second, func(chunk []byte) error {
+		sb.Write(chunk)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if sb.String() != "chunk0chunk1chunk2" {
+		t.Fatalf("拼起来 = %q", sb.String())
+	}
+}
+
+func TestBreakerLifecycle(t *testing.T) {
+	b := NewBreaker(2, 100*time.Millisecond)
+	if ok, _ := b.Allow(); !ok {
+		t.Fatal("closed 状态应放行")
+	}
+	b.RecordFailure()
+	if ok, _ := b.Allow(); !ok {
+		t.Fatal("未达阈值仍应放行")
+	}
+	b.RecordFailure()
+	ok, wait := b.Allow()
+	if ok {
+		t.Fatal("达到阈值应熔断")
+	}
+	if wait <= 0 {
+		t.Fatalf("熔断时应给出剩余冷却时间, 得到 %v", wait)
+	}
+	// 冷却到期 -> 半开，只放一个探测
+	time.Sleep(120 * time.Millisecond)
+	if ok, _ := b.Allow(); !ok {
+		t.Fatal("冷却到期应放行一个探测请求")
+	}
+	if ok, _ := b.Allow(); ok {
+		t.Fatal("探测在飞时其余请求应继续快速失败")
+	}
+	b.RecordSuccess()
+	if st := b.State(); st["state"] != "closed" {
+		t.Fatalf("探测成功后应关闭熔断: %v", st)
+	}
+	if ok, _ := b.Allow(); !ok {
+		t.Fatal("恢复后应放行")
+	}
+}
+
+func TestBreakerDisabled(t *testing.T) {
+	b := NewBreaker(0, time.Second)
+	for i := 0; i < 10; i++ {
+		b.RecordFailure()
+	}
+	if ok, _ := b.Allow(); !ok {
+		t.Fatal("threshold=0 表示显式关闭熔断，不该拦")
+	}
+}
+
+func TestMetricsSnapshot(t *testing.T) {
+	backend := startEchoBackend(t)
+	c := newTestClient(config.ProxyConfig{}, time.Second)
+	defer c.Close()
+	for i := 0; i < 3; i++ {
+		resp, err := c.Do(context.Background(), "GET", backend.URL, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = c.ReadAll(resp.Body, time.Second)
+		_ = resp.Body.Close()
+	}
+	st := c.Stats(backend.URL)
+	if st["requests"].(int64) != 3 {
+		t.Fatalf("requests = %v", st["requests"])
+	}
+	// 后两次应当复用连接（连接池生效的直接证据）
+	if st["reused"].(int64) < 1 {
+		t.Fatalf("连接没有被复用: %v", st)
+	}
+	if _, ok := st["breaker"]; !ok {
+		t.Fatal("stats 里必须带熔断状态（面板顶部要显示）")
+	}
+}

@@ -1,0 +1,615 @@
+// Package upstream 是打给上游的那一层网络：代理、分阶段超时、熔断、连接复用。
+//
+// 与 Python 版最大的结构差异：连接复用交给 net/http 的 Transport，而不是自己
+// 维护空闲连接列表。Transport 已经按 host:port 分池、按 IdleConnTimeout 回收、
+// 在拿到已被对端关闭的复用连接时**安全重试**（它只在请求体一个字节都没写出去
+// 的情况下重试，所以不会造成二次计费）。手写这套逻辑只会更差。
+package upstream
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptrace"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Jayvinz/opencode-go-proxy/internal/config"
+)
+
+// ErrIdle 表示流式读取时超过 IdleTimeout 没有新数据。
+var ErrIdle = errors.New("upstream stream idle timeout")
+
+// TimeoutError 带上是在哪一段超时的：connect / ttft / idle / body。
+type TimeoutError struct {
+	Kind string
+	Err  error
+}
+
+func (e *TimeoutError) Error() string {
+	if e.Err != nil {
+		return fmt.Sprintf("upstream %s timeout: %v", e.Kind, e.Err)
+	}
+	return "upstream " + e.Kind + " timeout"
+}
+
+func (e *TimeoutError) Unwrap() error { return e.Err }
+
+// IsTimeout 判断一个错误是不是超时类（映射到 504 而不是 502）。
+func IsTimeout(err error) (string, bool) {
+	var te *TimeoutError
+	if errors.As(err, &te) {
+		return te.Kind, true
+	}
+	if errors.Is(err, ErrIdle) {
+		return "idle", true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "ttft", true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return "ttft", true
+	}
+	return "", false
+}
+
+// Config 是上游连接的全部参数。
+type Config struct {
+	Proxy            config.ProxyConfig
+	ConnectTimeout   time.Duration
+	TTFTimeout       time.Duration
+	IdleTimeout      time.Duration
+	PoolIdle         time.Duration
+	MaxIdlePerHost   int
+	KeepAlive        bool
+	BreakerThreshold int
+	BreakerOpen      time.Duration
+}
+
+// Response 是一次上游响应的元信息 + 可读 body。
+type Response struct {
+	Status int
+	Header http.Header
+	Body   io.ReadCloser
+	Reused bool
+	AcqMs  float64
+	HdrMs  float64
+}
+
+// Metrics 是给面板看的池指标。
+type Metrics struct {
+	Requests atomic.Int64
+	Reused   atomic.Int64
+	Created  atomic.Int64
+	Failures atomic.Int64
+	Retries  atomic.Int64
+
+	TimeoutConnect atomic.Int64
+	TimeoutTTFT    atomic.Int64
+	TimeoutIdle    atomic.Int64
+	TimeoutBody    atomic.Int64
+}
+
+func (m *Metrics) NoteTimeout(kind string) {
+	switch kind {
+	case "connect":
+		m.TimeoutConnect.Add(1)
+	case "ttft":
+		m.TimeoutTTFT.Add(1)
+	case "idle":
+		m.TimeoutIdle.Add(1)
+	default:
+		m.TimeoutBody.Add(1)
+	}
+}
+
+// Breaker 是按上游主机计的熔断器（closed / open / half_open）。
+//
+// 为什么按主机而不是全局：三个协议端点常落在同一台网关上，它挂了就该整体快速
+// 失败；但用户可能把 messages 指到另一台机器，一台坏不该连累另一台。
+// 只把"上游整体不可用"的信号算作失败。401/402/403/429 是 key 或请求本身的
+// 问题，交给 key 池淘汰 —— 一个号被限流不代表整台上游挂了。
+type Breaker struct {
+	disabled  bool
+	threshold int
+	openFor   time.Duration
+
+	mu        sync.Mutex
+	fails     int
+	state     string // closed | open | half_open
+	openUntil time.Time
+	probing   bool
+	Opened    int64
+}
+
+// NewBreaker 造一个熔断器。threshold <= 0 表示显式关闭。
+func NewBreaker(threshold int, openFor time.Duration) *Breaker {
+	b := &Breaker{disabled: threshold <= 0, threshold: threshold, state: "closed",
+		openFor: openFor}
+	if b.threshold < 1 {
+		b.threshold = 1
+	}
+	if b.openFor < 100*time.Millisecond {
+		b.openFor = 100 * time.Millisecond
+	}
+	return b
+}
+
+// Allow 判断这次能否打上游，返回 (放行, 剩余冷却时间)。
+func (b *Breaker) Allow() (bool, time.Duration) {
+	if b.disabled {
+		return true, 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := time.Now()
+	switch b.state {
+	case "closed":
+		return true, 0
+	case "open":
+		if now.Before(b.openUntil) {
+			return false, b.openUntil.Sub(now)
+		}
+		// 冷却到期 -> 半开，只放一个探测请求出去。
+		b.state = "half_open"
+		b.probing = true
+		return true, 0
+	}
+	// half_open：探测还在飞时，其余请求继续快速失败，免得上游刚恢复就被并发
+	// 打满、又被判一次 open。
+	if b.probing {
+		left := b.openUntil.Sub(now)
+		if left < 0 {
+			left = 0
+		}
+		return false, left
+	}
+	b.probing = true
+	return true, 0
+}
+
+// RecordSuccess 关掉熔断。
+func (b *Breaker) RecordSuccess() {
+	b.mu.Lock()
+	b.fails = 0
+	b.state = "closed"
+	b.openUntil = time.Time{}
+	b.probing = false
+	b.mu.Unlock()
+}
+
+// RecordFailure 记一次失败，达到阈值就打开熔断。
+func (b *Breaker) RecordFailure() {
+	if b.disabled {
+		return
+	}
+	b.mu.Lock()
+	b.fails++
+	b.probing = false
+	if b.state == "half_open" || b.fails >= b.threshold {
+		b.state = "open"
+		b.openUntil = time.Now().Add(b.openFor)
+		b.Opened++
+	}
+	b.mu.Unlock()
+}
+
+// State 返回给面板的状态。
+func (b *Breaker) State() map[string]any {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	left := time.Until(b.openUntil).Seconds()
+	if left < 0 {
+		left = 0
+	}
+	return map[string]any{
+		"state": b.state, "fails": b.fails,
+		"open_left": float64(int(left*10+0.5)) / 10,
+		"opened":    b.Opened,
+	}
+}
+
+// Client 是所有上游请求的唯一入口。
+type Client struct {
+	cfg       Config
+	transport *http.Transport
+	http      *http.Client
+
+	mu       sync.Mutex
+	breakers map[string]*Breaker
+	Metrics  Metrics
+}
+
+// New 造一个客户端。
+func New(cfg Config) *Client {
+	c := &Client{cfg: cfg, breakers: map[string]*Breaker{}}
+	dialer := &net.Dialer{
+		Timeout:   cfg.ConnectTimeout,
+		KeepAlive: 60 * time.Second,
+	}
+	if !cfg.KeepAlive {
+		dialer.KeepAlive = -1
+	}
+	d := &proxyDialer{cfg: cfg, base: dialer}
+	c.transport = &http.Transport{
+		DialContext:           d.DialContext,
+		MaxIdleConns:          cfg.MaxIdlePerHost * 4,
+		MaxIdleConnsPerHost:   cfg.MaxIdlePerHost,
+		IdleConnTimeout:       cfg.PoolIdle,
+		TLSHandshakeTimeout:   cfg.ConnectTimeout,
+		ExpectContinueTimeout: time.Second,
+		ResponseHeaderTimeout: cfg.TTFTimeout,
+		// 关掉压缩：我们自己发 Accept-Encoding: identity，上游按字节回什么
+		// 我们就转发什么，中间不要再被透明解压改一遍。
+		DisableCompression: true,
+		// 与 Python 版保持一致：只用 HTTP/1.1。HTTP/2 的多路复用会让"流内
+		// idle"与"连接复用"的语义变得难以对应到面板上的指标。
+		ForceAttemptHTTP2: false,
+		TLSNextProto:      map[string]func(string, *tls.Conn) http.RoundTripper{},
+	}
+	c.http = &http.Client{
+		Transport: c.transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	return c
+}
+
+// BreakerFor 返回某个端点主机对应的熔断器（同一台机器共用一个）。
+func (c *Client) BreakerFor(rawURL string) *Breaker {
+	key := config.HostKey(rawURL)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	b, ok := c.breakers[key]
+	if !ok {
+		b = NewBreaker(c.cfg.BreakerThreshold, c.cfg.BreakerOpen)
+		c.breakers[key] = b
+	}
+	return b
+}
+
+// Stats 是面板需要的池指标。chatURL 决定用哪个熔断器的状态。
+func (c *Client) Stats(chatURL string) map[string]any {
+	req := c.Metrics.Requests.Load()
+	reuse, fail := 0.0, 0.0
+	if req > 0 {
+		reuse = float64(c.Metrics.Reused.Load()) / float64(req)
+		fail = float64(c.Metrics.Failures.Load()) / float64(req)
+	}
+	breaker := map[string]any{}
+	if chatURL != "" {
+		breaker = c.BreakerFor(chatURL).State()
+	}
+	return map[string]any{
+		"reused":       c.Metrics.Reused.Load(),
+		"created":      c.Metrics.Created.Load(),
+		"requests":     req,
+		"failures":     c.Metrics.Failures.Load(),
+		"retries":      c.Metrics.Retries.Load(),
+		"reuse_rate":   round4(reuse),
+		"failure_rate": round4(fail),
+		"timeouts": map[string]int64{
+			"connect": c.Metrics.TimeoutConnect.Load(),
+			"ttft":    c.Metrics.TimeoutTTFT.Load(),
+			"idle":    c.Metrics.TimeoutIdle.Load(),
+			"body":    c.Metrics.TimeoutBody.Load(),
+		},
+		"breaker": breaker,
+	}
+}
+
+func round4(v float64) float64 {
+	return float64(int(v*10000+0.5)) / 10000
+}
+
+// Close 关掉空闲连接。
+func (c *Client) Close() { c.transport.CloseIdleConnections() }
+
+// Do 发一次请求。body 必须是完整字节（上游请求体在内存里本来就只有一份）。
+//
+// 超时按阶段生效：
+//
+//	建连   -> Dialer.Timeout / TLSHandshakeTimeout（含代理握手）
+//	等响应头 -> Transport.ResponseHeaderTimeout
+//	读 body -> 由 Stream 的 idle 看门狗负责
+func (c *Client) Do(ctx context.Context, method, rawURL string,
+	body []byte, headers map[string]string) (*Response, error) {
+
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	var reused bool
+	var acqStart, hdrAt time.Time
+	start := time.Now()
+	trace := &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			reused = info.Reused
+			acqStart = time.Now()
+		},
+		GotFirstResponseByte: func() { hdrAt = time.Now() },
+	}
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+
+	c.Metrics.Requests.Add(1)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		if kind, ok := IsTimeout(err); ok {
+			c.Metrics.NoteTimeout(kind)
+			return nil, &TimeoutError{Kind: kind, Err: err}
+		}
+		return nil, err
+	}
+	if reused {
+		c.Metrics.Reused.Add(1)
+	} else {
+		c.Metrics.Created.Add(1)
+	}
+	acq := 0.0
+	if !acqStart.IsZero() {
+		acq = float64(acqStart.Sub(start).Microseconds()) / 1000.0
+	}
+	hdr := float64(time.Since(start).Microseconds()) / 1000.0
+	if !hdrAt.IsZero() {
+		hdr = float64(hdrAt.Sub(start).Microseconds()) / 1000.0
+	}
+	return &Response{Status: resp.StatusCode, Header: resp.Header,
+		Body: resp.Body, Reused: reused, AcqMs: acq, HdrMs: hdr}, nil
+}
+
+// ReadAll 读完 body，每两个 chunk 之间受 idle 预算约束。
+//
+// 非流式响应用它：非流式通常不大，但弱网下可能卡在传输中途，卡住就该按
+// 超时失败，而不是让下游干等。
+func (c *Client) ReadAll(body io.Reader, idle time.Duration) ([]byte, error) {
+	var buf bytes.Buffer
+	err := streamChunks(body, idle, func(chunk []byte) error {
+		buf.Write(chunk)
+		return nil
+	})
+	return buf.Bytes(), err
+}
+
+// Stream 逐块读取流式响应。onChunk 返回错误即停止（客户端断开就是这种）。
+func (c *Client) Stream(body io.Reader, idle time.Duration, onChunk func([]byte) error) error {
+	return streamChunks(body, idle, onChunk)
+}
+
+func streamChunks(r io.Reader, idle time.Duration, onChunk func([]byte) error) error {
+	type chunk struct {
+		data []byte
+		err  error
+	}
+	done := make(chan struct{})
+	defer close(done)
+	ch := make(chan chunk)
+
+	go func() {
+		buf := make([]byte, 32<<10)
+		for {
+			n, err := r.Read(buf)
+			if n > 0 {
+				data := make([]byte, n)
+				copy(data, buf[:n])
+				select {
+				case ch <- chunk{data: data}:
+				case <-done:
+					return
+				}
+			}
+			if err != nil {
+				select {
+				case ch <- chunk{err: err}:
+				case <-done:
+				}
+				return
+			}
+		}
+	}()
+
+	timer := time.NewTimer(idle)
+	defer timer.Stop()
+	for {
+		select {
+		case c := <-ch:
+			if c.err != nil {
+				if errors.Is(c.err, io.EOF) {
+					return nil
+				}
+				return c.err
+			}
+			if err := onChunk(c.data); err != nil {
+				return err
+			}
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(idle)
+		case <-timer.C:
+			return ErrIdle
+		}
+	}
+}
+
+// proxyDialer 把上游代理塞进 DialContext。
+//
+// 两种协议：
+//   - http/https -> 走 CONNECT 隧道。目标是 https 时 TLS 由上层 Transport
+//     做，Host / SNI 仍是真正的主机名 —— 否则上游看到的是代理地址，虚拟主机
+//     路由会直接 404。
+//   - socks5/socks5h -> 内置最小握手，域名交给代理解析（remote DNS），这样
+//     代理后面的服务可以只有内网名。
+type proxyDialer struct {
+	cfg  Config
+	base *net.Dialer
+}
+
+func (d *proxyDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	p := d.cfg.Proxy
+	if !p.Enabled || p.Host == "" {
+		return d.base.DialContext(ctx, network, addr)
+	}
+	proxyAddr := net.JoinHostPort(p.Host, strconv.Itoa(p.Port))
+	if p.IsSOCKS {
+		conn, err := d.base.DialContext(ctx, network, proxyAddr)
+		if err != nil {
+			return nil, err
+		}
+		if err := socks5Handshake(conn, addr, p, d.cfg.ConnectTimeout); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return conn, nil
+	}
+	conn, err := d.base.DialContext(ctx, network, proxyAddr)
+	if err != nil {
+		return nil, err
+	}
+	if err := httpConnect(conn, addr, p, d.cfg.ConnectTimeout); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+func socks5Handshake(conn net.Conn, addr string, p config.ProxyConfig, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	_ = conn.SetDeadline(deadline)
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return err
+	}
+	hasAuth := p.User != "" || p.Password != ""
+	greeting := []byte{0x05, 0x01, 0x00}
+	if hasAuth {
+		greeting = []byte{0x05, 0x02, 0x00, 0x02}
+	}
+	if _, err := conn.Write(greeting); err != nil {
+		return err
+	}
+	reply := make([]byte, 2)
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		return err
+	}
+	if reply[0] != 0x05 {
+		return errors.New("SOCKS5: bad greeting")
+	}
+	switch reply[1] {
+	case 0xFF:
+		return errors.New("SOCKS5: no acceptable auth method")
+	case 0x02:
+		user := []byte(p.User)
+		if len(user) > 255 {
+			user = user[:255]
+		}
+		pass := []byte(p.Password)
+		if len(pass) > 255 {
+			pass = pass[:255]
+		}
+		msg := append([]byte{0x01, byte(len(user))}, user...)
+		msg = append(msg, byte(len(pass)))
+		msg = append(msg, pass...)
+		if _, err := conn.Write(msg); err != nil {
+			return err
+		}
+		authReply := make([]byte, 2)
+		if _, err := io.ReadFull(conn, authReply); err != nil {
+			return err
+		}
+		if authReply[1] != 0 {
+			return errors.New("SOCKS5: authentication failed")
+		}
+	}
+
+	var target []byte
+	if ip := net.ParseIP(host); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			target = append([]byte{0x01}, ip4...)
+		} else {
+			target = append([]byte{0x04}, ip.To16()...)
+		}
+	} else {
+		hb := []byte(host)
+		if len(hb) > 255 {
+			hb = hb[:255]
+		}
+		target = append([]byte{0x03, byte(len(hb))}, hb...)
+	}
+	req := append([]byte{0x05, 0x01, 0x00}, target...)
+	req = binary.BigEndian.AppendUint16(req, uint16(port))
+	if _, err := conn.Write(req); err != nil {
+		return err
+	}
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(conn, head); err != nil {
+		return err
+	}
+	if head[0] != 0x05 || head[1] != 0x00 {
+		return fmt.Errorf("SOCKS5: connect rejected (reply=%v)", head[:2])
+	}
+	var tail int
+	switch head[3] {
+	case 0x01:
+		tail = 4
+	case 0x03:
+		one := make([]byte, 1)
+		if _, err := io.ReadFull(conn, one); err != nil {
+			return err
+		}
+		tail = int(one[0])
+	case 0x04:
+		tail = 16
+	default:
+		return fmt.Errorf("SOCKS5: unknown address type %d", head[3])
+	}
+	// 绑定的地址 + 端口，本代理用不到
+	if _, err := io.CopyN(io.Discard, conn, int64(tail+2)); err != nil {
+		return err
+	}
+	return conn.SetDeadline(time.Time{})
+}
+
+func httpConnect(conn net.Conn, addr string, p config.ProxyConfig, timeout time.Duration) error {
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	var b strings.Builder
+	fmt.Fprintf(&b, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n", addr, addr)
+	if auth := p.AuthHeader(); auth != "" {
+		fmt.Fprintf(&b, "Proxy-Authorization: %s\r\n", auth)
+	}
+	b.WriteString("\r\n")
+	if _, err := conn.Write([]byte(b.String())); err != nil {
+		return err
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("proxy CONNECT failed: %s", resp.Status)
+	}
+	return conn.SetDeadline(time.Time{})
+}
