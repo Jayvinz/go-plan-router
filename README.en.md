@@ -230,6 +230,8 @@ Open <http://127.0.0.1:45104/>. Per-model tokens and cost with selectable time
 windows, today/month cards with period-over-period deltas, per-request rows
 (TTFT, total, decode t/s, end-to-end t/s, cache hit rate, status, key), an
 upstream-key table with cooldowns and manual enable/disable, CSV export.
+Light and dark themes follow the OS by default, with a one-click toggle in the
+header that remembers your choice (`?theme=light|dark` pins it for screenshots).
 
 Two throughput figures are shown side by side and never mixed:
 
