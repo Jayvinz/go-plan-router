@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/Jayvinz/opencode-go-proxy/internal/server"
+	"github.com/Jayvinz/llm-passthrough/internal/server"
 )
 
 // httpServer 薄薄一层: 把 net/http 的 Server 与已经绑定好的 listener 连起来。

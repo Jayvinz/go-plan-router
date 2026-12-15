@@ -15,15 +15,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Jayvinz/opencode-go-proxy/internal/cachediag"
-	"github.com/Jayvinz/opencode-go-proxy/internal/config"
-	"github.com/Jayvinz/opencode-go-proxy/internal/dashboard"
-	"github.com/Jayvinz/opencode-go-proxy/internal/instance"
-	"github.com/Jayvinz/opencode-go-proxy/internal/keypool"
-	"github.com/Jayvinz/opencode-go-proxy/internal/logx"
-	"github.com/Jayvinz/opencode-go-proxy/internal/session"
-	"github.com/Jayvinz/opencode-go-proxy/internal/store"
-	"github.com/Jayvinz/opencode-go-proxy/internal/upstream"
+	"github.com/Jayvinz/llm-passthrough/internal/cachediag"
+	"github.com/Jayvinz/llm-passthrough/internal/config"
+	"github.com/Jayvinz/llm-passthrough/internal/dashboard"
+	"github.com/Jayvinz/llm-passthrough/internal/instance"
+	"github.com/Jayvinz/llm-passthrough/internal/keypool"
+	"github.com/Jayvinz/llm-passthrough/internal/logx"
+	"github.com/Jayvinz/llm-passthrough/internal/session"
+	"github.com/Jayvinz/llm-passthrough/internal/store"
+	"github.com/Jayvinz/llm-passthrough/internal/upstream"
 )
 
 // 下游端点 -> 协议名。协议名同时用于记账（requests.protocol）和响应解析。

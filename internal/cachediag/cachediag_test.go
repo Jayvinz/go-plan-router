@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Jayvinz/opencode-go-proxy/internal/session"
-	"github.com/Jayvinz/opencode-go-proxy/internal/usage"
+	"github.com/Jayvinz/llm-passthrough/internal/session"
+	"github.com/Jayvinz/llm-passthrough/internal/usage"
 )
 
 func msg(role, content string) map[string]any {

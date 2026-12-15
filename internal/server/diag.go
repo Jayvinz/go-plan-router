@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/Jayvinz/opencode-go-proxy/internal/cachediag"
-	"github.com/Jayvinz/opencode-go-proxy/internal/logx"
-	"github.com/Jayvinz/opencode-go-proxy/internal/usage"
+	"github.com/Jayvinz/llm-passthrough/internal/cachediag"
+	"github.com/Jayvinz/llm-passthrough/internal/logx"
+	"github.com/Jayvinz/llm-passthrough/internal/usage"
 )
 
 // logDiag 把缓存诊断写进日志。一行一条，便于 grep 与事后统计。

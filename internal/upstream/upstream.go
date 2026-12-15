@@ -24,7 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Jayvinz/opencode-go-proxy/internal/config"
+	"github.com/Jayvinz/llm-passthrough/internal/config"
 )
 
 // ErrIdle 表示流式读取时超过 IdleTimeout 没有新数据。

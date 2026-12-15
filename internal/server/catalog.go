@@ -8,9 +8,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Jayvinz/opencode-go-proxy/internal/keypool"
-	"github.com/Jayvinz/opencode-go-proxy/internal/store"
-	"github.com/Jayvinz/opencode-go-proxy/internal/upstream"
+	"github.com/Jayvinz/llm-passthrough/internal/keypool"
+	"github.com/Jayvinz/llm-passthrough/internal/store"
+	"github.com/Jayvinz/llm-passthrough/internal/upstream"
 )
 
 // Catalog 从上游拉模型目录并落库；失败不阻塞服务。

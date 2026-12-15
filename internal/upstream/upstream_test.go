@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Jayvinz/opencode-go-proxy/internal/config"
+	"github.com/Jayvinz/llm-passthrough/internal/config"
 )
 
 func newTestClient(p config.ProxyConfig, open time.Duration) *Client {

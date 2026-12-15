@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Jayvinz/opencode-go-proxy/internal/keypool"
-	"github.com/Jayvinz/opencode-go-proxy/internal/usage"
+	"github.com/Jayvinz/llm-passthrough/internal/keypool"
+	"github.com/Jayvinz/llm-passthrough/internal/usage"
 )
 
 func newStore(t *testing.T) *Store {

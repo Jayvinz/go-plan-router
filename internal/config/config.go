@@ -24,7 +24,7 @@ const (
 	// Redirect / 内部标识用的版本串。
 	Version = "6.0.0"
 	// UserAgent 是打给上游的 UA。
-	UserAgent = "workbuddy-local-bridge/6.0"
+	UserAgent = "llm-passthrough/6.0"
 )
 
 // ProxyConfig 描述上游网络代理（只影响打给上游的流量，不影响本机监听）。
@@ -251,7 +251,7 @@ func Parse(args []string) (*Options, error) {
 	}
 	o.Warnings = warn
 
-	fs := flag.NewFlagSet("opencode-go-proxy", flag.ContinueOnError)
+	fs := flag.NewFlagSet("llm-passthrough", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	var (
 		apiKeys    stringList

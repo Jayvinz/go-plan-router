@@ -10,16 +10,16 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Jayvinz/opencode-go-proxy/internal/cachediag"
-	"github.com/Jayvinz/opencode-go-proxy/internal/config"
-	"github.com/Jayvinz/opencode-go-proxy/internal/instance"
-	"github.com/Jayvinz/opencode-go-proxy/internal/keypool"
-	"github.com/Jayvinz/opencode-go-proxy/internal/logx"
-	"github.com/Jayvinz/opencode-go-proxy/internal/portutil"
-	"github.com/Jayvinz/opencode-go-proxy/internal/server"
-	"github.com/Jayvinz/opencode-go-proxy/internal/session"
-	"github.com/Jayvinz/opencode-go-proxy/internal/store"
-	"github.com/Jayvinz/opencode-go-proxy/internal/upstream"
+	"github.com/Jayvinz/llm-passthrough/internal/cachediag"
+	"github.com/Jayvinz/llm-passthrough/internal/config"
+	"github.com/Jayvinz/llm-passthrough/internal/instance"
+	"github.com/Jayvinz/llm-passthrough/internal/keypool"
+	"github.com/Jayvinz/llm-passthrough/internal/logx"
+	"github.com/Jayvinz/llm-passthrough/internal/portutil"
+	"github.com/Jayvinz/llm-passthrough/internal/server"
+	"github.com/Jayvinz/llm-passthrough/internal/session"
+	"github.com/Jayvinz/llm-passthrough/internal/store"
+	"github.com/Jayvinz/llm-passthrough/internal/upstream"
 )
 
 func main() {
@@ -31,7 +31,7 @@ func run(args []string) int {
 	if len(args) > 0 {
 		switch args[0] {
 		case "version", "--version", "-version":
-			fmt.Printf("opencode-go-proxy %s\n", config.Version)
+			fmt.Printf("llm-passthrough %s\n", config.Version)
 			return 0
 		case "autostart":
 			return autostartMain(args[1:])
@@ -53,7 +53,7 @@ func run(args []string) int {
 	opts, err := config.Parse(args)
 	if err != nil {
 		if errors.Is(err, config.ErrVersionRequested) {
-			fmt.Printf("opencode-go-proxy %s\n", config.Version)
+			fmt.Printf("llm-passthrough %s\n", config.Version)
 			return 0
 		}
 		fmt.Fprintf(os.Stderr, "[proxy] 参数错误: %v\n", err)

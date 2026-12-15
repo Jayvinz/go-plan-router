@@ -2,7 +2,7 @@
 <html lang="zh-CN"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>OpenCode Go 转发面板</title>
+<title>llm-passthrough · 转发面板</title>
 <style>
 :root{
   color-scheme:dark;
@@ -215,7 +215,7 @@ tbody tr:hover .cpbtn{color:var(--dim);border-color:var(--line)}
 <header>
   <div class="brand">
     <span class="dot" id="dot" aria-hidden="true"></span>
-    <h1>OpenCode Go <span id="inst">· 转发面板</span></h1>
+    <h1>llm-passthrough <span id="inst">· 转发面板</span></h1>
   </div>
   <div class="chips" id="meta"><span class="chip">连接中…</span></div>
 </header>
@@ -497,7 +497,7 @@ function rowText(x){
               : x.protocol === 'messages' ? 'messages' : 'chat';
   const stamp = x.stamp || '';
   const out = [];
-  out.push(`[opencode-go-proxy] 缓存排查 ${stamp} · rid=${x.rid}`);
+  out.push(`[CACHE] 缓存排查 ${stamp} · rid=${x.rid}`);
   out.push(`模型  ${x.model} (${proto}, ${x.stream ? '流式' : '非流式'})`);
   out.push(`状态  ${x.in_flight === 1 ? '进行中' : (x.status ?? '—')}`);
   // 来源形态 + 两个"看起来像 miss 但不是"的标记。agent 直接决定这轮

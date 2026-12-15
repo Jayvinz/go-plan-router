@@ -1,4 +1,4 @@
-module github.com/Jayvinz/opencode-go-proxy
+module github.com/Jayvinz/llm-passthrough
 
 go 1.26.0
 

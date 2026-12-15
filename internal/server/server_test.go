@@ -14,15 +14,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Jayvinz/opencode-go-proxy/internal/cachediag"
-	"github.com/Jayvinz/opencode-go-proxy/internal/config"
-	"github.com/Jayvinz/opencode-go-proxy/internal/instance"
-	"github.com/Jayvinz/opencode-go-proxy/internal/keypool"
-	"github.com/Jayvinz/opencode-go-proxy/internal/logx"
-	"github.com/Jayvinz/opencode-go-proxy/internal/mockupstream"
-	"github.com/Jayvinz/opencode-go-proxy/internal/session"
-	"github.com/Jayvinz/opencode-go-proxy/internal/store"
-	"github.com/Jayvinz/opencode-go-proxy/internal/upstream"
+	"github.com/Jayvinz/llm-passthrough/internal/cachediag"
+	"github.com/Jayvinz/llm-passthrough/internal/config"
+	"github.com/Jayvinz/llm-passthrough/internal/instance"
+	"github.com/Jayvinz/llm-passthrough/internal/keypool"
+	"github.com/Jayvinz/llm-passthrough/internal/logx"
+	"github.com/Jayvinz/llm-passthrough/internal/mockupstream"
+	"github.com/Jayvinz/llm-passthrough/internal/session"
+	"github.com/Jayvinz/llm-passthrough/internal/store"
+	"github.com/Jayvinz/llm-passthrough/internal/upstream"
 )
 
 type harness struct {
