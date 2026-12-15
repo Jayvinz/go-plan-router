@@ -292,3 +292,75 @@ func TestAutoPortPicksAnotherPort(t *testing.T) {
 	}
 	waitHealth(t, inst.Port, 5*time.Second)
 }
+
+// TestStartupNotBlockedBySlowModels 守住一个真的踩到过的坑。
+//
+// 原实现把"启动时同步一次模型目录"放在 listen() 之前。这一步只是为了面板的
+// 下拉框，要打一次上游 /v1/models；网关一慢，进程就卡在"端口还没绑定"上 ——
+// 而上游慢或挂掉的时候，恰恰最需要代理先起来把现场记录下来。
+// 实测那个网关的 /v1/models 偶发 20 秒，启动跟着慢 20 秒。
+func TestStartupNotBlockedBySlowModels(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(10 * time.Second):
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"slow-model"}]}`))
+	})
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"x","choices":[{"message":{"content":"ok"}}],
+			"usage":{"prompt_tokens":10,"completion_tokens":2}}`))
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	dir := t.TempDir()
+	port := freePort(t)
+	cmd := exec.Command(binary, "--dir", dir, "--port", fmt.Sprint(port), "--name", "slow")
+	cmd.Dir = dir
+	var logs strings.Builder
+	cmd.Stdout = &logs
+	cmd.Stderr = &logs
+	cmd.Env = append(os.Environ(),
+		"UPSTREAM_BASE_URL=http://"+ln.Addr().String()+"/v1",
+		"UPSTREAM_PROVIDER=generic",
+		"UPSTREAM_API_KEY=oc_sk_e2e_slow_1234",
+		"PROXY_NO_DOTENV=1",
+	)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+	})
+
+	t0 := time.Now()
+	waitHealth(t, port, 6*time.Second)
+	if elapsed := time.Since(t0); elapsed > 3*time.Second {
+		t.Fatalf("上游 /v1/models 慢就把启动拖住了: 就绪用了 %v", elapsed)
+	}
+
+	// 起来了就得能干活，不能因为目录还没同步就拒绝请求。
+	resp, err := http.Post(fmt.Sprintf("http://127.0.0.1:%d/v1/chat/completions", port),
+		"application/json",
+		strings.NewReader(`{"model":"slow-model","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != 200 {
+		t.Fatalf("目录同步尚未完成时请求不该失败: %d\n%s", resp.StatusCode, logs.String())
+	}
+}
