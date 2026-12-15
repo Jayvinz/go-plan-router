@@ -258,7 +258,7 @@ Cline、Continue、LiteLLM、各种编辑器的 OpenAI 接入都能用。
 | `GET /` | 看板 |
 | `GET /health` | 存活探针，不打上游；带实例身份 |
 | `GET /api/summary?hours=24` | 汇总 |
-| `GET /api/requests?limit=50&offset=0&hours=24&model=&status=&key=` | 请求明细（分页，总数走 `X-Total-Count` 响应头） |
+| `GET /api/requests?limit=50&offset=0&hours=24&model=&status=&key=` | 请求明细（分页，总数走 `X-Total-Count` 响应头）；`status` 只接受 `ok` / `err`，留空表示不过滤，其他值返回 400 |
 | `GET /api/keys?hours=24` | 上游 key 状态与用量 |
 | `GET /api/breakdown?hours=24` | 逐模型聚合 |
 | `GET /api/callers?hours=24` | 按调用方分账 |

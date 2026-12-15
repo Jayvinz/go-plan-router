@@ -199,7 +199,7 @@ debug.
 | `GET /` | dashboard |
 | `GET /health` | liveness probe, no upstream call; includes instance identity |
 | `GET /api/summary?hours=24` | totals |
-| `GET /api/requests?limit=50&offset=0&hours=24&model=&status=&key=` | per-request rows (paged; total in `X-Total-Count`) |
+| `GET /api/requests?limit=50&offset=0&hours=24&model=&status=&key=` | per-request rows (paged; total in `X-Total-Count`). `status` accepts only `ok` / `err`; empty means no filter; anything else returns 400 |
 | `GET /api/keys?hours=24` | upstream key state and usage |
 | `GET /api/breakdown?hours=24` | per-model aggregate |
 | `GET /api/callers?hours=24` | per-caller accounting |
