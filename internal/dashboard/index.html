@@ -1,20 +1,69 @@
 <!DOCTYPE html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="dark">
+<meta name="color-scheme" content="dark light">
 <title>simple-llm-router · 转发面板</title>
 <style>
+/* 主题: 颜色全部走变量, 亮色只覆盖变量, 规则本身不重复写两遍。
+   默认跟随系统 (?theme 或 localStorage 的选择会覆盖), 见页面底部那段
+   提前执行的脚本 —— 它必须在 body 渲染前设定 data-theme, 否则会闪一下。 */
 :root{
   color-scheme:dark;
-  --bg:#0b0e14; --panel:#12161f; --panel2:#181d28; --line:#232a36; --line2:#1a212d;
+  --bg:#0b0e14; --bg-glow:#16233a66;
+  --panel:#12161f; --panel2:#181d28; --line:#232a36; --line2:#1a212d;
   --fg:#e8edf5; --dim:#8b95a8; --faint:#606b7e;
   --accent:#5aa2ff; --ok:#3ecf8e; --warn:#f2a93b; --err:#f2565b; --violet:#a78bfa;
+  --header-bg:rgba(11,14,20,.86); --chip-bg:#0e131c; --hover-bg:#1e2533;
+  --hover-line:#394354; --active-bg:#161c27; --scroll:#2a3342; --row-hover:#151b26;
+  --card-a:#141a25; --card-b:#11151d; --card-line:#3a4763;
+  --kpi-group-a:#131822; --kpi-group-b:#10141c; --kpi-bg:#0d1219;
+  --kpi-line:#1c2330; --kpi-hover:#0f1520; --kpi-hover-line:#2c3747;
+  --th-line:#1e2532; --pbar-track:#1b222e; --pbar-from:#2f6fb8; --flash:#15311f;
+  --sep-dot:#4a5468;
+  --t-s-fg:#5aa2ff; --t-s-line:#2b4a73; --t-s-bg:#16243a;
+  --t-mm-fg:#a78bfa; --t-mm-line:#4c3070; --t-mm-bg:#241a33;
+  --t-ok-fg:#3ecf8e; --t-ok-line:#2a5d47; --t-ok-bg:#12261d;
+  --t-warn-fg:#f2a93b; --t-warn-line:#5e4720; --t-warn-bg:#241d10;
+  --t-err-fg:#f2565b; --t-err-line:#5c2c30; --t-err-bg:#241315;
+  --t-off-fg:#606b7e; --t-off-line:#333940; --t-off-bg:#1a1d22;
+  --t-bk-fg:#7fc4d8; --t-bk-line:#26485a; --t-bk-bg:#101f26;
+  --t-cp-fg:#d9a3f5; --t-cp-line:#4a2f63; --t-cp-bg:#211530;
+  --t-idl-fg:#e8b86d; --t-idl-line:#5c4526; --t-idl-bg:#241c10;
+  --dot-glow:#f2565b22; --dot-glow-on:#3ecf8e22;
+  --dot-halo:#f2565b99; --dot-halo-on:#3ecf8e99;
   --mono:ui-monospace,SFMono-Regular,"JetBrains Mono","Cascadia Code",Consolas,monospace;
   --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
 }
+/* 亮色: 底色偏冷白, 强调色加深保证对比度; 标签底色统一成同一色相的浅色调,
+   文字用各自的深色版 —— 深色主题里"深底亮字", 亮色里反过来。 */
+:root[data-theme="light"]{
+  color-scheme:light;
+  --bg:#f6f8fb; --bg-glow:#cddcf366;
+  --panel:#ffffff; --panel2:#f3f5f9; --line:#dfe4ec; --line2:#edf0f5;
+  --fg:#1b2230; --dim:#5a6577; --faint:#8b95a8;
+  --accent:#2563eb; --ok:#0e8f5a; --warn:#b26a00; --err:#d1332e; --violet:#7c3aed;
+  --header-bg:rgba(246,248,251,.88); --chip-bg:#eef2f8; --hover-bg:#eef2f8;
+  --hover-line:#c7d0de; --active-bg:#e4e9f2; --scroll:#c3ccdb; --row-hover:#f2f6fd;
+  --card-a:#ffffff; --card-b:#f8fafd; --card-line:#c9d6ea;
+  --kpi-group-a:#ffffff; --kpi-group-b:#fbfcfe; --kpi-bg:#fbfcfe;
+  --kpi-line:#e8ecf3; --kpi-hover:#ffffff; --kpi-hover-line:#c9d3e3;
+  --th-line:#e6eaf1; --pbar-track:#e5eaf2; --pbar-from:#8ab4ee; --flash:#d9f2e2;
+  --sep-dot:#c8d0dc;
+  --t-s-fg:#1d4ed8; --t-s-line:#bcd1f5; --t-s-bg:#e8f0fe;
+  --t-mm-fg:#6d28d9; --t-mm-line:#d6c8f7; --t-mm-bg:#f1ebff;
+  --t-ok-fg:#0b7a4b; --t-ok-line:#b7e3cd; --t-ok-bg:#e7f7ef;
+  --t-warn-fg:#a05c00; --t-warn-line:#f0d3a8; --t-warn-bg:#fdf3e1;
+  --t-err-fg:#b3261e; --t-err-line:#f3c2c0; --t-err-bg:#fdecea;
+  --t-off-fg:#7a8698; --t-off-line:#d6dbe4; --t-off-bg:#f2f4f8;
+  --t-bk-fg:#0e7490; --t-bk-line:#b9dbe6; --t-bk-bg:#e8f6fa;
+  --t-cp-fg:#8b5cf6; --t-cp-line:#ddd0f7; --t-cp-bg:#f4efff;
+  --t-idl-fg:#b45309; --t-idl-line:#eed7b6; --t-idl-bg:#fdf4e6;
+  --dot-glow:#f2565b1a; --dot-glow-on:#3ecf8e1a;
+  --dot-halo:#f2565b55; --dot-halo-on:#3ecf8e55;
+}
 *,*::before,*::after{box-sizing:border-box}
 body{margin:0;color:var(--fg);background:var(--bg);
-  background-image:radial-gradient(900px 420px at 12% -8%,#16233a66,transparent 70%);
+  background-image:radial-gradient(900px 420px at 12% -8%,var(--bg-glow),transparent 70%);
   background-repeat:no-repeat;
   font:13.5px/1.5 var(--sans);-webkit-font-smoothing:antialiased}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
@@ -24,18 +73,27 @@ body{margin:0;color:var(--fg);background:var(--bg);
 /* ---------- 顶栏 ---------- */
 header{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:10px;
   flex-wrap:wrap;padding:11px 20px;border-bottom:1px solid var(--line);
-  background:rgba(11,14,20,.86);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}
+  background:var(--header-bg);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}
 .brand{display:flex;align-items:center;gap:9px;min-width:0}
 .dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--err);
-  box-shadow:0 0 0 3px #f2565b22,0 0 9px #f2565b99;transition:background .3s,box-shadow .3s}
-.dot.on{background:var(--ok);box-shadow:0 0 0 3px #3ecf8e22,0 0 9px #3ecf8e99}
+  box-shadow:0 0 0 3px var(--dot-glow),0 0 9px var(--dot-halo);transition:background .3s,box-shadow .3s}
+.dot.on{background:var(--ok);box-shadow:0 0 0 3px var(--dot-glow-on),0 0 9px var(--dot-halo-on)}
 h1{margin:0;font-size:14.5px;font-weight:600;letter-spacing:.2px;white-space:nowrap}
 h1 span{color:var(--faint);font-weight:500}
 .chips{margin-left:auto;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .chip{display:inline-flex;align-items:center;gap:4px;padding:2.5px 9px;border-radius:99px;
-  border:1px solid var(--line);background:#0e131c;white-space:nowrap;
+  border:1px solid var(--line);background:var(--chip-bg);white-space:nowrap;
   font:11px/1.55 var(--mono);color:var(--dim)}
 .chip b{font-weight:600;color:var(--fg)}
+/* 主题切换: 图标画的是"点一下会切到哪个模式" —— 深色里给太阳, 亮色里给月亮。
+   颜色全部走变量, 切换时不需要重绘任何数据。 */
+.themebtn{flex:none;display:inline-flex;align-items:center;justify-content:center;
+  width:30px;height:30px;padding:0;border-radius:8px;border:1px solid var(--line);
+  background:var(--panel2);color:var(--dim);cursor:pointer;
+  transition:background-color .16s,border-color .16s,color .16s}
+.themebtn:hover{background:var(--hover-bg);border-color:var(--hover-line);color:var(--fg)}
+.themebtn:active{background:var(--active-bg)}
+.themebtn svg{width:15px;height:15px;display:block}
 
 /* ---------- 工具栏 ---------- */
 .toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:12px 20px 0}
@@ -47,11 +105,14 @@ select,.btn{height:32px;border-radius:8px;border:1px solid var(--line);backgroun
 select{appearance:none;-webkit-appearance:none;cursor:pointer;padding:0 28px 0 10px;
   background-repeat:no-repeat;background-position:right 9px center;background-size:11px;
   background-image:url("data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5 6 7.5 9 4.5' fill='none' stroke='%238b95a8' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")}
-select:hover,.btn:hover{background-color:#1e2533;border-color:#394354}
+/* 下拉箭头是 data URI, 进不了 var(), 亮色单独给一份深一档的描边 */
+:root[data-theme="light"] select{
+  background-image:url("data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5 6 7.5 9 4.5' fill='none' stroke='%235a6577' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")}
+select:hover,.btn:hover{background-color:var(--hover-bg);border-color:var(--hover-line)}
 .btn{display:inline-flex;align-items:center;gap:6px;padding:0 12px;cursor:pointer;
   font-weight:500;white-space:nowrap}
 .btn svg{width:14px;height:14px;flex:none}
-.btn:active{background-color:#161c27}
+.btn:active{background-color:var(--active-bg)}
 .btn:disabled{opacity:.55;cursor:progress}
 
 /* ---------- 今日 / 本月 ---------- */
@@ -59,9 +120,9 @@ select:hover,.btn:hover{background-color:#1e2533;border-color:#394354}
   gap:10px;padding:12px 20px 0}
 @media (max-width:800px){.periods{grid-template-columns:1fr}}
 .pcard{position:relative;overflow:hidden;border:1px solid var(--line);border-radius:12px;
-  padding:12px 15px 11px;background:linear-gradient(180deg,#141a25,#11151d)}
+  padding:12px 15px 11px;background:linear-gradient(180deg,var(--card-a),var(--card-b))}
 .pcard::before{content:"";position:absolute;left:0;right:0;top:0;height:1px;
-  background:linear-gradient(90deg,transparent,#3a4763,transparent)}
+  background:linear-gradient(90deg,transparent,var(--card-line),transparent)}
 .ph{display:flex;align-items:center;gap:8px;margin-bottom:10px}
 .ptitle{font-size:12.5px;font-weight:600;letter-spacing:.3px}
 .pdate{margin-left:auto;font:11px var(--mono);color:var(--faint)}
@@ -72,18 +133,18 @@ select:hover,.btn:hover{background-color:#1e2533;border-color:#394354}
 .pv.money{color:var(--ok)}
 .pdeltas{display:flex;flex-wrap:wrap;gap:5px;margin-top:9px}
 .delta{display:inline-flex;align-items:center;gap:3px;padding:3px 7px;border-radius:99px;
-  border:1px solid var(--line);background:#0e131c;
+  border:1px solid var(--line);background:var(--chip-bg);
   font:10.5px/1 var(--mono);color:var(--dim);white-space:nowrap}
 .delta svg{width:9px;height:9px;flex:none}
 .delta.down svg{transform:rotate(180deg)}
 .delta.down{color:var(--faint)}
 .delta .dl{color:var(--faint);margin-left:1px}
-.pbar{height:3px;margin-top:10px;border-radius:2px;background:#1b222e;overflow:hidden}
+.pbar{height:3px;margin-top:10px;border-radius:2px;background:var(--pbar-track);overflow:hidden}
 .pbar i{display:block;height:100%;width:0;border-radius:2px;
-  background:linear-gradient(90deg,#2f6fb8,var(--accent));transition:width .4s ease}
+  background:linear-gradient(90deg,var(--pbar-from),var(--accent));transition:width .4s ease}
 .pfoot{display:flex;flex-wrap:wrap;gap:3px 6px;margin-top:9px;padding-top:8px;
   border-top:1px dashed var(--line);font:10.5px/1.7 var(--mono);color:var(--dim)}
-.pfoot>span+span::before{content:"·";color:#4a5468;margin:0 7px 0 1px}
+.pfoot>span+span::before{content:"·";color:var(--sep-dot);margin:0 7px 0 1px}
 .pfoot b{color:var(--fg);font-weight:600}
 .pfoot .pf-basis{color:var(--faint)}
 
@@ -93,7 +154,7 @@ select:hover,.btn:hover{background-color:#1e2533;border-color:#394354}
 @media (max-width:1180px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:560px){.kpis{grid-template-columns:1fr}}
 .kpi-group{border:1px solid var(--line);border-radius:12px;padding:9px 9px 10px;
-  background:linear-gradient(180deg,#131822,#10141c)}
+  background:linear-gradient(180deg,var(--kpi-group-a),var(--kpi-group-b))}
 .kg-head{display:flex;align-items:center;gap:6px;margin:2px 0 8px 3px;
   font-size:10px;font-weight:600;letter-spacing:.12em;text-transform:uppercase;color:var(--faint)}
 .kg-head i{display:block;width:5px;height:5px;border-radius:2px;flex:none;background:var(--accent)}
@@ -101,10 +162,10 @@ select:hover,.btn:hover{background-color:#1e2533;border-color:#394354}
 .kpi-group[data-tone="warn"] .kg-head i{background:var(--warn)}
 .kpi-group[data-tone="violet"] .kg-head i{background:var(--violet)}
 .kg-body{display:flex;gap:6px}
-.kpi{flex:1 1 0;min-width:0;padding:8px 9px 9px;border:1px solid #1c2330;border-radius:8px;
-  background:#0d1219;overflow:hidden;
+.kpi{flex:1 1 0;min-width:0;padding:8px 9px 9px;border:1px solid var(--kpi-line);border-radius:8px;
+  background:var(--kpi-bg);overflow:hidden;
   transition:border-color .16s,background-color .16s}
-.kpi:hover{border-color:#2c3747;background:#0f1520}
+.kpi:hover{border-color:var(--kpi-hover-line);background:var(--kpi-hover)}
 .kpi .k{font-size:10.5px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .kpi .v{margin-top:3px;white-space:nowrap;font:600 16.5px/1.25 var(--mono);
   font-variant-numeric:tabular-nums;letter-spacing:-.02em}
@@ -121,7 +182,7 @@ h2 em{font:11px var(--mono);font-style:normal;letter-spacing:0;text-transform:no
 .twrap{overflow-x:auto;border:1px solid var(--line);border-radius:10px;background:var(--panel);
   scrollbar-width:thin}
 .twrap::-webkit-scrollbar{height:9px}
-.twrap::-webkit-scrollbar-thumb{background:#2a3342;border-radius:5px}
+.twrap::-webkit-scrollbar-thumb{background:var(--scroll);border-radius:5px}
 .twrap::-webkit-scrollbar-track{background:transparent}
 .twrap:focus-visible{outline-offset:-2px}
 .twrap[hidden]{display:none}
@@ -147,32 +208,32 @@ th{padding:8px 11px;border-bottom:1px solid var(--line);background:var(--panel2)
   color:var(--dim);font-size:11px;font-weight:600;letter-spacing:.04em;
   text-align:right;white-space:nowrap}
 th.l,td.l{text-align:left}
-th.g,td.g{border-left:1px solid #1e2532}
+th.g,td.g{border-left:1px solid var(--th-line)}
 td{padding:7px 11px;border-bottom:1px solid var(--line2);text-align:right;
   white-space:nowrap;font-variant-numeric:tabular-nums}
 tbody tr:last-child td{border-bottom:0}
-tbody tr:hover td{background:#151b26}
+tbody tr:hover td{background:var(--row-hover)}
 .num{color:var(--fg)} .dim{color:var(--faint)}
 .ok{color:var(--ok)} .warn{color:var(--warn)} .err{color:var(--err)}
 .pill{display:inline-block;padding:1px 7px;border-radius:99px;font-size:11px;
   border:1px solid var(--line)}
-.pill.s{color:var(--accent);border-color:#2b4a73;background:#16243a}
+.pill.s{color:var(--t-s-fg);border-color:var(--t-s-line);background:var(--t-s-bg)}
 .pill.n{color:var(--dim)}
-.pill.mm{color:var(--violet);border-color:#4c3070;background:#241a33}
-.pill.ok{color:var(--ok);border-color:#2a5d47;background:#12261d}
-.pill.warn{color:var(--warn);border-color:#5e4720;background:#241d10}
-.pill.err{color:var(--err);border-color:#5c2c30;background:#241315}
+.pill.mm{color:var(--t-mm-fg);border-color:var(--t-mm-line);background:var(--t-mm-bg)}
+.pill.ok{color:var(--t-ok-fg);border-color:var(--t-ok-line);background:var(--t-ok-bg)}
+.pill.warn{color:var(--t-warn-fg);border-color:var(--t-warn-line);background:var(--t-warn-bg)}
+.pill.err{color:var(--t-err-fg);border-color:var(--t-err-line);background:var(--t-err-bg)}
 .pill.off{color:var(--faint)}
 /* agent 类型: 主会话不作噪音, 其余三种各自一色, 一眼能扫出"这轮是谁发的" */
-.pill.ag{color:var(--faint);border-color:#333940;background:#1a1d22}
-.pill.sub{color:var(--accent);border-color:#2b4a73;background:#16243a}
-.pill.team{color:var(--violet);border-color:#4c3070;background:#241a33}
-.pill.cmp{color:var(--warn);border-color:#5e4720;background:#241d10}
+.pill.ag{color:var(--t-off-fg);border-color:var(--t-off-line);background:var(--t-off-bg)}
+.pill.sub{color:var(--t-s-fg);border-color:var(--t-s-line);background:var(--t-s-bg)}
+.pill.team{color:var(--t-mm-fg);border-color:var(--t-mm-line);background:var(--t-mm-bg)}
+.pill.cmp{color:var(--t-warn-fg);border-color:var(--t-warn-line);background:var(--t-warn-bg)}
 /* 首轮 / 回退 / 压缩: 三个都不算故障, 但都会让命中率看起来很难看 */
-.pill.ft{color:var(--faint);border-color:#333940;background:transparent}
-.pill.bk{color:#7fc4d8;border-color:#26485a;background:#101f26}
-.pill.cp{color:#d9a3f5;border-color:#4a2f63;background:#211530}
-.pill.idl{color:#e8b86d;border-color:#5c4526;background:#241c10}
+.pill.ft{color:var(--t-off-fg);border-color:var(--t-off-line);background:transparent}
+.pill.bk{color:var(--t-bk-fg);border-color:var(--t-bk-line);background:var(--t-bk-bg)}
+.pill.cp{color:var(--t-cp-fg);border-color:var(--t-cp-line);background:var(--t-cp-bg)}
+.pill.idl{color:var(--t-idl-fg);border-color:var(--t-idl-line);background:var(--t-idl-bg)}
 .klabel{color:var(--fg);font-weight:600}
 .kmask{color:var(--faint);font-size:11px}
 .small{font-size:11px}
@@ -188,12 +249,12 @@ td.act{width:34px;padding:2px 8px 2px 4px;text-align:center}
   transition:color .16s,border-color .16s,background-color .16s}
 .cpbtn svg{width:12px;height:12px;display:block}
 tbody tr:hover .cpbtn{color:var(--dim);border-color:var(--line)}
-.cpbtn:hover{color:var(--accent);border-color:#2b4a73;background:#16243a}
-.cpbtn:active{background:#1b2c46}
-.cpbtn.done{color:var(--ok);border-color:#2a5d47;background:#12261d}
+.cpbtn:hover{color:var(--accent);border-color:var(--t-s-line);background:var(--t-s-bg)}
+.cpbtn:active{background:var(--t-s-line)}
+.cpbtn.done{color:var(--t-ok-fg);border-color:var(--t-ok-line);background:var(--t-ok-bg)}
 .empty{padding:28px 0;text-align:center;color:var(--faint);font:12.5px var(--sans)}
 .flash td{animation:flash .7s ease-out}
-@keyframes flash{from{background-color:#15311f}to{background-color:transparent}}
+@keyframes flash{from{background-color:var(--flash)}to{background-color:transparent}}
 
 @media (max-width:640px){
   header,.toolbar,section{padding-left:13px;padding-right:13px}
@@ -210,14 +271,36 @@ tbody tr:hover .cpbtn{color:var(--dim);border-color:var(--line)}
   *,*::before,*::after{animation-duration:.001ms !important;transition-duration:.001ms !important}
   .delta.down svg{transform:rotate(180deg)}
 }
-</style></head><body>
+</style>
+<script>
+/* 主题必须在 body 渲染前定下来，否则会先按默认色刷一帧再跳色。
+   取值顺序：用户上次的选择 > 系统偏好。这里只做 attr 赋值，画图标等
+   页面元素存在后再由主脚本处理。 */
+(function(){
+  var t = null;
+  // 1) 地址栏 ?theme=light|dark 优先级最高 —— 分享链接/截图时需要固定配色
+  try {
+    var q = new URLSearchParams(location.search).get('theme');
+    if (q === 'light' || q === 'dark') t = q;
+  } catch (e) {}
+  // 2) 上次的选择 3) 系统偏好
+  if (!t) { try { t = localStorage.getItem('slr.theme'); } catch (e) {} }
+  if (t !== 'light' && t !== 'dark') {
+    try { t = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'; }
+    catch (e) { t = 'dark'; }
+  }
+  document.documentElement.setAttribute('data-theme', t);
+})();
+</script>
+</head><body>
 
 <header>
   <div class="brand">
     <span class="dot" id="dot" aria-hidden="true"></span>
-    <h1>simple-llm-router <span id="inst">· 转发面板</span></h1>
+    <h1>simple-llm-router <span>· 转发面板</span></h1>
   </div>
   <div class="chips" id="meta"><span class="chip">连接中…</span></div>
+  <button class="themebtn" id="theme" type="button" aria-label="切换深色 / 浅色模式"></button>
 </header>
 
 <div class="toolbar">
@@ -358,7 +441,7 @@ tbody tr:hover .cpbtn{color:var(--dim);border-color:var(--line)}
   </div>
 </section>
 
-<section>
+<section id="detail">
   <h2>请求明细 <em id="h-req"></em>
     <span class="pager">
       <button id="pg-prev" type="button" disabled>‹ 上一页</button>
@@ -390,6 +473,44 @@ tbody tr:hover .cpbtn{color:var(--dim);border-color:var(--line)}
 
 <script>
 const $ = id => document.getElementById(id);
+
+/* ---------------- 主题切换 ---------------- */
+// 页面颜色全是 CSS 变量, 切换只改 <html data-theme> 一个属性;
+// 选择记在 localStorage (与首屏那段脚本用同一个 key)。
+const THEME_KEY = 'slr.theme';
+const ICON_SUN = '<svg viewBox="0 0 16 16" aria-hidden="true">'
+  + '<circle cx="8" cy="8" r="3.1" fill="none" stroke="currentColor" stroke-width="1.4"/>'
+  + '<path d="M8 1.6v1.6M8 12.8v1.6M1.6 8h1.6M12.8 8h1.6M3.5 3.5l1.1 1.1'
+  + 'M11.4 11.4l1.1 1.1M12.5 3.5l-1.1 1.1M4.6 11.4l-1.1 1.1" fill="none" '
+  + 'stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
+const ICON_MOON = '<svg viewBox="0 0 16 16" aria-hidden="true">'
+  + '<path d="M13 9.6A5.6 5.6 0 0 1 6.4 3a5.6 5.6 0 1 0 6.6 6.6z" fill="none" '
+  + 'stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
+function applyTheme(t){
+  document.documentElement.setAttribute('data-theme', t);
+  const b = $('theme');
+  if(!b) return;
+  // 图标 = 点击后要去的模式
+  const toLight = t !== 'light';
+  b.innerHTML = toLight ? ICON_SUN : ICON_MOON;
+  const label = toLight ? '切换到浅色模式' : '切换到深色模式';
+  b.title = label;
+  b.setAttribute('aria-label', label);
+}
+function currentTheme(){
+  return document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+}
+// 实例名只进浏览器标签标题: 同一台机器开多个面板时, 标签页比页面里
+// 那一行小字更容易一眼分辨 (h1 里已经有产品名, 不再重复)。
+function setDocTitle(name){
+  document.title = name + ' · simple-llm-router';
+}
+applyTheme(currentTheme());
+$('theme').addEventListener('click', function(){
+  const next = currentTheme() === 'light' ? 'dark' : 'light';
+  try { localStorage.setItem(THEME_KEY, next); } catch (e) {}
+  applyTheme(next);
+});
 
 /* ---------------- 可折叠模块 ---------------- */
 // 状态记在 localStorage, 刷新后保持; 默认展开。
@@ -819,7 +940,10 @@ async function tick(){
     // 实例标识: 同一台机器上可能同时跑着好几个实例 (不同目录、不同端口),
     // 面板长得一模一样, 没有这一格就只能靠端口号去猜自己在看哪一份数据。
     const INST = s.instance || {};
-    if(INST.name) $('inst').textContent = '· ' + INST.name;
+    // 实例名不再塞进 h1 —— 标题里已经有产品名了，再拼一次就是
+    // "simple-llm-router · simple-llm-router"。多实例的区分放在浏览器
+    // 标签标题里（同一台机器开多个面板时，标签页才是一眼能扫的地方）。
+    if(INST.name && INST.name !== 'simple-llm-router') setDocTitle(INST.name);
     const instChip = INST.name
       ? `<span class="chip" title="实例目录 ${esc(INST.dir||'')} · 数据库 ${esc(s.db_path||'')}`
         + `">实例 <b>${esc(INST.name)}:${INST.port||''}</b></span>`

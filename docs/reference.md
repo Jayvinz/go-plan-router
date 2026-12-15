@@ -268,6 +268,11 @@ simple-llm-router --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
 从局域网 `http://192.168.x.x` 打开面板时浏览器不给 `navigator.clipboard`，
 面板会自动回退到旧接口 —— 不需要 HTTPS，也不需要额外授权。
 
+**深色 / 浅色主题**：所有颜色都是 CSS 变量，右上角按钮只改 `<html data-theme>`，
+选择记在 `localStorage`；默认跟随系统 `prefers-color-scheme`，也可以用
+`?theme=light|dark` 固定（分享链接、截图时有用）。页头 `h1` 只写一次产品名，
+实例名放进浏览器标签标题 —— 同一台机器开多个面板时，标签页比页内的小字更容易分辨。
+
 **请求明细分页**：默认每页 50 条，标题右侧有上一页/下一页，并显示
 「第 x / y 页 · 共 N 条」。工具栏的时间范围、模型、状态、Key 四个筛选
 都会同时作用于明细和总数（`/api/requests` 的 `hours` / `offset` 参数，
