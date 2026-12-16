@@ -513,6 +513,102 @@ func TestIdleTimeoutEndsStream(t *testing.T) {
 	}
 }
 
+func TestClientCancelWhileWaitingHeadersRecords499WithoutBreaker(t *testing.T) {
+	// 上游先"想" 600ms 才回头；下游在等待期间取消。以前这种取消会被记成
+	// 502 context canceled，还会给熔断器记一次失败（阈值 1 就直接熔断）。
+	h := setup(t, mockupstream.Config{TTFTDelay: 600 * time.Millisecond},
+		"--breaker-threshold", "1", "--breaker-open", "30")
+	ctx, cancel := context.WithCancel(context.Background())
+	raw := `{"model":"m","messages":[{"role":"user","content":"hi"}]}`
+	req, err := http.NewRequestWithContext(ctx, "POST", h.url("/v1/chat/completions"),
+		strings.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	done := make(chan error, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		done <- err
+	}()
+	// 等上游确实收到请求（代理正卡在等响应头），再取消下游。
+	wait := time.Now().Add(2 * time.Second)
+	for len(h.mock.Calls()) == 0 {
+		if time.Now().After(wait) {
+			t.Fatal("等待上游收到请求超时")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		rows := h.rows()
+		if len(rows) == 1 && rows[0]["status"] != nil {
+			if rows[0]["status"] != int64(499) {
+				t.Fatalf("下游取消应记 499, 得到 %v (%v)", rows[0]["status"], rows[0]["error"])
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("等待 499 落库超时")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	stats := h.client.Stats(h.opts.Endpoints.Chat)
+	br := stats["breaker"].(map[string]any)
+	if br["state"] != "closed" || br["fails"] != 0 {
+		t.Fatalf("下游取消不该计入熔断: %+v", br)
+	}
+	if stats["failures"].(int64) != 0 {
+		t.Fatalf("下游取消不该计入池失败数: %v", stats["failures"])
+	}
+	if n := len(h.mock.Calls()); n != 1 {
+		t.Fatalf("取消后不该重试上游, 上游收到 %d 次", n)
+	}
+}
+
+func TestCountTokensCancelDoesNotTripBreaker(t *testing.T) {
+	h := setup(t, mockupstream.Config{TTFTDelay: 600 * time.Millisecond},
+		"--breaker-threshold", "1", "--breaker-open", "30")
+	ctx, cancel := context.WithCancel(context.Background())
+	raw := `{"model":"claude-haiku-5-5","messages":[{"role":"user","content":"hi"}]}`
+	req, err := http.NewRequestWithContext(ctx, "POST", h.url("/v1/messages/count_tokens"),
+		strings.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	done := make(chan error, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		done <- err
+	}()
+	wait := time.Now().Add(2 * time.Second)
+	for len(h.mock.Calls()) == 0 {
+		if time.Now().After(wait) {
+			t.Fatal("等待上游收到 count_tokens 请求超时")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	// 给代理侧一点时间处理这次取消（旧代码会在这时给熔断器记失败并直接打开）。
+	time.Sleep(150 * time.Millisecond)
+	br := h.client.Stats(h.opts.Endpoints.Messages)["breaker"].(map[string]any)
+	if br["state"] == "open" || br["fails"] != 0 {
+		t.Fatalf("count_tokens 的下游取消不该影响熔断: %+v", br)
+	}
+}
+
 func TestClientDisconnectRecords499(t *testing.T) {
 	h := setup(t, mockupstream.Config{ChunkDelay: 60 * time.Millisecond})
 	ctx, cancel := context.WithCancel(context.Background())

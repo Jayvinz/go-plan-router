@@ -30,6 +30,24 @@ import (
 // ErrIdle 表示流式读取时超过 IdleTimeout 没有新数据。
 var ErrIdle = errors.New("upstream stream idle timeout")
 
+// RequestError 是 Do 在拿到响应头之前失败时返回的错误，附带连接层的诊断信息。
+//
+// 只看 err.Error() 分不清失败发生在哪一段：是连连接都没拿到（DNS/建连/TLS/
+// 代理握手失败），还是拿到了连接但等响应头时被对端 EOF/重置。尤其要区分
+// Reused=true —— 那说明用的是池里的空闲连接，八成是对端悄悄把它关了，属于
+// 弱网/网关的空闲回收，和"上游挂了"是两回事。以前这些信息全丢，日志里只剩
+// 一句 context canceled / EOF，排查只能靠猜。
+type RequestError struct {
+	Err       error
+	Reused    bool    // 复用了池里的空闲连接
+	GotConn   bool    // 已经拿到连接（false = 失败发生在建连/握手阶段）
+	ConnMs    float64 // 从发起请求到拿到连接的耗时（含建连/TLS/代理握手）
+	ElapsedMs float64 // 从发起请求到失败的耗时
+}
+
+func (e *RequestError) Error() string { return e.Err.Error() }
+func (e *RequestError) Unwrap() error { return e.Err }
+
 // TimeoutError 带上是在哪一段超时的：connect / ttft / idle / body。
 type TimeoutError struct {
 	Kind string
@@ -205,6 +223,20 @@ func (b *Breaker) RecordFailure() {
 	b.mu.Unlock()
 }
 
+// ReleaseProbe 放弃当前半开探测：探测请求本身被下游取消，没有拿到任何关于
+// 上游的结论。既不记成功也不记失败，只是把探测名额还回去，让下一个请求
+// 可以继续探测 —— 否则 probing 永远是 true，熔断器会卡死在半开状态。
+func (b *Breaker) ReleaseProbe() {
+	if b.disabled {
+		return
+	}
+	b.mu.Lock()
+	if b.state == "half_open" && b.probing {
+		b.probing = false
+	}
+	b.mu.Unlock()
+}
+
 // State 返回给面板的状态。
 func (b *Breaker) State() map[string]any {
 	b.mu.Lock()
@@ -323,6 +355,10 @@ func round4(v float64) float64 {
 	return float64(int(v*10000+0.5)) / 10000
 }
 
+func msDur(d time.Duration) float64 {
+	return float64(d.Microseconds()) / 1000.0
+}
+
 // Close 关掉空闲连接。
 func (c *Client) Close() { c.transport.CloseIdleConnections() }
 
@@ -358,11 +394,22 @@ func (c *Client) Do(ctx context.Context, method, rawURL string,
 	c.Metrics.Requests.Add(1)
 	resp, err := c.http.Do(req)
 	if err != nil {
+		re := &RequestError{Err: err, Reused: reused, GotConn: !acqStart.IsZero(),
+			ElapsedMs: msDur(time.Since(start))}
+		if re.GotConn {
+			re.ConnMs = msDur(acqStart.Sub(start))
+		}
 		if kind, ok := IsTimeout(err); ok {
 			c.Metrics.NoteTimeout(kind)
-			return nil, &TimeoutError{Kind: kind, Err: err}
+			re.Err = &TimeoutError{Kind: kind, Err: err}
 		}
-		return nil, err
+		// 下游取消不算上游失败：它既不是传输层故障，也不该拉高面板的失败率。
+		// 超时、建连失败、等响应头时被重置都算 —— 以前这里从没累加过，
+		// 面板的 failure_rate 因此永远是 0。
+		if !errors.Is(err, context.Canceled) {
+			c.Metrics.Failures.Add(1)
+		}
+		return nil, re
 	}
 	if reused {
 		c.Metrics.Reused.Add(1)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -434,6 +435,33 @@ func TestBreakerLifecycle(t *testing.T) {
 	}
 }
 
+func TestBreakerReleaseProbe(t *testing.T) {
+	b := NewBreaker(1, 150*time.Millisecond)
+	b.RecordFailure() // 达到阈值 -> open
+	if ok, _ := b.Allow(); ok {
+		t.Fatal("熔断期内不该放行")
+	}
+	time.Sleep(180 * time.Millisecond)
+	if ok, _ := b.Allow(); !ok {
+		t.Fatal("冷却到期应放行一个探测请求")
+	}
+	if ok, _ := b.Allow(); ok {
+		t.Fatal("探测在飞时其余请求应被拒")
+	}
+	// 探测请求被下游取消：没有结论，退回探测名额，不能卡死在半开。
+	b.ReleaseProbe()
+	if ok, _ := b.Allow(); !ok {
+		t.Fatal("ReleaseProbe 后应允许下一个请求继续探测")
+	}
+	if st := b.State(); st["state"] != "half_open" {
+		t.Fatalf("放弃探测不该改变状态: %v", st)
+	}
+	b.RecordSuccess()
+	if ok, _ := b.Allow(); !ok {
+		t.Fatal("探测成功后应放行")
+	}
+}
+
 func TestBreakerDisabled(t *testing.T) {
 	b := NewBreaker(0, time.Second)
 	for i := 0; i < 10; i++ {
@@ -441,6 +469,65 @@ func TestBreakerDisabled(t *testing.T) {
 	}
 	if ok, _ := b.Allow(); !ok {
 		t.Fatal("threshold=0 表示显式关闭熔断，不该拦")
+	}
+}
+
+func TestDoErrorCarriesConnDiagnostics(t *testing.T) {
+	// 还没拿到连接就失败：指向一个没人监听的端口。
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead := ln.Addr().String()
+	_ = ln.Close()
+	c := newTestClient(config.ProxyConfig{}, time.Second)
+	defer c.Close()
+	_, err = c.Do(context.Background(), "GET", "http://"+dead+"/", nil, nil)
+	var re *RequestError
+	if !errors.As(err, &re) {
+		t.Fatalf("应返回 *RequestError, 得到 %T %v", err, err)
+	}
+	if re.GotConn || re.Reused {
+		t.Fatalf("建连失败不该标记拿到连接: %+v", re)
+	}
+	if re.ElapsedMs <= 0 {
+		t.Fatalf("应记录耗时: %+v", re)
+	}
+
+	// 拿到了连接但等响应头超时：包一层 RequestError 后仍要被 IsTimeout 识别。
+	block := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-block:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() { close(block); srv.Close() })
+	fast := New(Config{ConnectTimeout: time.Second, TTFTimeout: 60 * time.Millisecond,
+		IdleTimeout: time.Second, PoolIdle: 30 * time.Second, MaxIdlePerHost: 4,
+		KeepAlive: true, BreakerThreshold: 0, BreakerOpen: time.Second})
+	defer fast.Close()
+	_, err = fast.Do(context.Background(), "GET", srv.URL, nil, nil)
+	if kind, ok := IsTimeout(err); !ok || kind != "ttft" {
+		t.Fatalf("等响应头超时应仍被 IsTimeout 识别为 ttft: %v", err)
+	}
+	if !errors.As(err, &re) || !re.GotConn {
+		t.Fatalf("等响应头超时应标记已拿到连接: %+v", re)
+	}
+	if st := fast.Stats(srv.URL); st["failures"].(int64) < 1 {
+		t.Fatalf("真实失败应计入 metrics.failures: %v", st)
+	}
+
+	// 下游取消不算上游失败，也不该累加失败数。
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c2 := newTestClient(config.ProxyConfig{}, time.Second)
+	defer c2.Close()
+	if _, err := c2.Do(ctx, "GET", srv.URL, nil, nil); err == nil {
+		t.Fatal("已取消的 ctx 应失败")
+	}
+	if st := c2.Stats(srv.URL); st["failures"].(int64) != 0 {
+		t.Fatalf("下游取消不该计入 metrics.failures: %v", st)
 	}
 }
 

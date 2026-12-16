@@ -244,9 +244,12 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 			} else {
 				breaker.RecordSuccess()
 			}
-		} else {
-			// 连不上 / 超时 / 返回的不是 JSON -> 上游确实不健康
+		} else if !callerCanceled(r, err) {
+			// 连不上 / 超时 / 返回的不是 JSON -> 上游确实不健康。
+			// 下游自己取消的那一次不算，不能让它给熔断器记失败。
 			breaker.RecordFailure()
+		} else {
+			breaker.ReleaseProbe()
 		}
 	}
 	cached := s.store.Models()

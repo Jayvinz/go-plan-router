@@ -652,6 +652,21 @@ first-token instant to measure, so the total duration is used as an
 approximation and the number reads low (it includes upstream queuing). It does
 not mean decoding stalled.
 
+When the upstream fails before response headers (connect failure, header
+timeout, connection reset), prod also leaves one `[ERR ]` line; a downstream
+cancellation adds `[CANCEL]` in debug (recorded as `499`, not counted by the
+breaker):
+
+```
+[ERR ] e1b3247918 upstream request failed conn=reuse acq=0.2ms total=252.0ms err=EOF
+```
+
+`conn=reuse` means an idle pooled connection was reused — an EOF while waiting
+for headers usually means the gateway/peer silently closed that idle connection,
+a completely different case from "the upstream process is down"; `conn=new`
+means a fresh connection failed after being established; `conn=none` means no
+connection was obtained at all (DNS / dial / TLS / proxy handshake).
+
 The `[REQ ]` line can carry a trailing **session lineage** segment, but only
 when the client actually sends those headers:
 
@@ -1062,6 +1077,10 @@ closed --N consecutive failures--> open --cooldown M seconds--> half_open
 - Counted as failure: connect/read errors, timeouts, upstream `502 / 503 / 504`.
 - Not counted: `401 / 402 / 403 / 429` — those belong to keys, and the key pool
   handles them. One rate-limited key does not mean the upstream is down.
+- Also not counted: **downstream cancellation / disconnect** (client abort,
+  recorded as `499`) — the upstream never answered, so there is no evidence it
+  is down. If the cancelled request was the half-open probe, only the probe slot
+  is released; neither success nor failure is recorded.
 - While open, requests are **not sent at all**: the proxy answers `503` with
   `Retry-After` and records a 503 row, visible in the panel.
 - The model catalog answers **straight from the local cache** while open

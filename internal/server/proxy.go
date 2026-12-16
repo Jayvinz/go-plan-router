@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -139,6 +140,12 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 	headers := s.upstreamHeaders(r, usage.ProtoMessages, acq.Key, sid, false)
 	resp, err := s.client.Do(r.Context(), "POST", endpoint, payload, headers)
 	if err != nil {
+		// 下游已经走了：不是上游的问题，不计熔断，也没有必要再写响应。
+		if callerCanceled(r, err) {
+			breaker.ReleaseProbe()
+			return
+		}
+		s.logUpstreamFailure("count_tokens", err)
 		breaker.RecordFailure()
 		kind, isTimeout := upstream.IsTimeout(err)
 		if isTimeout {
@@ -152,6 +159,10 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = resp.Body.Close() }()
 	data, readErr := s.client.ReadAll(resp.Body, s.opts.TimeoutTTFT)
 	if readErr != nil {
+		if callerCanceled(r, readErr) {
+			breaker.ReleaseProbe()
+			return
+		}
 		breaker.RecordFailure()
 		s.writeErr(w, 502, "upstream read failed: "+readErr.Error(), "upstream_error")
 		return
@@ -387,6 +398,25 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 		resp, lastErr = s.client.Do(r.Context(), "POST", endpoint, payload,
 			s.upstreamHeaders(r, proto, acq.Key, sid, stream))
 		if lastErr != nil {
+			// 下游在等上游响应头期间取消（客户端中断 / 超时断开）。这是客户端
+			// 侧的取消，不是上游不可用：不能计入熔断，也不该往已经断开的连接
+			// 写 502 —— 以前这里会把一次客户端中断记成 502 context canceled，
+			// 还顺手给熔断器记一次失败。unreachable 的 502 只留给真正打不通
+			// 或被上游重置的请求。
+			if callerCanceled(r, lastErr) {
+				// 如果这次恰好是半开状态的探测请求，要把探测名额还回去，
+				// 否则熔断器会卡在半开（probe 永远在飞，后续全被拒）。
+				breaker.ReleaseProbe()
+				s.store.Finish(rowid, store.FinishArgs{Status: 499,
+					DurationMs: msSince(t0), Error: "client disconnected",
+					KeyID: acq.Kid})
+				if s.opts.Debug() {
+					s.log.Emit(fmt.Sprintf("[CANCEL] %s 等上游响应头时下游取消, 记 499 不计熔断 | %s",
+						rid, describeUpstreamErr(lastErr)), logx.LevelDebug)
+				}
+				return
+			}
+			s.logUpstreamFailure(rid, lastErr)
 			break
 		}
 		if resp.Status >= 200 && resp.Status < 300 {
@@ -482,6 +512,15 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 		data, readErr := s.client.ReadAll(resp.Body, s.opts.TimeoutTTFT)
 		_ = resp.Body.Close()
 		if readErr != nil {
+			// 读 body 期间下游取消：上游请求随 ctx 一起被取消，错误的来源是
+			// 下游断开而不是上游坏掉。同上，记 499、不计熔断。
+			if callerCanceled(r, readErr) {
+				breaker.ReleaseProbe()
+				s.store.Finish(rowid, store.FinishArgs{Status: 499,
+					DurationMs: msSince(t0), Error: "client disconnected",
+					KeyID: acq.Kid})
+				return
+			}
 			breaker.RecordFailure()
 			if kind, isTimeout := upstream.IsTimeout(readErr); isTimeout {
 				s.client.Metrics.NoteTimeout("body")
@@ -685,6 +724,47 @@ func (s *Server) endpointFor(proto string) string {
 // 上游抖一下就把所有 key 判死。
 func isKeyFault(status int) bool {
 	return status == 401 || status == 402 || status == 403 || status == 429
+}
+
+// callerCanceled 判断这次上游失败是不是"下游已经走了"造成的。
+//
+// 下游断开（或它自己的超时到期）时 net/http 会取消请求 ctx，正在进行的
+// Do 或读 body 随之返回 context canceled / 连接写错误。它不是上游不可用：
+// 既不能计入熔断，也不该再往已断开的连接回 502。
+func callerCanceled(r *http.Request, err error) bool {
+	return r.Context().Err() != nil || errors.Is(err, context.Canceled)
+}
+
+// describeUpstreamErr 把 Do 的失败渲染成一行可排查的诊断：
+//
+//	conn=reuse acq=0.2ms total=252.0ms err=...（复用池里的空闲连接）
+//	conn=new   acq=20.0ms total=252.0ms err=...（新建连接后失败）
+//	conn=none  total=5000.0ms err=...（还没拿到连接就失败了：DNS/建连/TLS/代理）
+//
+// conn=reuse 尤其重要：复用的空闲连接在等响应头时 EOF 通常是网关/对端把它
+// 悄悄回收了，和"上游进程挂了"的处置完全不同。
+func describeUpstreamErr(err error) string {
+	var re *upstream.RequestError
+	if !errors.As(err, &re) {
+		return fmt.Sprintf("conn=unknown err=%v", err)
+	}
+	switch {
+	case re.GotConn && re.Reused:
+		return fmt.Sprintf("conn=reuse acq=%.1fms total=%.1fms err=%v",
+			re.ConnMs, re.ElapsedMs, err)
+	case re.GotConn:
+		return fmt.Sprintf("conn=new acq=%.1fms total=%.1fms err=%v",
+			re.ConnMs, re.ElapsedMs, err)
+	default:
+		return fmt.Sprintf("conn=none total=%.1fms err=%v", re.ElapsedMs, err)
+	}
+}
+
+// logUpstreamFailure 在上游连接 / 等响应头失败时留一行日志。
+// 这条路径以前只写库、不打日志，事后只能在指标里看到一条 502，看不到失败
+// 发生在建连、复用还是等响应头，也看不到耗时。
+func (s *Server) logUpstreamFailure(tag string, err error) {
+	s.log.Warn("[ERR ] %s upstream request failed %s", tag, describeUpstreamErr(err))
 }
 
 func boolInt(b bool) int {

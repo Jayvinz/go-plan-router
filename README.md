@@ -525,7 +525,8 @@ UPSTREAM_PROXY_ENABLED=1                    # 设 0 临时关掉，不必删地�
 **上游熔断。** 连续 5 次网络错误 / `502` / `503` / `504` 后进入熔断，默认 15 秒内
 **直接**返回 `503` + `Retry-After`，不再打上游；冷却后放一个探测请求，成功即恢复。
 `401/402/403/429` 是 key 的问题，交给 key 池淘汰，不触发熔断 —— 一个号被限流
-不代表整台上游挂了。`UPSTREAM_BREAKER_THRESHOLD`（0 = 关闭）/
+不代表整台上游挂了。客户端自己中断/断开记 `499`，同样不算上游失败、不触发
+熔断。`UPSTREAM_BREAKER_THRESHOLD`（0 = 关闭）/
 `UPSTREAM_BREAKER_OPEN_SECONDS`，命令行 `--breaker-threshold` / `--breaker-open`。
 
 模型目录端点和 chat 落在同一台机器（同 `host:port`）时**共用同一个熔断器**：上游
