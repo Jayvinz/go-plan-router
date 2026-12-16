@@ -365,6 +365,8 @@ Timeouts are recorded as `504` with the stage named (`connect` / `ttft` / `idle`
 `body`). A breaker trips after 5 consecutive network errors / `502`-`504` and
 fast-fails with `Retry-After`; `401/402/403/429` are key problems and go to the
 key pool instead — one throttled account does not mean the upstream is down.
+Client-side aborts (recorded as `499`) are not counted either and do not trip
+the breaker.
 `/api/summary`'s `pool` object and `/health` expose reuse rate, failure rate,
 per-stage timeout counts and breaker state.
 
