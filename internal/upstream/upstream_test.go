@@ -750,3 +750,224 @@ func TestStreamCoalescedGraceReleasesHeldChunk(t *testing.T) {
 		t.Fatalf("后续块应正常下发, got=%q", got)
 	}
 }
+
+// startFlakyConnectProxy 起一个最小 HTTP 代理：前 dropFirst 条 TCP 连接读完
+// CONNECT 请求行后直接断开（客户端在代理握手阶段拿到 EOF，模拟节点/代理抖动），
+// 之后的连接正常建立隧道转发。
+func startFlakyConnectProxy(t *testing.T, dropFirst int32) (string, *atomic.Int32) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var accepts atomic.Int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				n := accepts.Add(1)
+				br := bufio.NewReader(c)
+				line, err := br.ReadString('\n')
+				if err != nil {
+					return
+				}
+				var target string
+				if _, err := fmt.Sscanf(line, "CONNECT %s", &target); err != nil {
+					return
+				}
+				for {
+					h, err := br.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if strings.TrimSpace(h) == "" {
+						break
+					}
+				}
+				if n <= dropFirst {
+					return // 直接断开：客户端在 CONNECT 握手阶段看到 EOF
+				}
+				dst, err := net.Dial("tcp", target)
+				if err != nil {
+					_, _ = fmt.Fprint(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+					return
+				}
+				defer func() { _ = dst.Close() }()
+				_, _ = fmt.Fprint(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				go func() { _, _ = io.Copy(dst, br) }()
+				_, _ = io.Copy(c, dst)
+			}(conn)
+		}
+	}()
+	return ln.Addr().String(), &accepts
+}
+
+func flakyProxyClient(t *testing.T, addr string, retries int) *Client {
+	t.Helper()
+	host, port, _ := net.SplitHostPort(addr)
+	var p int
+	_, _ = fmt.Sscanf(port, "%d", &p)
+	c := New(Config{
+		Proxy:            config.ProxyConfig{Scheme: "http", Host: host, Port: p, Enabled: true},
+		ConnectTimeout:   3 * time.Second,
+		TTFTimeout:       3 * time.Second,
+		IdleTimeout:      2 * time.Second,
+		PoolIdle:         30 * time.Second,
+		MaxIdlePerHost:   8,
+		KeepAlive:        true,
+		BreakerThreshold: 2,
+		BreakerOpen:      time.Second,
+		RetryConn:        retries,
+	})
+	t.Cleanup(c.Close)
+	return c
+}
+
+// TestDoRetriesConnStageFailure 守住：建连阶段失败（请求字节未发出）会重试，
+// 并且重试成功后对调用方就是一次正常成功。
+func TestDoRetriesConnStageFailure(t *testing.T) {
+	backend := startEchoBackend(t)
+	addr, accepts := startFlakyConnectProxy(t, 1)
+	c := flakyProxyClient(t, addr, 2)
+
+	resp, err := c.Do(context.Background(), "GET", backend.URL, nil, nil)
+	if err != nil {
+		t.Fatalf("建连阶段失败后应重试成功, 得到 %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := c.ReadAll(resp.Body, time.Second)
+	if string(body) != "pong" {
+		t.Fatalf("body = %q", body)
+	}
+	if got := accepts.Load(); got != 2 {
+		t.Fatalf("应尝试 2 次建连, 实际 %d", got)
+	}
+	if resp.Attempts != 2 {
+		t.Fatalf("Attempts = %d, 应为 2", resp.Attempts)
+	}
+	st := c.Stats("")
+	if st["retries"].(int64) != 1 || st["requests"].(int64) != 2 {
+		t.Fatalf("重试指标不对: retries=%v requests=%v", st["retries"], st["requests"])
+	}
+}
+
+// TestDoConnRetryExhaustedReportsStage 守住：重试用尽后仍返回错误，且诊断
+// 能标出失败阶段（proxy_connect）与总尝试次数。
+func TestDoConnRetryExhaustedReportsStage(t *testing.T) {
+	backend := startEchoBackend(t)
+	addr, accepts := startFlakyConnectProxy(t, 99)
+	c := flakyProxyClient(t, addr, 2)
+
+	_, err := c.Do(context.Background(), "GET", backend.URL, nil, nil)
+	if err == nil {
+		t.Fatal("代理一直断开时应当失败")
+	}
+	var re *RequestError
+	if !errors.As(err, &re) {
+		t.Fatalf("应返回 *RequestError, 得到 %T %v", err, err)
+	}
+	if re.GotConn || re.Stage != "proxy_connect" {
+		t.Fatalf("阶段应为 proxy_connect 且尚未拿到连接: %+v", re)
+	}
+	if re.Attempts != 3 {
+		t.Fatalf("Attempts = %d, 应为 3（1 次 + 2 次重试）", re.Attempts)
+	}
+	if got := accepts.Load(); got != 3 {
+		t.Fatalf("应尝试 3 次建连, 实际 %d", got)
+	}
+	st := c.Stats("")
+	if st["retries"].(int64) != 2 || st["requests"].(int64) != 3 || st["failures"].(int64) != 3 {
+		t.Fatalf("失败重试的指标不对: %v", st)
+	}
+}
+
+// TestDoDoesNotRetryAfterConnEstablished 守住：拿到连接之后的失败不重试 ——
+// 那时请求字节已经可能发出去，重试会有重复生成/重复计费的风险。
+func TestDoDoesNotRetryAfterConnEstablished(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close() // 读完请求后直接断掉，客户端等响应头时 EOF
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	c := New(Config{
+		ConnectTimeout: 3 * time.Second, TTFTimeout: 3 * time.Second,
+		IdleTimeout: 2 * time.Second, PoolIdle: 30 * time.Second,
+		MaxIdlePerHost: 8, KeepAlive: true, BreakerThreshold: 2,
+		BreakerOpen: time.Second, RetryConn: 2,
+	})
+	defer c.Close()
+
+	_, err := c.Do(context.Background(), "GET", srv.URL, nil, nil)
+	if err == nil {
+		t.Fatal("对端断连时应当失败")
+	}
+	var re *RequestError
+	if !errors.As(err, &re) || !re.GotConn || re.Stage != "response" || re.Attempts != 1 {
+		t.Fatalf("拿到连接后失败不该重试: %+v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("上游只该被请求 1 次, 实际 %d", hits.Load())
+	}
+}
+
+// TestDoDoesNotRetryTimeouts 守住：超时不重试（已等完一整个超时预算，再等会
+// 把下游拖得更久），且建连阶段超时归为 connect。
+func TestDoDoesNotRetryTimeouts(t *testing.T) {
+	block := make(chan struct{})
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		select {
+		case <-block:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() { close(block); srv.Close() })
+	c := New(Config{
+		ConnectTimeout: time.Second, TTFTimeout: 60 * time.Millisecond,
+		IdleTimeout: time.Second, PoolIdle: 30 * time.Second,
+		MaxIdlePerHost: 4, KeepAlive: true, BreakerThreshold: 2,
+		BreakerOpen: time.Second, RetryConn: 2,
+	})
+	defer c.Close()
+
+	_, err := c.Do(context.Background(), "GET", srv.URL, nil, nil)
+	if kind, ok := IsTimeout(err); !ok || kind != "ttft" {
+		t.Fatalf("等响应头超时应被识别为 ttft: %v", err)
+	}
+	var re *RequestError
+	if !errors.As(err, &re) || re.Attempts != 1 {
+		t.Fatalf("超时不该重试: %+v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("上游只该被请求 1 次, 实际 %d", hits.Load())
+	}
+	if st := c.Stats(""); st["retries"].(int64) != 0 {
+		t.Fatalf("超时不该产生重试计数: %v", st)
+	}
+}
+
+func TestRetryableConnFailure(t *testing.T) {
+	if !retryableConnFailure(&RequestError{Err: io.EOF}) {
+		t.Fatal("没拿到连接的 EOF 应可重试")
+	}
+	if retryableConnFailure(&RequestError{Err: io.EOF, GotConn: true}) {
+		t.Fatal("拿到连接后的 EOF 不该重试")
+	}
+	if retryableConnFailure(&RequestError{Err: &TimeoutError{Kind: "connect", Err: io.EOF}}) {
+		t.Fatal("超时不该重试")
+	}
+	if retryableConnFailure(&RequestError{Err: context.Canceled}) {
+		t.Fatal("下游取消不该重试")
+	}
+}

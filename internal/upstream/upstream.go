@@ -42,8 +42,20 @@ type RequestError struct {
 	Reused    bool    // 复用了池里的空闲连接
 	GotConn   bool    // 已经拿到连接（false = 失败发生在建连/握手阶段）
 	ConnMs    float64 // 从发起请求到拿到连接的耗时（含建连/TLS/代理握手）
-	ElapsedMs float64 // 从发起请求到失败的耗时
+	ElapsedMs float64 // 从首次发起请求到最终失败的累计耗时（含重试）
+	Stage     string  // 失败阶段：dial / proxy_dial / proxy_connect / proxy_socks / tls / response / canceled
+	Attempts  int     // 一共尝试了几次（含重试）
 }
+
+// stageErr 给拨号 / 代理握手阶段的错误打上阶段标记。Error() 原样返回内层
+// 错误，对外文案不变；只有诊断日志会读 Stage。
+type stageErr struct {
+	stage string
+	err   error
+}
+
+func (e *stageErr) Error() string { return e.err.Error() }
+func (e *stageErr) Unwrap() error { return e.err }
 
 func (e *RequestError) Error() string { return e.Err.Error() }
 func (e *RequestError) Unwrap() error { return e.Err }
@@ -93,16 +105,21 @@ type Config struct {
 	KeepAlive        bool
 	BreakerThreshold int
 	BreakerOpen      time.Duration
+	// RetryConn 是建连阶段失败（还没拿到可用连接、请求字节一个都没发出）后的
+	// 额外重试次数。0 表示不重试。拿到连接之后的失败一律不重试（请求可能已
+	// 被上游处理，重试有重复生成/重复计费的风险）。
+	RetryConn int
 }
 
 // Response 是一次上游响应的元信息 + 可读 body。
 type Response struct {
-	Status int
-	Header http.Header
-	Body   io.ReadCloser
-	Reused bool
-	AcqMs  float64
-	HdrMs  float64
+	Status   int
+	Header   http.Header
+	Body     io.ReadCloser
+	Reused   bool
+	AcqMs    float64
+	HdrMs    float64
+	Attempts int // 最终成功这发是第几次尝试（>1 表示建连失败后重试过）
 }
 
 // Metrics 是给面板看的池指标。
@@ -265,6 +282,9 @@ type Client struct {
 
 // New 造一个客户端。
 func New(cfg Config) *Client {
+	if cfg.RetryConn < 0 {
+		cfg.RetryConn = 0
+	}
 	c := &Client{cfg: cfg, breakers: map[string]*Breaker{}}
 	dialer := &net.Dialer{
 		Timeout:   cfg.ConnectTimeout,
@@ -369,7 +389,47 @@ func (c *Client) Close() { c.transport.CloseIdleConnections() }
 //	建连   -> Dialer.Timeout / TLSHandshakeTimeout（含代理握手）
 //	等响应头 -> Transport.ResponseHeaderTimeout
 //	读 body -> 由 Stream 的 idle 看门狗负责
+//
+// 建连阶段失败（还没拿到连接、请求字节一个都没发出去）会按 Config.RetryConn
+// 重试：弱网 / 代理节点抖动时这类 EOF 往往换个新连接就好，而且重试绝对安全
+// —— 上游还没收到任何字节，不会重复生成、不会重复计费。拿到连接之后的失败
+// 不重试（请求可能已经被上游处理）。
 func (c *Client) Do(ctx context.Context, method, rawURL string,
+	body []byte, headers map[string]string) (*Response, error) {
+
+	maxAttempts := c.cfg.RetryConn + 1
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	first := time.Now()
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if attempt > 1 {
+			if ctx.Err() != nil {
+				return nil, lastErr
+			}
+			c.Metrics.Retries.Add(1)
+		}
+		resp, err := c.doOnce(ctx, method, rawURL, body, headers)
+		if err == nil {
+			resp.Attempts = attempt
+			return resp, nil
+		}
+		lastErr = err
+		var re *RequestError
+		if errors.As(err, &re) {
+			re.Attempts = attempt
+			re.ElapsedMs = msDur(time.Since(first))
+		}
+		if !retryableConnFailure(err) || attempt >= maxAttempts {
+			return nil, lastErr
+		}
+	}
+	return nil, lastErr
+}
+
+// doOnce 是 Do 的单次尝试。
+func (c *Client) doOnce(ctx context.Context, method, rawURL string,
 	body []byte, headers map[string]string) (*Response, error) {
 
 	req, err := http.NewRequestWithContext(ctx, method, rawURL, bytes.NewReader(body))
@@ -399,7 +459,12 @@ func (c *Client) Do(ctx context.Context, method, rawURL string,
 		if re.GotConn {
 			re.ConnMs = msDur(acqStart.Sub(start))
 		}
+		re.Stage = failureStage(err, re.GotConn)
 		if kind, ok := IsTimeout(err); ok {
+			// 还没拿到连接就超时是建连超时（connect），拿到连接后是等响应头超时。
+			if !re.GotConn && kind == "ttft" {
+				kind = "connect"
+			}
 			c.Metrics.NoteTimeout(kind)
 			re.Err = &TimeoutError{Kind: kind, Err: err}
 		}
@@ -426,6 +491,48 @@ func (c *Client) Do(ctx context.Context, method, rawURL string,
 	}
 	return &Response{Status: resp.StatusCode, Header: resp.Header,
 		Body: resp.Body, Reused: reused, AcqMs: acq, HdrMs: hdr}, nil
+}
+
+// retryableConnFailure 判断一次 Do 失败是否属于“还没拿到可用连接、请求字节
+// 一个都没发出去”的建连阶段失败 —— 只有这类失败可以安全重试：
+//   - GotConn=false：连接都没拿到，更谈不上把请求写出去；
+//   - 不是下游取消（ctx 已经没了，重试没有意义，要立刻收手）；
+//   - 不是超时（已经等完一整个超时预算，再重试会把下游拖得更久）。
+func retryableConnFailure(err error) bool {
+	var re *RequestError
+	if !errors.As(err, &re) || re.GotConn {
+		return false
+	}
+	if _, isTimeout := IsTimeout(err); isTimeout {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return true
+}
+
+// failureStage 把 Do 的失败归到具体阶段，供诊断日志区分：
+//
+//	canceled      —— 下游取消（请求 ctx 已结束）
+//	dial          —— 直连 TCP 建连失败
+//	proxy_dial    —— 连不上本地代理
+//	proxy_connect —— HTTP 代理 CONNECT 隧道握手失败
+//	proxy_socks   —— SOCKS5 握手失败
+//	tls           —— TCP/隧道已通，但到目标的 TLS 握手失败（或被断开）
+//	response      —— 已拿到连接，写请求 / 等响应头期间失败
+func failureStage(err error, gotConn bool) string {
+	if gotConn {
+		return "response"
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return "canceled"
+	}
+	var se *stageErr
+	if errors.As(err, &se) {
+		return se.stage
+	}
+	return "tls"
 }
 
 // ReadAll 读完 body，每两个 chunk 之间受 idle 预算约束。
@@ -605,27 +712,31 @@ type proxyDialer struct {
 func (d *proxyDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	p := d.cfg.Proxy
 	if !p.Enabled || p.Host == "" {
-		return d.base.DialContext(ctx, network, addr)
+		conn, err := d.base.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, &stageErr{stage: "dial", err: err}
+		}
+		return conn, nil
 	}
 	proxyAddr := net.JoinHostPort(p.Host, strconv.Itoa(p.Port))
 	if p.IsSOCKS {
 		conn, err := d.base.DialContext(ctx, network, proxyAddr)
 		if err != nil {
-			return nil, err
+			return nil, &stageErr{stage: "proxy_dial", err: err}
 		}
 		if err := socks5Handshake(conn, addr, p, d.cfg.ConnectTimeout); err != nil {
 			_ = conn.Close()
-			return nil, err
+			return nil, &stageErr{stage: "proxy_socks", err: err}
 		}
 		return conn, nil
 	}
 	conn, err := d.base.DialContext(ctx, network, proxyAddr)
 	if err != nil {
-		return nil, err
+		return nil, &stageErr{stage: "proxy_dial", err: err}
 	}
 	if err := httpConnect(conn, addr, p, d.cfg.ConnectTimeout); err != nil {
 		_ = conn.Close()
-		return nil, err
+		return nil, &stageErr{stage: "proxy_connect", err: err}
 	}
 	return conn, nil
 }

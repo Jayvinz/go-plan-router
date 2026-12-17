@@ -640,7 +640,11 @@ simple-llm-router --log-mode debug --log-file app.log
 
 `conn=reuse` 表示复用了池里的空闲连接 —— 等响应头时 EOF 多半是网关/对端把空闲
 连接悄悄回收了，和「上游进程挂了」处置完全不同；`conn=new` 是新建连接后失败；
-`conn=none` 是连连接都没拿到（DNS / 建连 / TLS / 代理握手）。
+`conn=none` 是连连接都没拿到（DNS / 建连 / TLS / 代理握手），后面跟
+`stage=...` 细分：`dial` 直连建连失败、`proxy_dial` 连不上本地代理、
+`proxy_connect` 代理 CONNECT 握手失败、`proxy_socks` SOCKS5 握手失败、`tls`
+到目标的 TLS 握手被断开；建连阶段失败重试过仍失败时行尾还有 `tries=N`
+（此时 `total=` 是含重试的累计耗时）。
 
 `[REQ ]` 行尾可能多出一段**会话血缘**，仅当客户端主动发了相关头时出现：
 
@@ -959,7 +963,7 @@ UPSTREAM_PROXY_ENABLED=0                      # 临时关掉，地址保留
 [proxy] 上游     https://api.example.com/v1/chat/completions
 [proxy] 上游代理 http://127.0.0.1:7890
 [proxy] 超时     建连 15s / 首字 65s / 流内 35s
-[proxy] 连接     池空闲 90s · TCP keepalive 开
+[proxy] 连接     池空闲 90s · TCP keepalive 开 · 建连重试 2 次
 [proxy] 熔断     5 次连续失败 -> 快速失败 15s
 ```
 
@@ -999,6 +1003,22 @@ UPSTREAM_PROXY_ENABLED=0                      # 临时关掉，地址保留
   这里配了 `tls.NewLRUClientSessionCache`：1.3 走 PSK、1.2 走 session
   ticket，池空之后的第一条连接也只要 1 个往返。同一网关实测完整握手
   0.5–5.9s、TTFB 只有 0.6s —— 弱网里最该省的就是握手这一段。
+
+### 建连阶段重试
+
+还没拿到可用连接就失败的请求（`conn=none`：连不上本地代理、代理 CONNECT
+握手失败、到目标的 TLS 握手被断开），请求字节一个都没发出去 —— 这时自动换
+一条新连接重试，上游根本没收到过任何东西，不会重复生成、不会重复计费。
+
+- 默认重试 2 次（最多 3 次建连）：`UPSTREAM_CONN_RETRIES`（`0` 关闭）或
+  `--conn-retries`。
+- **只有** `conn=none` 且不是超时、不是下游取消的失败才重试；拿到连接之后
+  的失败（`conn=new` / `conn=reuse` 等响应头时 EOF、`ttft` 超时等）一律不
+  重试 —— 那时请求可能已被上游处理，重试有重复生成/重复计费的风险。
+- 超时不重试：已经等完一整个超时预算，再等只会把下游拖得更久。
+- 重试成功后对调用方就是一次普通成功，不记熔断失败；`[UP ]` 行尾会多一个
+  `tries=N`，池指标 `retries` 加一。重试用尽仍失败时 `[ERR ]` 行带
+  `tries=N` 与累计耗时。
 
 ### 上游熔断
 
@@ -1090,6 +1110,7 @@ simple-llm-router version
   --no-keepalive        关闭上游连接的 TCP keepalive
   --breaker-threshold N 连续失败多少次后熔断上游 (默认 5; 0 = 关闭)
   --breaker-open SEC    熔断后快速失败持续秒数 (默认 15)
+  --conn-retries N      建连阶段失败（请求未发出）时的重试次数 (默认 2; 0 = 不重试)
   --access-key KEY      启用下游访问鉴权, 客户端需带该口令 (可重复)
   --public              强制关闭访问鉴权, 覆盖 PROXY_ACCESS_KEYS
   --log-mode MODE       prod | debug            (默认 prod)
@@ -1127,6 +1148,7 @@ Go 的 `flag` 包同时接受 `-port` 和 `--port`，两种写法都对。
 | `UPSTREAM_POOL_IDLE_SECONDS`、`UPSTREAM_POOL_MAX_IDLE` | 连接池空闲回收时间与空闲连接上限 |
 | `UPSTREAM_TCP_KEEPALIVE` | `0` 关闭 TCP keepalive，默认开 |
 | `UPSTREAM_BREAKER_THRESHOLD`、`UPSTREAM_BREAKER_OPEN_SECONDS` | 熔断阈值与冷却秒数，阈值 `0` = 关闭 |
+| `UPSTREAM_CONN_RETRIES` | 建连阶段失败（请求未发出）的重试次数，默认 2，`0` = 不重试 |
 | `UPSTREAM_URL` | 上一版的完整 chat 地址别名，仍兼容；有 `UPSTREAM_BASE_URL` 时忽略 |
 | `OPENCODE_UPSTREAM`、`OPENCODE_UPSTREAM_MODELS` 等 `OPENCODE_*` | 老名，仍兼容；与通用名冲突时通用名优先 |
 
