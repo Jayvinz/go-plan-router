@@ -65,6 +65,23 @@ So something has to sit in between: accept the request, add the header, send it
 upstream, stream the answer back. The dashboard and the cache diagnostics grow on
 top of that — once requests pass through your own process, recording them is free.
 
+Two more motivations shaped the project beyond that first dead end:
+
+- **Making OpenDesign usable on mainland China networks.** OpenDesign's API is
+  unreliable there: handshakes take a long time and first-token and token
+  throughput suffer badly. Sending upstream requests through a local proxy
+  (HTTP CONNECT / SOCKS5) makes the handshake and streaming noticeably steadier
+  and restores normal speed. [Upstream network proxy](#upstream-network-proxy)
+  is therefore not a bonus but a prerequisite for usable performance on a weak
+  cross-border link.
+- **Stacking entry-level plans into a high quota.** The cheapest plans from
+  OpenDesign, OpenCode Go, Command Gota and similar services are modest on their
+  own; buying several and combining them is the most cost-effective route to a
+  large DeepSeek quota. The project therefore supports multi-key rotation
+  (`serial`) and weighted balancing (`balance`) natively, pinning a session to
+  one key to preserve upstream prefix caching (see
+  [Multiple upstream keys](#multiple-upstream-keys)).
+
 ---
 
 ## Quick start
