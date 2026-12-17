@@ -628,6 +628,11 @@ simple-llm-router --log-mode debug --log-file app.log
 | `ttft` | → 第一个有内容的 token | 与 `hdr` 差距大说明上游在慢慢吐字 |
 | `gen` | `ttft` → 流结束 | 纯解码时间，用来算 `decode` 吞吐 |
 
+触发过建连重试时，`[UP ]` 与 `[TIME]` 里的 `hdr` / `acq` 是**最后一次成功
+尝试**的耗时（从该次尝试发起算），而 `ttft` / `total` 从收到下游请求算起、
+**包含重试耗时**；所以重试一次时 `ttft` 会比 `hdr + acq` 大出一轮失败+
+重试的时间，看 `tries=N` 就能对上。
+
 `decode` 前面的 `~` 表示**非流式**请求：那种情况下拿不到真实首字时刻，只能用
 总耗时近似，数值会偏低（含上游排队）。别把它当成解码卡死。
 
@@ -1019,6 +1024,18 @@ UPSTREAM_PROXY_ENABLED=0                      # 临时关掉，地址保留
 - 重试成功后对调用方就是一次普通成功，不记熔断失败；`[UP ]` 行尾会多一个
   `tries=N`，池指标 `retries` 加一。重试用尽仍失败时 `[ERR ]` 行带
   `tries=N` 与累计耗时。
+- 下游给这个请求设的 deadline 到期（`ctx` 到期，不是上游超时）与下游取消同
+  类：不重试、不计超时、不计失败，`stage=canceled`。
+- **指标口径**（容易看混的地方）：
+  - `requests` 按**尝试**计（含每次重试），`retries` 是重试次数，所以逻辑请求
+    数 = `requests - retries`。
+  - `failures` 按**请求**计：只有重试全部用尽、最终失败的请求才记 1 次；
+    重试成功的不算失败（只体现在 `retries`）。下游取消 / deadline 到期不算。
+  - `failure_rate = failures / (requests - retries)`，即「最终失败请求 / 逻辑
+    请求数」，与面板上的失败率一致。
+  - 熔断器按**请求**记失败：一次请求重试用尽只记 1 次熔断失败，而池指标
+    `failures` 也是 1 次；但 `requests` 会多出重试次数。排查时不要拿
+    `breaker.fails` 和 `requests` 直接对比。
 
 ### 上游熔断
 
@@ -1051,8 +1068,8 @@ closed --连续 N 次失败--> open --冷却 M 秒--> half_open --探测成功--
 | `requests` | 发出的上游请求次数（重试也算一次） |
 | `reused` / `created` | 复用连接数 / 新建连接数 |
 | `reuse_rate` | `reused / requests`，远低于 1 说明池没起到作用 |
-| `failures` / `failure_rate` | 上游层失败（网络 / 超时 / `502`-`504`）次数与比例 |
-| `retries` | 发生的重试次数 |
+| `failures` / `failure_rate` | 最终失败的上游请求数（按请求计，重试成功不算）与比例 `failures/(requests-retries)` |
+| `retries` | 发生的重试次数（`requests` 含重试，逻辑请求数 = `requests - retries`） |
 | `timeouts` | `{connect, ttft, idle, body}` 四类计数 |
 | `breaker` | `{state, fails, open_left, opened}` |
 
