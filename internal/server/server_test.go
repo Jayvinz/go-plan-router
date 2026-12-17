@@ -1342,3 +1342,215 @@ func TestConnectRetrySucceedsEndToEnd(t *testing.T) {
 		t.Fatalf("落库状态应为 200: %v", row)
 	}
 }
+
+// TestAdminKeySeparatesDashboardFromDownstream：公网部署的核心安全边界 ——
+// 拿到下游 API 口令只能调 /v1/*，不能看面板、不能改上游 key 状态；
+// /api/* 只认独立的管理口令。
+func TestAdminKeySeparatesDashboardFromDownstream(t *testing.T) {
+	h := setup(t, mockupstream.Config{},
+		"--access-key", "api-secret", "--admin-key", "admin-secret")
+
+	// 面板接口：下游口令 → 401；管理口令 → 200
+	req, _ := http.NewRequest("GET", h.url("/api/summary?hours=1"), nil)
+	req.Header.Set("Authorization", "Bearer api-secret")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 401 {
+		t.Fatalf("下游口令访问 /api 应 401, 得到 %d", resp.StatusCode)
+	}
+
+	req, _ = http.NewRequest("GET", h.url("/api/summary?hours=1"), nil)
+	req.Header.Set("Authorization", "Bearer admin-secret")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("管理口令访问 /api 应 200, 得到 %d", resp.StatusCode)
+	}
+
+	// 改 key 状态的入口同样只认管理口令
+	kid := keypool.Kid("oc_sk_main_1111")
+	payload, _ := json.Marshal(map[string]any{"kid": kid, "action": "disable"})
+	req, _ = http.NewRequest("POST", h.url("/api/keys"), bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer api-secret")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 401 {
+		t.Fatalf("下游口令改 key 状态应 401, 得到 %d", resp.StatusCode)
+	}
+	if e := h.keys.ByKid(kid); e.State == keypool.StateDisabled {
+		t.Fatal("下游口令不该能停用上游 key")
+	}
+
+	// /v1/* 用下游口令正常；管理口令不当作下游口令用
+	resp = h.post("/v1/chat/completions", map[string]any{
+		"model":    "m",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}, map[string]string{"Authorization": "Bearer api-secret"})
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("下游口令调 /v1 应 200, 得到 %d", resp.StatusCode)
+	}
+	resp = h.post("/v1/chat/completions", map[string]any{
+		"model":    "m",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}, map[string]string{"Authorization": "Bearer admin-secret"})
+	_ = resp.Body.Close()
+	if resp.StatusCode != 401 {
+		t.Fatalf("管理口令不该能调 /v1, 得到 %d", resp.StatusCode)
+	}
+
+	// /health：匿名只回 {"ok":true}；带下游口令也不行；带管理口令才给全量
+	for _, tc := range []struct {
+		token  string
+		detail bool
+	}{{"", false}, {"api-secret", false}, {"admin-secret", true}} {
+		req, _ := http.NewRequest("GET", h.url("/health"), nil)
+		if tc.token != "" {
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var health map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if health["ok"] != true {
+			t.Fatalf("health ok != true: %v", health)
+		}
+		_, hasPool := health["pool"]
+		_, hasInst := health["instance"]
+		if hasPool != tc.detail || hasInst != tc.detail {
+			t.Fatalf("token=%q 时 /health 详情=%v, 期望 %v: %v",
+				tc.token, hasPool || hasInst, tc.detail, health)
+		}
+	}
+}
+
+// TestDashboardFallsBackToAccessKeyWhenAdminUnset：没设管理口令时维持旧行为
+// （面板沿用下游口令），但 /health 匿名同样只回 ok。
+func TestDashboardFallsBackToAccessKeyWhenAdminUnset(t *testing.T) {
+	h := setup(t, mockupstream.Config{}, "--access-key", "api-secret")
+	req, _ := http.NewRequest("GET", h.url("/api/summary?hours=1"), nil)
+	req.Header.Set("Authorization", "Bearer api-secret")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("未设管理口令时下游口令应可访问面板, 得到 %d", resp.StatusCode)
+	}
+	resp, err = http.Get(h.url("/health"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var health map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&health)
+	_ = resp.Body.Close()
+	if _, has := health["pool"]; has {
+		t.Fatalf("匿名 /health 不该暴露内部信息: %v", health)
+	}
+}
+
+// TestRequestTooLargeReturns413：请求体超过上限时回 413 而不是把内存打满。
+func TestRequestTooLargeReturns413(t *testing.T) {
+	h := setup(t, mockupstream.Config{}, "--max-request-mb", "1")
+	big := strings.Repeat("a", 2<<20)
+	resp := h.post("/v1/chat/completions", map[string]any{
+		"model":    "m",
+		"messages": []any{map[string]any{"role": "user", "content": big}},
+	}, nil)
+	body := readAll(t, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 413 {
+		t.Fatalf("超大请求应 413, 得到 %d body=%s", resp.StatusCode, body[:min(len(body), 200)])
+	}
+	if !strings.Contains(string(body), "request body too large") {
+		t.Fatalf("413 文案不对: %s", body)
+	}
+	if len(h.mock.Calls()) != 0 {
+		t.Fatal("超大请求不该被发到上游")
+	}
+}
+
+// TestUpstreamErrorsDoNotLeakEndpoint：对下游只回简短错误，不泄露上游地址。
+func TestUpstreamErrorsDoNotLeakEndpoint(t *testing.T) {
+	// 熔断打开时的 503 不带 endpoint
+	h := setup(t, mockupstream.Config{Status: 503}, "--breaker-threshold", "1")
+	body := map[string]any{
+		"model":    "m",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}
+	for i := 0; i < 2; i++ {
+		resp := h.post("/v1/chat/completions", body, nil)
+		data := readAll(t, resp.Body)
+		_ = resp.Body.Close()
+		if i == 1 {
+			if resp.StatusCode != 503 {
+				t.Fatalf("熔断后应 503, 得到 %d", resp.StatusCode)
+			}
+			if strings.Contains(string(data), "127.0.0.1") || strings.Contains(string(data), "/v1/chat") {
+				t.Fatalf("响应泄露了上游地址: %s", data)
+			}
+			if !strings.Contains(string(data), "temporarily unavailable") {
+				t.Fatalf("熔断文案不对: %s", data)
+			}
+		}
+	}
+
+	// 连接失败时的 502 不带 endpoint/底层错误
+	h2 := setup(t, mockupstream.Config{})
+	h2.opts.Endpoints.Chat = "http://127.0.0.1:1/v1/chat/completions"
+	resp := h2.post("/v1/chat/completions", body, nil)
+	data := readAll(t, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 502 {
+		t.Fatalf("连接失败应 502, 得到 %d body=%s", resp.StatusCode, data)
+	}
+	if strings.Contains(string(data), "127.0.0.1") || strings.Contains(string(data), "dial tcp") {
+		t.Fatalf("502 响应泄露了上游地址/底层错误: %s", data)
+	}
+	if !strings.Contains(string(data), "upstream request failed") {
+		t.Fatalf("502 文案不对: %s", data)
+	}
+}
+
+// TestSecurityHeaders：基础安全头 + 面板 CSP。
+func TestSecurityHeaders(t *testing.T) {
+	h := setup(t, mockupstream.Config{})
+	for _, path := range []string{"/", "/health", "/api/summary"} {
+		resp, err := http.Get(h.url(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("%s 缺 nosniff", path)
+		}
+		if resp.Header.Get("X-Frame-Options") != "DENY" {
+			t.Fatalf("%s 缺 X-Frame-Options", path)
+		}
+		if resp.Header.Get("Referrer-Policy") != "no-referrer" {
+			t.Fatalf("%s 缺 Referrer-Policy", path)
+		}
+		if path == "/" {
+			csp := resp.Header.Get("Content-Security-Policy")
+			if !strings.Contains(csp, "frame-ancestors 'none'") || !strings.Contains(csp, "default-src 'self'") {
+				t.Fatalf("面板 CSP 不对: %q", csp)
+			}
+		}
+	}
+}

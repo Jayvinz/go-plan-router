@@ -272,10 +272,16 @@ your money. Before binding beyond `127.0.0.1`:
 ./simple-llm-router --access-key my-secret-token
 ```
 
-Clients must then send `Authorization: Bearer my-secret-token`. Everything except
-`/` (the page itself) and `/health` is protected. Off by default; `--public`
-forces it off. It is a shared-token whitelist, not an authentication system — for
-real exposure put a proper reverse proxy in front.
+Clients must then send `Authorization: Bearer my-secret-token`. Both `/v1/*`
+and `/api/*` are protected (`/health` only returns `{"ok":true}` to anonymous
+probes). Off by default; `--public` forces it off.
+
+**For public deployments use a separate dashboard key**: `PROXY_ADMIN_KEYS` (or
+`--admin-key`) guards `/api/*`, while the downstream key only reaches `/v1/*`;
+if unset the dashboard falls back to the downstream key, so API consumers could
+read the dashboard and toggle upstream keys. Request bodies default to a 64MB
+limit (`PROXY_MAX_REQUEST_MB`, else 413). It is a shared-token whitelist, not an
+authentication system — for real exposure put a proper reverse proxy in front.
 
 ### Multiple upstream keys
 

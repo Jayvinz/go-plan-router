@@ -113,10 +113,16 @@ type Options struct {
 	Strip       bool
 	SyncModels  bool
 
-	KeyMode    string
-	KeysRaw    string
-	SingleKey  string
+	KeyMode   string
+	KeysRaw   string
+	SingleKey string
+	// AccessKeys 是下游调用 /v1/* 用的访问口令。
+	// AdminKeys 是面板 /api/* 的管理口令；不设时沿用 AccessKeys（兼容老部署），
+	// 但公网部署应分开，避免拿到 API 口令的人能看面板、改 key 状态。
 	AccessKeys []string
+	AdminKeys  []string
+	// MaxBodyBytes 是单个请求体上限（防超大请求把内存打满），0 = 用默认值。
+	MaxBodyBytes int64
 
 	LogMode     string // prod | debug
 	LogFile     string
@@ -242,6 +248,8 @@ func Parse(args []string) (*Options, error) {
 		KeyMode:      firstNonEmpty(EnvFirst("UPSTREAM_KEY_MODE", "OPENCODE_KEY_MODE"), "serial"),
 		KeysRaw:      EnvFirst("UPSTREAM_API_KEYS", "OPENCODE_API_KEYS"),
 		SingleKey:    EnvFirst("UPSTREAM_API_KEY", "OPENCODE_API_KEY"),
+		AdminKeys:    splitKeyList(os.Getenv("PROXY_ADMIN_KEYS")),
+		MaxBodyBytes: int64(envFloat(&warn, "PROXY_MAX_REQUEST_MB", 64) * (1 << 20)),
 		LogMode:      firstNonEmpty(os.Getenv("PROXY_LOG_MODE"), "prod"),
 		LogFile:      os.Getenv("PROXY_LOG"),
 		LogMaxBytes:  int64(envFloat(&warn, "PROXY_LOG_MAX_MB", 8.0) * (1 << 20)),
@@ -268,6 +276,7 @@ func Parse(args []string) (*Options, error) {
 	var (
 		apiKeys       stringList
 		accessKeys    stringList
+		adminKeys     stringList
 		clientHeaders stringList
 	)
 	fs.StringVar(&o.Dir, "dir", o.Dir, "实例目录: .env / metrics.db / .instance.json 的所在 (默认当前目录)")
@@ -304,7 +313,9 @@ func Parse(args []string) (*Options, error) {
 	fs.Float64("breaker-open", o.BreakerOpen.Seconds(), "熔断后快速失败持续秒数")
 	fs.Int("conn-retries", o.ConnRetries, "建连阶段失败（请求未发出）时的重试次数, 0 表示不重试")
 	fs.Var(&accessKeys, "access-key", "启用下游访问鉴权, 客户端需带 Authorization: Bearer KEY; 可重复")
+	fs.Var(&adminKeys, "admin-key", "面板 /api/* 的管理口令 (建议与下游口令分开); 可重复")
 	fs.Bool("public", false, "显式关闭下游访问鉴权 (覆盖 PROXY_ACCESS_KEYS)")
+	fs.Float64("max-request-mb", float64(o.MaxBodyBytes)/(1<<20), "单个请求体上限 MB (默认 64)")
 	fs.StringVar(&o.LogMode, "log-mode", o.LogMode, "日志详细程度: prod 只留精炼结论 (默认); debug 加逐阶段耗时")
 	fs.Bool("debug", false, "等同 --log-mode debug")
 	fs.StringVar(&o.LogFile, "log-file", o.LogFile, "日志落盘路径 (默认不落盘, 只输出到控制台)")
@@ -343,6 +354,19 @@ func Parse(args []string) (*Options, error) {
 	} else {
 		o.AccessKeys = splitKeyList(os.Getenv("PROXY_ACCESS_KEYS"))
 	}
+	if len(adminKeys) > 0 {
+		o.AdminKeys = splitKeyList(strings.Join(adminKeys, ","))
+	} else {
+		o.AdminKeys = splitKeyList(os.Getenv("PROXY_ADMIN_KEYS"))
+	}
+	mb := floatFlag(fs, "max-request-mb")
+	if mb < 1 {
+		mb = 1
+	}
+	if mb > 1024 {
+		mb = 1024
+	}
+	o.MaxBodyBytes = int64(mb * (1 << 20))
 	if len(apiKeys) > 0 {
 		o.KeysRaw = strings.Join(apiKeys, "\n")
 	}

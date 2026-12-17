@@ -462,9 +462,26 @@ Now every client must send `Authorization: Bearer my-secret-token`. Multiple
 tokens are allowed — comma or newline separated, `--access-key` may be repeated.
 A wrong or missing token gets `401`, and the message says which.
 
-The password is compared locally with `hmac.compare_digest` and is **never
-forwarded upstream**. That is precisely why it must not double as an upstream
-key: a header with two meanings eventually gets sent to the wrong place.
+**For any public deployment, keep downstream and dashboard credentials apart.**
+The downstream key should only call `/v1/*`; the dashboard API exposes usage
+details, sessions and upstream key state, and `POST /api/keys` can disable an
+upstream key. Use a separate random secret as the admin key:
+
+```bash
+PROXY_ADMIN_KEYS=$(openssl rand -hex 32) simple-llm-router --access-key <key for clients>
+```
+
+- `/v1/*` only accepts `PROXY_ACCESS_KEYS` (`--access-key`); the admin key is
+  not accepted there.
+- `/api/*` only accepts `PROXY_ADMIN_KEYS` (`--admin-key`); a downstream key
+  gets `401`.
+- If `PROXY_ADMIN_KEYS` is unset the dashboard falls back to the downstream key
+  (backward compatible); the startup banner warns about separating them.
+
+The password is compared locally in constant time (`subtle.ConstantTimeCompare`)
+and is **never forwarded upstream**. That is precisely why it must not double
+as an upstream key: a header with two meanings eventually gets sent to the wrong
+place.
 
 Which surfaces are protected:
 
@@ -475,17 +492,32 @@ Which surfaces are protected:
 | `/v1/messages` | yes |
 | `/v1/messages/count_tokens` | yes |
 | `/v1/models` | yes — otherwise the cached model list leaks |
-| `/api/*` (dashboard data) | yes |
+| `/api/*` (dashboard data) | yes — admin key `PROXY_ADMIN_KEYS` only (falls back to downstream key if unset) |
 | `/` (dashboard page) | no — static HTML, and the browser needs to load it before it can prompt for a password |
-| `/health` | no — liveness probe for reverse proxies and monitors |
+| `/health` | no — anonymous probes get only `{"ok":true}`; paths/PID/pool details require the admin key |
 
 The three generation endpoints (`chat/completions`, `responses`, `messages`)
 each forward only to their **own** protocol upstream; the proxy never translates
 between protocols, and `count_tokens` follows the messages target. Switching
 protocol is the client's job — see "Same-protocol forwarding only" in the README.
 
-Open the dashboard once as `http://127.0.0.1:45104/?key=my-secret-token`; it
-stores the token in `localStorage` and strips it from the address bar.
+Open the dashboard once with the key in the fragment:
+`http://127.0.0.1:45104/#key=<admin-key>` — fragments are never sent to the
+server or written to proxy/CDN access logs; the page stores it in
+`localStorage` and clears the address bar. The legacy `?key=` form still works
+but query strings may end up in access logs.
+
+Other public-hardening defaults:
+
+- **Request body limit** `PROXY_MAX_REQUEST_MB` (default 64, `--max-request-mb`);
+  larger bodies get `413 request body too large`. Configure the same limit at
+  the reverse proxy as well.
+- **Error sanitisation**: 502/503/504 responses only carry a short reason
+  (`upstream request failed`, `upstream ttft timeout`, ...); upstream hostnames,
+  internal addresses and low-level errors stay in logs and the database.
+- **Response headers**: every response gets `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`; the dashboard HTML
+  also gets a CSP (self + inline only, `frame-ancestors 'none'`).
 
 `--public` forces the gate off, overriding `PROXY_ACCESS_KEYS`. It exists so a
 shared `.env` can carry a token for the deployment that needs it while you keep
@@ -1209,6 +1241,8 @@ simple-llm-router version
   --breaker-open SEC    fast-fail duration once tripped (default 15)
   --conn-retries N      retries on connect-stage failures (request not sent) (default 2; 0 = off)
   --access-key KEY      enable downstream access control (repeatable)
+  --admin-key KEY       dashboard /api/* admin key, keep it separate (repeatable)
+  --max-request-mb N    max request body size in MB (default 64)
   --public              force access control off, overriding PROXY_ACCESS_KEYS
   --log-mode MODE       prod | debug             (default prod)
   --log-max-mb N        per-file log size limit in MB (default 8, 0 = unlimited)
@@ -1224,7 +1258,9 @@ Go's `flag` package accepts both `-port` and `--port`.
 | `OPENCODE_API_KEY` | single upstream key |
 | `OPENCODE_API_KEYS` | multi-key list, `label=key` optional |
 | `OPENCODE_KEY_MODE` | `serial` / `balance` |
-| `PROXY_ACCESS_KEYS` | access passwords, comma or newline separated |
+| `PROXY_ACCESS_KEYS` | downstream `/v1/*` access passwords, comma or newline separated |
+| `PROXY_ADMIN_KEYS` | dashboard `/api/*` admin passwords (falls back to access keys if unset) |
+| `PROXY_MAX_REQUEST_MB` | max request body size in MB, default 64, range 1..1024 |
 | `PORT`, `HOST` | listen port and bind address |
 | `PROXY_DIR`, `PROXY_NAME` | instance directory and name (same as `--dir` / `--name`) |
 | `PROXY_AUTO_PORT`, `PROXY_AUTO_PORT_SPAN` | same as `--auto-port` / `--auto-port-span` |

@@ -15,6 +15,7 @@ func clearEnv(t *testing.T) {
 		"PORT", "HOST", "PROXY_DIR", "PROXY_NAME", "PROXY_INSTANCE_NAME",
 		"METRICS_DB", "PROXY_SESSION_MODE", "PROXY_LOG", "PROXY_LOG_MODE",
 		"PROXY_LOG_MAX_MB", "PROXY_LOG_BACKUPS", "PROXY_ACCESS_KEYS",
+		"PROXY_ADMIN_KEYS", "PROXY_MAX_REQUEST_MB",
 		"PROXY_AUTO_PORT", "PROXY_AUTO_PORT_SPAN",
 		"UPSTREAM_API_KEY", "UPSTREAM_API_KEYS", "OPENCODE_API_KEY",
 		"OPENCODE_API_KEYS", "UPSTREAM_KEY_MODE", "OPENCODE_KEY_MODE",
@@ -271,6 +272,38 @@ func TestAccessKeysParsing(t *testing.T) {
 	o = parseOK(t, "--dir", t.TempDir(), "--public")
 	if len(o.AccessKeys) != 0 {
 		t.Fatalf("--public 应关掉鉴权: %v", o.AccessKeys)
+	}
+}
+
+func TestAdminKeysAndMaxBodyParsing(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("PROXY_ACCESS_KEYS", "api-1")
+	t.Setenv("PROXY_ADMIN_KEYS", "adm-1, adm-2")
+	t.Setenv("PROXY_MAX_REQUEST_MB", "32")
+	o := parseOK(t, "--dir", t.TempDir())
+	if len(o.AdminKeys) != 2 || o.AdminKeys[0] != "adm-1" || o.AdminKeys[1] != "adm-2" {
+		t.Fatalf("管理口令解析不对: %v", o.AdminKeys)
+	}
+	if o.MaxBodyBytes != 32<<20 {
+		t.Fatalf("请求体上限 = %d, want 32MiB", o.MaxBodyBytes)
+	}
+	// 命令行覆盖环境变量；越界值被钳到 [1, 1024]
+	o = parseOK(t, "--dir", t.TempDir(), "--admin-key", "cli-adm", "--max-request-mb", "0")
+	if len(o.AdminKeys) != 1 || o.AdminKeys[0] != "cli-adm" {
+		t.Fatalf("--admin-key 应覆盖环境变量: %v", o.AdminKeys)
+	}
+	if o.MaxBodyBytes != 1<<20 {
+		t.Fatalf("过小的请求体上限应钳到 1MiB: %d", o.MaxBodyBytes)
+	}
+	o = parseOK(t, "--dir", t.TempDir(), "--max-request-mb", "9999")
+	if o.MaxBodyBytes != 1024<<20 {
+		t.Fatalf("过大的请求体上限应钳到 1024MiB: %d", o.MaxBodyBytes)
+	}
+	// 不设管理口令时留空（由 server 回退到下游口令）
+	clearEnv(t)
+	o = parseOK(t, "--dir", t.TempDir())
+	if len(o.AdminKeys) != 0 {
+		t.Fatalf("未设管理口令应为空: %v", o.AdminKeys)
 	}
 }
 

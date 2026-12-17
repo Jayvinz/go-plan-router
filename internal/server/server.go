@@ -54,7 +54,9 @@ type Server struct {
 	log       *logx.Logger
 	catalog   *Catalog
 	inst      instance.Info
-	access    []string
+	access    []string // 下游 /v1/* 访问口令
+	admin     []string // 面板 /api/* 管理口令（未配置时沿用 access）
+	maxBody   int64    // 单个请求体上限
 	dashboard []byte
 	started   time.Time
 }
@@ -78,10 +80,20 @@ func New(d Deps) *Server {
 	if err != nil {
 		page = []byte("<h1>dashboard asset missing</h1>")
 	}
+	admin := d.Opts.AdminKeys
+	if len(admin) == 0 {
+		// 兼容老部署：没单设管理口令时面板沿用下游口令。
+		admin = d.Opts.AccessKeys
+	}
+	maxBody := d.Opts.MaxBodyBytes
+	if maxBody <= 0 {
+		maxBody = 64 << 20
+	}
 	return &Server{
 		opts: d.Opts, store: d.Store, keys: d.Keys, reg: d.Reg, diag: d.Diag,
 		client: d.Client, log: d.Log, catalog: d.Catalog, inst: d.Inst,
-		access: d.Opts.AccessKeys, dashboard: page, started: time.Now(),
+		access: d.Opts.AccessKeys, admin: admin, maxBody: maxBody,
+		dashboard: page, started: time.Now(),
 	}
 }
 
@@ -93,11 +105,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			// 未捕获的 panic 会让 net/http 直接断开连接，浏览器只看到空的
-			// 响应，而服务端连一行日志都没有。这里至少留下原因。
+			// 响应，而服务端连一行日志都没有。原因只进日志，不回给客户端
+			// （panic 文本可能带内部路径/结构）。
 			s.log.Error("[ERR ] %s %s -> panic: %v", r.Method, r.URL.Path, rec)
-			s.writeErr(w, 500, fmt.Sprintf("internal error: %v", rec), "server_error")
+			s.writeErr(w, 500, "internal server error", "server_error")
 		}
 	}()
+	// 公网响应统一带基础安全头（面板 HTML 额外加 CSP，见 handleGet）。
+	h := w.Header()
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "no-referrer")
+	// 请求体上限：读请求体前包一层 MaxBytesReader，超限时 ReadAll 返回
+	// *http.MaxBytesError，由 writeBadJSON 转成 413，避免超大请求打满内存。
+	if r.Body != nil && r.Method == http.MethodPost && s.maxBody > 0 {
+		r.Body = http.MaxBytesReader(w, r.Body, s.maxBody)
+	}
 	// 早退路径（404 / 415 / 401）不读请求体，于是连接带着未读数据被关掉。
 	// 在 Windows 上那会发 RST 而不是 FIN，客户端有可能连响应都没收到就报
 	// ECONNRESET —— 表现成"代理没回话"，而 curl 手测却一切正常（谁先到谁赢
@@ -125,30 +148,89 @@ func drainBody(body io.Reader) {
 
 // ---- 鉴权 ----
 
-// checkAccess 比对访问口令，返回错误信息（空串表示放行）。
+// bearerToken 从 Authorization 头取出 Bearer 口令；也接受裸口令。
+func bearerToken(authHeader string) string {
+	raw := strings.TrimSpace(authHeader)
+	if len(raw) >= 7 && strings.EqualFold(raw[:7], "bearer ") {
+		raw = strings.TrimSpace(raw[7:])
+	}
+	return raw
+}
+
+// matchAny 逐项常量时间比对口令；keys 为空表示该挡鉴权未启用，直接放行。
+//
+// 逐项比对不提前返回：key 数量是个位数，这点开销可以忽略，但能避免按字节
+// 提前返回造成的计时侧信道。
+func matchAny(keys []string, authHeader string) bool {
+	if len(keys) == 0 {
+		return true
+	}
+	raw := bearerToken(authHeader)
+	if raw == "" {
+		return false
+	}
+	ok := false
+	for _, k := range keys {
+		if subtle.ConstantTimeCompare([]byte(raw), []byte(k)) == 1 {
+			ok = true
+		}
+	}
+	return ok
+}
+
+// checkKeys 比对指定口令表，返回错误信息（空串表示放行）。
+func checkKeys(keys []string, authHeader, label string) string {
+	if len(keys) == 0 {
+		return ""
+	}
+	if bearerToken(authHeader) == "" {
+		return label + " required: set an Authorization header to Bearer <key>"
+	}
+	if matchAny(keys, authHeader) {
+		return ""
+	}
+	return "invalid " + label
+}
+
+// checkAccess 比对下游访问口令（/v1/*）。
 //
 // 两个概念现在只剩一个：Authorization **只表示访问口令**，上游 key 永远来自
 // 服务端 key 池。客户端不能自带上游 key —— 否则 Authorization 在不同场景下
 // 含义不同，极易把访问口令错发到上游。
 func (s *Server) checkAccess(authHeader string) string {
-	if len(s.access) == 0 {
-		return ""
+	return checkKeys(s.access, authHeader, "proxy access key")
+}
+
+// checkAdmin 比对面板管理口令（/api/*）。
+func (s *Server) checkAdmin(authHeader string) string {
+	return checkKeys(s.admin, authHeader, "admin key")
+}
+
+// gateAdmin 过面板管理鉴权；不放行时已经写好 401。
+//
+// 公网部署时 PROXY_ADMIN_KEYS 与 PROXY_ACCESS_KEYS 应分开：下游客户端只该
+// 能调 /v1/*，不该能看用量明细或改上游 key 的启停状态。
+func (s *Server) gateAdmin(w http.ResponseWriter, r *http.Request) (string, bool) {
+	if len(s.admin) == 0 {
+		return "default", true
 	}
-	raw := strings.TrimSpace(authHeader)
-	if len(raw) >= 7 && strings.EqualFold(raw[:7], "bearer ") {
-		raw = strings.TrimSpace(raw[7:])
+	auth := r.Header.Get("Authorization")
+	if errMsg := s.checkAdmin(auth); errMsg != "" {
+		s.noteAuthFail(r, errMsg)
+		s.writeErr(w, 401, errMsg, "authentication_error")
+		return "anonymous", false
 	}
-	if raw == "" {
-		return "proxy access key required: set an Authorization header to one of PROXY_ACCESS_KEYS"
+	return callerOf(auth), true
+}
+
+// healthAuthorized 判断 /health 是否可以回完整内部信息（面板/排查用）。
+// 未配置任何口令时（仅本机场景）照旧回全量；配置了口令则只有管理口令能看，
+// 匿名探针只拿 {"ok":true}，避免公网泄露路径、PID 与连接池细节。
+func (s *Server) healthAuthorized(r *http.Request) bool {
+	if len(s.admin) == 0 {
+		return true
 	}
-	// 逐项常量时间比对：key 数量是个位数，这点开销可以忽略，但能避免按字节
-	// 提前返回造成的计时侧信道。
-	for _, k := range s.access {
-		if subtle.ConstantTimeCompare([]byte(raw), []byte(k)) == 1 {
-			return ""
-		}
-	}
-	return "invalid proxy access key"
+	return matchAny(s.admin, r.Header.Get("Authorization"))
 }
 
 // callerOf 给调用方一个稳定的短标识，用来在指标里分组。
@@ -198,10 +280,22 @@ func (s *Server) gate(w http.ResponseWriter, r *http.Request) (string, bool) {
 // 排查只能从"客户端报 401"反推。只记来源 IP 与路径，口令永远不落日志。
 func (s *Server) noteAuthFail(r *http.Request, msg string) {
 	ip := "?"
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		ip = host
-	} else if r.RemoteAddr != "" {
-		ip = r.RemoteAddr
+	// 反代（Caddy/CF）会把真实客户端 IP 放进 X-Forwarded-For；这里只用于日志，
+	// 不参与任何鉴权决策，被伪造也只影响排查信息。
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		if i := strings.IndexByte(xff, ','); i >= 0 {
+			xff = strings.TrimSpace(xff[:i])
+		}
+		if xff != "" {
+			ip = xff
+		}
+	}
+	if ip == "?" {
+		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+			ip = host
+		} else if r.RemoteAddr != "" {
+			ip = r.RemoteAddr
+		}
 	}
 	s.log.Warn("[AUTH] 401 %s %s from %s: %s", r.Method, r.URL.Path, ip, msg)
 }
