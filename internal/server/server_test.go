@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,7 +74,7 @@ func setup(t *testing.T, mcfg mockupstream.Config, args ...string) *harness {
 		TTFTimeout: opts.TimeoutTTFT, IdleTimeout: opts.TimeoutIdle,
 		PoolIdle: opts.PoolIdle, MaxIdlePerHost: opts.PoolMaxIdle,
 		KeepAlive: opts.TCPKeepAlive, BreakerThreshold: opts.BreakerThreshold,
-		BreakerOpen: opts.BreakerOpen,
+		BreakerOpen: opts.BreakerOpen, RetryConn: opts.ConnRetries,
 	})
 	t.Cleanup(client.Close)
 
@@ -1236,5 +1238,107 @@ func TestHitTxtMatchesPanelFormat(t *testing.T) {
 		if got := hitTxt(c.in); got != c.want {
 			t.Fatalf("hitTxt(%v) = %q, want %q", c.in, got, c.want)
 		}
+	}
+}
+
+// startFlakyConnectProxy 起一个最小 HTTP 代理：前 dropFirst 条 TCP 连接读完
+// CONNECT 请求后直接断开（客户端在代理握手阶段拿到 EOF，模拟链路抖动），
+// 之后的连接正常建立隧道转发。
+func startFlakyConnectProxy(t *testing.T, dropFirst int32) (string, *atomic.Int32) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var accepts atomic.Int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				n := accepts.Add(1)
+				br := bufio.NewReader(c)
+				line, err := br.ReadString('\n')
+				if err != nil {
+					return
+				}
+				var target string
+				if _, err := fmt.Sscanf(line, "CONNECT %s", &target); err != nil {
+					return
+				}
+				for {
+					h, err := br.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if strings.TrimSpace(h) == "" {
+						break
+					}
+				}
+				if n <= dropFirst {
+					return // 直接断开：客户端在 CONNECT 握手阶段看到 EOF
+				}
+				dst, err := net.Dial("tcp", target)
+				if err != nil {
+					_, _ = fmt.Fprint(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+					return
+				}
+				defer func() { _ = dst.Close() }()
+				_, _ = fmt.Fprint(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				go func() { _, _ = io.Copy(dst, br) }()
+				_, _ = io.Copy(c, dst)
+			}(conn)
+		}
+	}()
+	return ln.Addr().String(), &accepts
+}
+
+// TestConnectRetrySucceedsEndToEnd 守住：建连阶段失败（代理 CONNECT 被断开、
+// 请求字节从未发出）时，server 层自动重试后对下游就是一次正常 200 —— 不写
+// 502、不记熔断失败、上游只收到 1 次请求；池指标按“请求”记：3 次尝试、2 次
+// 重试、0 次失败、failure_rate=0。
+func TestConnectRetrySucceedsEndToEnd(t *testing.T) {
+	addr, accepts := startFlakyConnectProxy(t, 2)
+	t.Setenv("UPSTREAM_PROXY", "http://"+addr)
+	t.Setenv("UPSTREAM_PROXY_ENABLED", "1")
+	h := setup(t, mockupstream.Config{}, "--breaker-threshold", "1", "--conn-retries", "2")
+
+	resp := h.post("/v1/chat/completions", map[string]any{
+		"model":    "deepseek-v4.1-flash",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}, nil)
+	body := readAll(t, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("重试成功后应返回 200, 得到 %d body=%s", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "hello from mock") {
+		t.Fatalf("响应体应来自上游: %s", body)
+	}
+	if calls := h.mock.Calls(); len(calls) != 1 {
+		t.Fatalf("上游只该收到 1 次请求（前两次失败在代理握手阶段）, 实际 %d", len(calls))
+	}
+	if got := accepts.Load(); got != 3 {
+		t.Fatalf("应尝试 3 次建连（1 次 + 2 次重试）, 实际 %d", got)
+	}
+
+	// 熔断器阈值 1：若重试前的失败被算进来会直接 open。
+	st := h.client.Stats(h.opts.Endpoints.Messages)
+	br := st["breaker"].(map[string]any)
+	if br["state"] != "closed" || br["fails"].(int) != 0 {
+		t.Fatalf("建连失败重试成功不该记熔断失败: %+v", br)
+	}
+	if st["requests"].(int64) != 3 || st["retries"].(int64) != 2 {
+		t.Fatalf("尝试/重试计数不对: requests=%v retries=%v", st["requests"], st["retries"])
+	}
+	if st["failures"].(int64) != 0 || st["failure_rate"].(float64) != 0 {
+		t.Fatalf("重试成功不该计失败: failures=%v failure_rate=%v", st["failures"], st["failure_rate"])
+	}
+	if row := waitFinishedRow(t, h, 200); row["status"] != int64(200) {
+		t.Fatalf("落库状态应为 200: %v", row)
 	}
 }

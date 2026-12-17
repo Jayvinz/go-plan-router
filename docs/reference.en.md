@@ -647,6 +647,12 @@ be acted on:
 | `ttft` | → first token with content | a wide gap after `hdr` means upstream is dribbling |
 | `gen` | `ttft` → end of stream | pure decode time, used to compute `decode` throughput |
 
+When a connect-stage retry happened, `hdr` / `acq` on the `[UP ]` and `[TIME]`
+lines are from the **last successful attempt** (timed from when that attempt
+started), while `ttft` / `total` are timed from when the downstream request
+arrived and **include retry time**. With one retry, `ttft` is larger than
+`hdr + acq` by one failed attempt plus backoff/retry — `tries=N` tells you why.
+
 A leading `~` on `decode` marks a **non-streaming** request: there is no real
 first-token instant to measure, so the total duration is used as an
 approximation and the number reads low (it includes upstream queuing). It does
@@ -1086,6 +1092,22 @@ the request, so nothing can be generated or billed twice.
   count against the breaker; the `[UP ]` line gains a trailing `tries=N`, and
   the pool metric `retries` is incremented. If retries are exhausted the
   `[ERR ]` line carries `tries=N` and the cumulative elapsed time.
+- A downstream-imposed deadline expiring on the request context (not an
+  upstream timeout) is treated like a downstream cancellation: no retry, no
+  timeout counter, no failure, `stage=canceled`.
+- **Metric definitions** (easy to mix up):
+  - `requests` counts **attempts** (every retry included), `retries` is the
+    number of retries, so logical requests = `requests - retries`.
+  - `failures` is counted per **request**: only a request that fails after all
+    retries are exhausted adds 1; a retry that succeeds is not a failure (it
+    shows up only in `retries`). Downstream cancellation / deadline expiry is
+    not counted.
+  - `failure_rate = failures / (requests - retries)` — final failed requests
+    over logical requests, matching the ratio on the dashboard.
+  - The breaker counts **per request**: a request that exhausts its retries
+    adds one breaker failure, same as the pool's `failures`, while `requests`
+    gains the retry attempts. Do not compare `breaker.fails` against
+    `requests` directly.
 
 ### Upstream circuit breaker
 
@@ -1123,8 +1145,8 @@ closed --N consecutive failures--> open --cooldown M seconds--> half_open
 | `requests` | upstream requests sent (retries included) |
 | `reused` / `created` | reused vs. new connections |
 | `reuse_rate` | `reused / requests`; far below 1 means pooling is not helping |
-| `failures` / `failure_rate` | upstream-layer failures (network / timeout / `502`-`504`) and their ratio |
-| `retries` | how many retries happened |
+| `failures` / `failure_rate` | upstream requests that ultimately failed (per request; a successful retry is not a failure) and their ratio `failures/(requests-retries)` |
+| `retries` | how many retries happened (`requests` includes retries; logical requests = `requests - retries`) |
 | `timeouts` | `{connect, ttft, idle, body}` counters |
 | `breaker` | `{state, fails, open_left, opened}` |
 

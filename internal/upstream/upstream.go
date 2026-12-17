@@ -347,7 +347,11 @@ func (c *Client) Stats(chatURL string) map[string]any {
 	reuse, fail := 0.0, 0.0
 	if req > 0 {
 		reuse = float64(c.Metrics.Reused.Load()) / float64(req)
-		fail = float64(c.Metrics.Failures.Load()) / float64(req)
+	}
+	// failures 按“请求”记（重试成功不算失败），所以分母用逻辑请求数：
+	// 尝试数 req 里每多一次重试就多计一次 Requests，减掉 Retries 才是请求数。
+	if logical := req - c.Metrics.Retries.Load(); logical > 0 {
+		fail = float64(c.Metrics.Failures.Load()) / float64(logical)
 	}
 	breaker := map[string]any{}
 	if chatURL != "" {
@@ -422,6 +426,11 @@ func (c *Client) Do(ctx context.Context, method, rawURL string,
 			re.ElapsedMs = msDur(time.Since(first))
 		}
 		if !retryableConnFailure(err) || attempt >= maxAttempts {
+			// 失败按“请求”记：重试成功的不算失败，一次请求最多记 1 次；
+			// 下游自己取消 / deadline 到期不算上游失败。
+			if !callerCanceledErr(ctx, err) {
+				c.Metrics.Failures.Add(1)
+			}
 			return nil, lastErr
 		}
 	}
@@ -454,26 +463,26 @@ func (c *Client) doOnce(ctx context.Context, method, rawURL string,
 	c.Metrics.Requests.Add(1)
 	resp, err := c.http.Do(req)
 	if err != nil {
+		// 下游自己取消、或下游给这个请求设的 deadline 到期：不是上游的故障。
+		callerGone := callerCanceledErr(ctx, err)
 		re := &RequestError{Err: err, Reused: reused, GotConn: !acqStart.IsZero(),
 			ElapsedMs: msDur(time.Since(start))}
 		if re.GotConn {
 			re.ConnMs = msDur(acqStart.Sub(start))
 		}
-		re.Stage = failureStage(err, re.GotConn)
-		if kind, ok := IsTimeout(err); ok {
-			// 还没拿到连接就超时是建连超时（connect），拿到连接后是等响应头超时。
-			if !re.GotConn && kind == "ttft" {
-				kind = "connect"
+		re.Stage = failureStage(err, re.GotConn, callerGone)
+		if !callerGone {
+			if kind, ok := IsTimeout(err); ok {
+				// 还没拿到连接就超时是建连超时（connect），拿到连接后是等响应头超时。
+				if !re.GotConn && kind == "ttft" {
+					kind = "connect"
+				}
+				c.Metrics.NoteTimeout(kind)
+				re.Err = &TimeoutError{Kind: kind, Err: err}
 			}
-			c.Metrics.NoteTimeout(kind)
-			re.Err = &TimeoutError{Kind: kind, Err: err}
 		}
-		// 下游取消不算上游失败：它既不是传输层故障，也不该拉高面板的失败率。
-		// 超时、建连失败、等响应头时被重置都算 —— 以前这里从没累加过，
-		// 面板的 failure_rate 因此永远是 0。
-		if !errors.Is(err, context.Canceled) {
-			c.Metrics.Failures.Add(1)
-		}
+		// Failures 不在单次尝试里累加：由 Do 在确认不再重试（最终失败）后
+		// 记一次，重试成功的请求不算失败。
 		return nil, re
 	}
 	if reused {
@@ -521,18 +530,28 @@ func retryableConnFailure(err error) bool {
 //	proxy_socks   —— SOCKS5 握手失败
 //	tls           —— TCP/隧道已通，但到目标的 TLS 握手失败（或被断开）
 //	response      —— 已拿到连接，写请求 / 等响应头期间失败
-func failureStage(err error, gotConn bool) string {
+func failureStage(err error, gotConn, callerGone bool) string {
+	if callerGone {
+		return "canceled"
+	}
 	if gotConn {
 		return "response"
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return "canceled"
 	}
 	var se *stageErr
 	if errors.As(err, &se) {
 		return se.stage
 	}
 	return "tls"
+}
+
+// callerCanceledErr 判断一次失败是不是下游自己造成的：请求 ctx 被取消，或者
+// 下游给请求设的 deadline 到期。两种都不算上游失败、不计超时。
+//
+// 只看 ctx.Err()，不能看 errors.Is(err, context.DeadlineExceeded)：Go 的
+// ResponseHeaderTimeout 错误（timeoutError）故意 Is(DeadlineExceeded)=true，
+// 那是上游等响应头超时，不是下游到期。ctx 真到期时 ctx.Err() 一定非空。
+func callerCanceledErr(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, context.Canceled)
 }
 
 // ReadAll 读完 body，每两个 chunk 之间受 idle 预算约束。
@@ -734,11 +753,12 @@ func (d *proxyDialer) DialContext(ctx context.Context, network, addr string) (ne
 	if err != nil {
 		return nil, &stageErr{stage: "proxy_dial", err: err}
 	}
-	if err := httpConnect(conn, addr, p, d.cfg.ConnectTimeout); err != nil {
+	wrapped, err := httpConnect(conn, addr, p, d.cfg.ConnectTimeout)
+	if err != nil {
 		_ = conn.Close()
 		return nil, &stageErr{stage: "proxy_connect", err: err}
 	}
-	return conn, nil
+	return wrapped, nil
 }
 
 func socks5Handshake(conn net.Conn, addr string, p config.ProxyConfig, timeout time.Duration) error {
@@ -842,7 +862,16 @@ func socks5Handshake(conn net.Conn, addr string, p config.ProxyConfig, timeout t
 	return conn.SetDeadline(time.Time{})
 }
 
-func httpConnect(conn net.Conn, addr string, p config.ProxyConfig, timeout time.Duration) error {
+// bufferedConn 把 bufio.Reader 里已经预读、尚未消费的字节保留在 Read 路径里。
+// 只在 CONNECT 响应之后确实有多余字节时才用到。
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
+func httpConnect(conn net.Conn, addr string, p config.ProxyConfig, timeout time.Duration) (net.Conn, error) {
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 	var b strings.Builder
 	fmt.Fprintf(&b, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n", addr, addr)
@@ -851,16 +880,24 @@ func httpConnect(conn net.Conn, addr string, p config.ProxyConfig, timeout time.
 	}
 	b.WriteString("\r\n")
 	if _, err := conn.Write([]byte(b.String())); err != nil {
-		return err
+		return nil, err
 	}
 	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != 200 {
-		return fmt.Errorf("proxy CONNECT failed: %s", resp.Status)
+		return nil, fmt.Errorf("proxy CONNECT failed: %s", resp.Status)
 	}
-	return conn.SetDeadline(time.Time{})
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		return nil, err
+	}
+	// 读 CONNECT 响应时 bufio 可能把紧接着到达的字节（代理提前吐的数据）一并
+	// 预读进缓冲；直接返回裸 conn 会把它们吞掉。把读端一起交出去。
+	if br.Buffered() > 0 {
+		return &bufferedConn{Conn: conn, r: br}, nil
+	}
+	return conn, nil
 }

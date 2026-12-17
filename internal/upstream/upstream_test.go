@@ -854,6 +854,10 @@ func TestDoRetriesConnStageFailure(t *testing.T) {
 	if st["retries"].(int64) != 1 || st["requests"].(int64) != 2 {
 		t.Fatalf("重试指标不对: retries=%v requests=%v", st["retries"], st["requests"])
 	}
+	// 重试成功算成功请求：不计失败、失败率 0
+	if st["failures"].(int64) != 0 || st["failure_rate"].(float64) != 0 {
+		t.Fatalf("重试成功不该计失败: failures=%v failure_rate=%v", st["failures"], st["failure_rate"])
+	}
 }
 
 // TestDoConnRetryExhaustedReportsStage 守住：重试用尽后仍返回错误，且诊断
@@ -880,9 +884,14 @@ func TestDoConnRetryExhaustedReportsStage(t *testing.T) {
 	if got := accepts.Load(); got != 3 {
 		t.Fatalf("应尝试 3 次建连, 实际 %d", got)
 	}
+	// failures 按请求计：3 次尝试、2 次重试 = 1 个逻辑请求，最终失败记 1 次；
+	// failure_rate 的分母是逻辑请求数（requests - retries）。
 	st := c.Stats("")
-	if st["retries"].(int64) != 2 || st["requests"].(int64) != 3 || st["failures"].(int64) != 3 {
+	if st["retries"].(int64) != 2 || st["requests"].(int64) != 3 || st["failures"].(int64) != 1 {
 		t.Fatalf("失败重试的指标不对: %v", st)
+	}
+	if st["failure_rate"].(float64) != 1 {
+		t.Fatalf("failure_rate = %v, 应为 1（1 个请求最终失败）", st["failure_rate"])
 	}
 }
 
@@ -969,5 +978,92 @@ func TestRetryableConnFailure(t *testing.T) {
 	}
 	if retryableConnFailure(&RequestError{Err: context.Canceled}) {
 		t.Fatal("下游取消不该重试")
+	}
+	if retryableConnFailure(&RequestError{Err: context.DeadlineExceeded}) {
+		t.Fatal("下游 ctx 到期不该重试")
+	}
+}
+
+// TestDoDownstreamDeadlineNotCounted 守住：下游给请求设的 deadline 到期
+// （不是上游超时）既不计超时次数也不计失败，而且要立刻收手、不重试。
+func TestDoDownstreamDeadlineNotCounted(t *testing.T) {
+	block := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-block:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() { close(block); srv.Close() })
+	c := New(Config{
+		ConnectTimeout: 3 * time.Second, TTFTimeout: 3 * time.Second,
+		IdleTimeout: 2 * time.Second, PoolIdle: 30 * time.Second,
+		MaxIdlePerHost: 8, KeepAlive: true, BreakerThreshold: 2,
+		BreakerOpen: time.Second, RetryConn: 2,
+	})
+	defer c.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	_, err := c.Do(ctx, "GET", srv.URL, nil, nil)
+	if err == nil {
+		t.Fatal("下游 deadline 到期时应当失败")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("错误链里应保留 DeadlineExceeded: %v", err)
+	}
+	var re *RequestError
+	if !errors.As(err, &re) || re.Attempts != 1 || re.Stage != "canceled" {
+		t.Fatalf("下游 deadline 到期不该重试, 阶段应为 canceled: %+v", re)
+	}
+	st := c.Stats("")
+	if st["failures"].(int64) != 0 || st["retries"].(int64) != 0 || st["requests"].(int64) != 1 {
+		t.Fatalf("下游 deadline 到期不该计失败/重试: %v", st)
+	}
+	tm := st["timeouts"].(map[string]int64)
+	for k, v := range tm {
+		if v != 0 {
+			t.Fatalf("下游 deadline 到期不该计入超时计数 %s=%d: %v", k, v, tm)
+		}
+	}
+}
+
+// TestHTTPConnectPreservesBufferedBytes 守住：CONNECT 响应之后紧跟到达的字节
+// 不能被 bufio 预读吞掉 —— 要原样出现在返回连接的读端。
+func TestHTTPConnectPreservesBufferedBytes(t *testing.T) {
+	const payload = "EARLY-PAYLOAD"
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		// 一次 write 把 200 响应和紧随其后的字节一起发出去，确保客户端一次
+		// 读到全部内容、bufio 会把 payload 预读进缓冲。
+		_, _ = c.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n" + payload))
+		time.Sleep(200 * time.Millisecond)
+	}()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	// 先写请求，再读响应，和真实握手顺序一致。
+	wrapped, err := httpConnect(conn, "example.com:443", config.ProxyConfig{}, time.Second)
+	if err != nil {
+		t.Fatalf("httpConnect: %v", err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(wrapped, got); err != nil {
+		t.Fatalf("读预读字节: %v", err)
+	}
+	if string(got) != payload {
+		t.Fatalf("读到的字节 = %q, 应为 %q", got, payload)
 	}
 }
