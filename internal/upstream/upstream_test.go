@@ -490,8 +490,14 @@ func TestDoErrorCarriesConnDiagnostics(t *testing.T) {
 	if re.GotConn || re.Reused {
 		t.Fatalf("建连失败不该标记拿到连接: %+v", re)
 	}
-	if re.ElapsedMs <= 0 {
-		t.Fatalf("应记录耗时: %+v", re)
+	// Windows 计时器粒度较粗：本机端口拒绝常常 <1ms，ElapsedMs 可能正好是 0.0
+	// （曾两次让 main 上的 windows-latest CI 偶发变红）。这里只要求非负，并确认
+	// 阶段标签正确 —— 字段本身已由下面的超时段覆盖其非零场景。
+	if re.ElapsedMs < 0 {
+		t.Fatalf("耗时不该为负: %+v", re)
+	}
+	if re.Stage != "dial" {
+		t.Fatalf("直连建连失败阶段应为 dial: %+v", re)
 	}
 
 	// 拿到了连接但等响应头超时：包一层 RequestError 后仍要被 IsTimeout 识别。
