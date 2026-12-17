@@ -665,7 +665,12 @@ breaker):
 for headers usually means the gateway/peer silently closed that idle connection,
 a completely different case from "the upstream process is down"; `conn=new`
 means a fresh connection failed after being established; `conn=none` means no
-connection was obtained at all (DNS / dial / TLS / proxy handshake).
+connection was obtained at all (DNS / dial / TLS / proxy handshake), followed
+by `stage=...`: `dial` direct TCP dial failed, `proxy_dial` cannot reach the
+local proxy, `proxy_connect` the proxy CONNECT handshake failed, `proxy_socks`
+SOCKS5 handshake failed, `tls` the TLS handshake to the target failed or was
+dropped. When connect-stage retries were exhausted the line also carries
+`tries=N` (`total=` is then the cumulative time including retries).
 
 The `[REQ ]` line can carry a trailing **session lineage** segment, but only
 when the client actually sends those headers:
@@ -1015,7 +1020,7 @@ The startup banner prints the effective provider, proxy and stability settings:
 [proxy] 上游     https://api.example.com/v1/chat/completions
 [proxy] 上游代理 http://127.0.0.1:7890
 [proxy] 超时     建连 15s / 首字 65s / 流内 35s
-[proxy] 连接     池空闲 90s · TCP keepalive 开
+[proxy] 连接     池空闲 90s · TCP keepalive 开 · 建连重试 2 次
 [proxy] 熔断     5 次连续失败 -> 快速失败 15s
 ```
 
@@ -1060,6 +1065,27 @@ There used to be one 600-second socket timeout, which on a weak link means
   so even the first connection after the pool empties costs one round trip.
   Measured on the same gateway: full handshake 0.5–5.9 s against a 0.6 s TTFB —
   on a bad link the handshake is the part worth saving.
+
+### Connect-stage retry (request not yet sent)
+
+When a request fails before a usable connection is obtained (`conn=none`:
+cannot reach the local proxy, the proxy CONNECT handshake failed, or the TLS
+handshake to the target was dropped), not a single request byte has left this
+host. The client then retries on a fresh connection — the upstream never saw
+the request, so nothing can be generated or billed twice.
+
+- Default: 2 retries (up to 3 connection attempts). Configure with
+  `UPSTREAM_CONN_RETRIES` (`0` disables) or `--conn-retries`.
+- **Only** `conn=none` failures that are neither timeouts nor downstream
+  cancellations are retried. Anything failing after a connection was obtained
+  (`conn=new` / `conn=reuse` EOF while waiting for headers, `ttft` timeouts,
+  ...) is never retried — the request may already have been processed upstream.
+- Timeouts are not retried: a whole timeout budget has already elapsed, and
+  another round would only keep the client waiting longer.
+- A successful retry looks like a normal success to the caller and does not
+  count against the breaker; the `[UP ]` line gains a trailing `tries=N`, and
+  the pool metric `retries` is incremented. If retries are exhausted the
+  `[ERR ]` line carries `tries=N` and the cumulative elapsed time.
 
 ### Upstream circuit breaker
 
@@ -1159,6 +1185,7 @@ simple-llm-router version
   --no-keepalive        disable TCP keepalive on upstream connections
   --breaker-threshold N consecutive failures before tripping (default 5; 0 = off)
   --breaker-open SEC    fast-fail duration once tripped (default 15)
+  --conn-retries N      retries on connect-stage failures (request not sent) (default 2; 0 = off)
   --access-key KEY      enable downstream access control (repeatable)
   --public              force access control off, overriding PROXY_ACCESS_KEYS
   --log-mode MODE       prod | debug             (default prod)
@@ -1196,6 +1223,7 @@ Go's `flag` package accepts both `-port` and `--port`.
 | `UPSTREAM_POOL_IDLE_SECONDS`, `UPSTREAM_POOL_MAX_IDLE` | idle recycle time and idle capacity |
 | `UPSTREAM_TCP_KEEPALIVE` | `0` disables TCP keepalive, on by default |
 | `UPSTREAM_BREAKER_THRESHOLD`, `UPSTREAM_BREAKER_OPEN_SECONDS` | breaker threshold and cooldown; `0` disables |
+| `UPSTREAM_CONN_RETRIES` | retries on connect-stage failures (request not sent), default 2, `0` disables |
 | `UPSTREAM_URL` | previous full-chat-URL alias; ignored when `UPSTREAM_BASE_URL` is set |
 | `OPENCODE_UPSTREAM`, `OPENCODE_UPSTREAM_MODELS`, other `OPENCODE_*` | legacy names, still honoured; generic names win on conflict |
 

@@ -178,6 +178,7 @@ func run(args []string) int {
 		KeepAlive:        opts.TCPKeepAlive,
 		BreakerThreshold: opts.BreakerThreshold,
 		BreakerOpen:      opts.BreakerOpen,
+		RetryConn:        opts.ConnRetries,
 	})
 	defer client.Close()
 
@@ -401,8 +402,9 @@ func printBanner(log *logx.Logger, opts *config.Options, keys *keypool.Pool,
 		fmt.Sprintf("[proxy] 超时     建连 %gs / 首字 %gs / 流内 %gs",
 			opts.TimeoutConnect.Seconds(), opts.TimeoutTTFT.Seconds(),
 			opts.TimeoutIdle.Seconds()),
-		fmt.Sprintf("[proxy] 连接     池空闲 %gs · TCP keepalive %s",
-			opts.PoolIdle.Seconds(), yesno(opts.TCPKeepAlive, "开", "关")),
+		fmt.Sprintf("[proxy] 连接     池空闲 %gs · TCP keepalive %s · 建连重试 %s",
+			opts.PoolIdle.Seconds(), yesno(opts.TCPKeepAlive, "开", "关"),
+			yesno(opts.ConnRetries > 0, fmt.Sprintf("%d 次", opts.ConnRetries), "关")),
 	)
 	if opts.BreakerThreshold <= 0 {
 		lines = append(lines, "[proxy] 熔断     已关闭")

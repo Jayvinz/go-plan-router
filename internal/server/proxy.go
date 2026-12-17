@@ -503,8 +503,12 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 		if !resp.Reused {
 			conn = "new"
 		}
-		s.log.Emit(fmt.Sprintf("[UP  ] %s status=%d hdr=%.1fms acq=%.1fms conn=%s",
-			rid, resp.Status, resp.HdrMs, resp.AcqMs, conn), logx.LevelDebug)
+		line := fmt.Sprintf("[UP  ] %s status=%d hdr=%.1fms acq=%.1fms conn=%s",
+			rid, resp.Status, resp.HdrMs, resp.AcqMs, conn)
+		if resp.Attempts > 1 {
+			line += fmt.Sprintf(" tries=%d", resp.Attempts)
+		}
+		s.log.Emit(line, logx.LevelDebug)
 	}
 
 	// -- 非流式（或上游对 stream 请求回了 JSON）--
@@ -739,24 +743,36 @@ func callerCanceled(r *http.Request, err error) bool {
 //
 //	conn=reuse acq=0.2ms total=252.0ms err=...（复用池里的空闲连接）
 //	conn=new   acq=20.0ms total=252.0ms err=...（新建连接后失败）
-//	conn=none  total=5000.0ms err=...（还没拿到连接就失败了：DNS/建连/TLS/代理）
+//	conn=none  stage=tls total=5000.0ms err=...（还没拿到连接就失败了：
+//	           stage=proxy_dial 连不上本地代理 / proxy_connect 代理 CONNECT
+//	           握手失败 / tls 到目标 TLS 握手被断开 / dial 直连建连失败）
 //
 // conn=reuse 尤其重要：复用的空闲连接在等响应头时 EOF 通常是网关/对端把它
-// 悄悄回收了，和"上游进程挂了"的处置完全不同。
+// 悄悄回收了，和"上游进程挂了"的处置完全不同。tries>1 表示建连阶段失败后
+// 重试过若干次。
 func describeUpstreamErr(err error) string {
 	var re *upstream.RequestError
 	if !errors.As(err, &re) {
 		return fmt.Sprintf("conn=unknown err=%v", err)
 	}
+	tries := ""
+	if re.Attempts > 1 {
+		tries = fmt.Sprintf(" tries=%d", re.Attempts)
+	}
 	switch {
 	case re.GotConn && re.Reused:
-		return fmt.Sprintf("conn=reuse acq=%.1fms total=%.1fms err=%v",
-			re.ConnMs, re.ElapsedMs, err)
+		return fmt.Sprintf("conn=reuse acq=%.1fms total=%.1fms%s err=%v",
+			re.ConnMs, re.ElapsedMs, tries, err)
 	case re.GotConn:
-		return fmt.Sprintf("conn=new acq=%.1fms total=%.1fms err=%v",
-			re.ConnMs, re.ElapsedMs, err)
+		return fmt.Sprintf("conn=new acq=%.1fms total=%.1fms%s err=%v",
+			re.ConnMs, re.ElapsedMs, tries, err)
 	default:
-		return fmt.Sprintf("conn=none total=%.1fms err=%v", re.ElapsedMs, err)
+		stage := re.Stage
+		if stage == "" {
+			stage = "unknown"
+		}
+		return fmt.Sprintf("conn=none stage=%s total=%.1fms%s err=%v",
+			stage, re.ElapsedMs, tries, err)
 	}
 }
 

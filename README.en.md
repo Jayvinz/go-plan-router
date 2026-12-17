@@ -367,6 +367,14 @@ fast-fails with `Retry-After`; `401/402/403/429` are key problems and go to the
 key pool instead — one throttled account does not mean the upstream is down.
 Client-side aborts (recorded as `499`) are not counted either and do not trip
 the breaker.
+
+Connect-stage failures — the request never left this host: cannot reach the
+local proxy, the proxy CONNECT handshake failed, or the TLS handshake to the
+target was dropped — are retried on a fresh connection (default 2 retries).
+That is safe because the upstream never saw a single byte, so nothing can be
+generated or billed twice. Timeouts, downstream cancellations, and anything
+failing after a connection was obtained are never retried.
+`UPSTREAM_CONN_RETRIES` (`0` disables) or `--conn-retries`.
 `/api/summary`'s `pool` object and `/health` expose reuse rate, failure rate,
 per-stage timeout counts and breaker state.
 

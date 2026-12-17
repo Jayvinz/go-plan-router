@@ -144,6 +144,7 @@ type Options struct {
 	TCPKeepAlive     bool
 	BreakerThreshold int
 	BreakerOpen      time.Duration
+	ConnRetries      int
 	Warnings         []string
 }
 
@@ -256,6 +257,7 @@ func Parse(args []string) (*Options, error) {
 		TCPKeepAlive:     !IsFalsy(os.Getenv("UPSTREAM_TCP_KEEPALIVE")),
 		BreakerThreshold: envInt(&warn, "UPSTREAM_BREAKER_THRESHOLD", 5),
 		BreakerOpen:      secs(envFloat(&warn, "UPSTREAM_BREAKER_OPEN_SECONDS", 15)),
+		ConnRetries:      envInt(&warn, "UPSTREAM_CONN_RETRIES", 2),
 		Proxy: ParseProxyConfig(EnvFirst("UPSTREAM_PROXY"),
 			!IsFalsy(os.Getenv("UPSTREAM_PROXY_ENABLED"))),
 	}
@@ -300,6 +302,7 @@ func Parse(args []string) (*Options, error) {
 	fs.Bool("no-keepalive", false, "关闭上游连接的 TCP keepalive")
 	fs.Int("breaker-threshold", o.BreakerThreshold, "连续失败多少次后熔断上游 (0 表示关闭)")
 	fs.Float64("breaker-open", o.BreakerOpen.Seconds(), "熔断后快速失败持续秒数")
+	fs.Int("conn-retries", o.ConnRetries, "建连阶段失败（请求未发出）时的重试次数, 0 表示不重试")
 	fs.Var(&accessKeys, "access-key", "启用下游访问鉴权, 客户端需带 Authorization: Bearer KEY; 可重复")
 	fs.Bool("public", false, "显式关闭下游访问鉴权 (覆盖 PROXY_ACCESS_KEYS)")
 	fs.StringVar(&o.LogMode, "log-mode", o.LogMode, "日志详细程度: prod 只留精炼结论 (默认); debug 加逐阶段耗时")
@@ -360,6 +363,13 @@ func Parse(args []string) (*Options, error) {
 		o.BreakerThreshold = 0
 	}
 	o.BreakerOpen = clampSecs(floatFlag(fs, "breaker-open"), 0.1)
+	o.ConnRetries = intFlag(fs, "conn-retries")
+	if o.ConnRetries < 0 {
+		o.ConnRetries = 0
+	}
+	if o.ConnRetries > 10 {
+		o.ConnRetries = 10
+	}
 	o.LogMaxBytes = int64(floatFlag(fs, "log-max-mb") * (1 << 20))
 
 	o.resolveUpstream(fs)
