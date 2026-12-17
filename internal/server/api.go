@@ -50,21 +50,31 @@ func (s *Server) instanceInfo() map[string]any {
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 
-	// /api/* 受访问鉴权保护。/ 和 /index.html 放行 —— 那只是静态页面，不含
-	// 数据；如果连页面都 401，浏览器就没有机会弹出输入口令的框了。
-	// /health 也不保护：它是存活探针，反代和监控要能直接打。
-	if strings.HasPrefix(path, "/api/") && len(s.access) > 0 {
-		if _, ok := s.gate(w, r); !ok {
+	// /api/* 受面板管理鉴权保护（PROXY_ADMIN_KEYS；未设时沿用下游口令）。
+	// / 和 /index.html 放行 —— 那只是静态页面，不含数据；如果连页面都 401，
+	// 浏览器就没有机会弹出输入口令的框了。
+	// /health 不强制鉴权，但配置了口令后匿名只拿 {"ok":true}（见下）。
+	if strings.HasPrefix(path, "/api/") {
+		if _, ok := s.gateAdmin(w, r); !ok {
 			return
 		}
 	}
 
 	switch path {
 	case "/", "/index.html":
-		s.writeRaw(w, 200, s.dashboard, "text/html; charset=utf-8", nil)
+		// 页面是单文件内联脚本/样式，CSP 允许 inline；外部资源一律禁止。
+		s.writeRaw(w, 200, s.dashboard, "text/html; charset=utf-8", map[string]string{
+			"Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+		})
 		return
 
 	case "/health":
+		// 存活探针要能秒回且不带鉴权，所以匿名只回 ok；配置开口令后，
+		// 路径 / PID / 连接池这些内部信息只给带管理口令的请求看。
+		if !s.healthAuthorized(r) {
+			s.writeJSON(w, 200, map[string]any{"ok": true})
+			return
+		}
 		// 只回本进程的真实状态，不打上游 —— 探针要能秒回。
 		s.writeJSON(w, 200, map[string]any{
 			"ok":       true,
@@ -259,10 +269,10 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 
-	// /api/* 与 GET 侧同样受访问鉴权保护。这个分支必须放在 sync-models 之前
-	// —— 否则未授权的人也能触发一次上游同步，既泄露账户信息，又消耗额度。
-	if strings.HasPrefix(path, "/api/") && len(s.access) > 0 {
-		if _, ok := s.gate(w, r); !ok {
+	// /api/* 与 GET 侧同样受面板管理鉴权保护。这个分支必须放在 sync-models
+	// 之前 —— 否则未授权的人也能触发一次上游同步，既泄露账户信息，又消耗额度。
+	if strings.HasPrefix(path, "/api/") {
+		if _, ok := s.gateAdmin(w, r); !ok {
 			return
 		}
 	}

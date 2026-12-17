@@ -739,19 +739,22 @@ let lastTop = null, modelList = [], busy = false, keyMap = {}, keyMode = 'serial
 const PAGE = 50;
 let page = 0, lastTotal = 0, pendingTick = false;
 
-// 开启下游鉴权后, /api/* 需要凭据。浏览器没法自己加 Authorization 头,
-// 所以: 打开面板时可以在 URL 上带 ?key=xxx, 存进 localStorage 后清掉地址栏,
-// 之后所有请求自动带上。没带过又被打回 401 时, 提示用户输入。
+// 开启面板鉴权后, /api/* 需要管理口令。浏览器没法自己加 Authorization 头,
+// 所以支持打开面板时带 #key=xxx（放 hash 里，不会随请求发给服务器/进访问
+// 日志），也兼容老的 ?key=xxx（读到后立刻从地址栏抹掉）。存进 localStorage
+// 后，之后所有 /api 请求自动带上；被打回 401 时再提示输入。
 let ACCESS = (()=>{
   const u = new URL(location.href);
-  const k = u.searchParams.get('key');
+  let k = new URLSearchParams(u.hash.replace(/^#/, '')).get('key');
+  if(!k) k = u.searchParams.get('key');
   if(k){
-    localStorage.setItem('proxy_key', k);
+    try { localStorage.setItem('proxy_key', k); } catch (e) {}
     u.searchParams.delete('key');
-    history.replaceState(null,'',u.pathname + (u.search||'') + u.hash);
+    const q = u.searchParams.toString();
+    history.replaceState(null,'',u.pathname + (q ? '?' + q : ''));
     return k;
   }
-  return localStorage.getItem('proxy_key') || '';
+  try { return localStorage.getItem('proxy_key') || ''; } catch (e) { return ''; }
 })();
 
 let authPrompted = false;
@@ -761,11 +764,12 @@ function afetch(url, opt){
     ACCESS ? {'Authorization': 'Bearer ' + ACCESS} : {});
   return fetch(url, opt).then(r=>{
     if(r.status === 401){
-      ACCESS = ''; localStorage.removeItem('proxy_key');
+      ACCESS = ''; try { localStorage.removeItem('proxy_key'); } catch (e) {}
       if(!authPrompted){
         authPrompted = true;
-        const k = prompt('该代理启用了访问鉴权, 请输入访问口令:');
-        if(k){ ACCESS = k.trim(); localStorage.setItem('proxy_key', ACCESS);
+        const k = prompt('该面板启用了管理口令, 请输入管理口令:');
+        if(k){ ACCESS = k.trim();
+               try { localStorage.setItem('proxy_key', ACCESS); } catch (e) {}
                authPrompted = false; return afetch(url, opt); }
       }
     }

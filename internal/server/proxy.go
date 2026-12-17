@@ -57,11 +57,19 @@ func readJSONBodyChecked(w http.ResponseWriter, r *http.Request) ([]byte, map[st
 }
 
 func writeBadJSON(w http.ResponseWriter, err error) {
+	code := 400
+	msg := "invalid json: " + err.Error()
+	var mbe *http.MaxBytesError
+	if errors.As(err, &mbe) {
+		code = 413
+		msg = "request body too large"
+	}
 	body, _ := json.Marshal(map[string]any{"error": map[string]any{
-		"type": "invalid_request_error", "message": "invalid json: " + err.Error()}})
+		"type": "invalid_request_error", "message": msg}})
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
-	w.WriteHeader(400)
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
 	_, _ = w.Write(body)
 }
 
@@ -85,15 +93,16 @@ func (s *Server) acquire(w http.ResponseWriter, r *http.Request, sid string) (ac
 	if !allowed {
 		return acquireResult{}, false
 	}
+	// 对外只说"没可用上游 key"，具体的 key 标签/冷却时间只进日志与面板，
+	// 不把池内状态暴露给下游调用方。
 	if s.keys == nil || s.keys.Len() == 0 {
-		s.writeErr(w, 503, "server has no upstream key configured: set "+
-			"UPSTREAM_API_KEYS (or UPSTREAM_API_KEY / OPENCODE_API_KEYS) in .env",
-			"no_key_available")
+		s.writeErr(w, 503, "no upstream key configured", "no_key_available")
 		return acquireResult{}, false
 	}
 	e := s.keys.Pick(sid, nil)
 	if e == nil {
-		s.writeErr(w, 503, s.keys.ExhaustedMessage(), "no_key_available")
+		s.log.Warn("[KEY ] all upstream keys unavailable: %s", s.keys.ExhaustedMessage())
+		s.writeErr(w, 503, "no upstream key available, retry later", "no_key_available")
 		return acquireResult{}, false
 	}
 	return acquireResult{Key: e.Key, Kid: e.Kid, Caller: caller, Entry: e}, true
@@ -127,7 +136,7 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		if secs < 1 {
 			secs = 1
 		}
-		s.writeErr(w, 503, fmt.Sprintf("upstream circuit open, retry in %ds", secs),
+		s.writeErr(w, 503, fmt.Sprintf("upstream temporarily unavailable, retry in %ds", secs),
 			"upstream_unavailable")
 		return
 	}
@@ -149,10 +158,10 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		breaker.RecordFailure()
 		kind, isTimeout := upstream.IsTimeout(err)
 		if isTimeout {
-			s.writeErr(w, 504, fmt.Sprintf("upstream %s timeout: %v", kind, err),
+			s.writeErr(w, 504, fmt.Sprintf("upstream %s timeout", kind),
 				"upstream_timeout")
 		} else {
-			s.writeErr(w, 502, "upstream unreachable: "+err.Error(), "upstream_error")
+			s.writeErr(w, 502, "upstream request failed", "upstream_error")
 		}
 		return
 	}
@@ -163,8 +172,9 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 			breaker.ReleaseProbe()
 			return
 		}
+		s.logUpstreamFailure("count_tokens", readErr)
 		breaker.RecordFailure()
-		s.writeErr(w, 502, "upstream read failed: "+readErr.Error(), "upstream_error")
+		s.writeErr(w, 502, "upstream response read failed", "upstream_error")
 		return
 	}
 	if resp.Status == 502 || resp.Status == 503 || resp.Status == 504 {
@@ -372,8 +382,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 		if retry < 1 {
 			retry = 1
 		}
-		msg := fmt.Sprintf("upstream circuit open: %s is failing, retry in %ds",
-			endpoint, retry)
+		msg := fmt.Sprintf("upstream temporarily unavailable, retry in %ds", retry)
 		s.store.Finish(rowid, store.FinishArgs{Status: 503,
 			DurationMs: msSince(t0), Error: msg, KeyID: acq.Kid})
 		s.writeJSON(w, 503, map[string]any{"error": map[string]any{
@@ -478,18 +487,22 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 	if resp == nil {
 		// 超时和"连不上"要分开: 504 让客户端知道是上游慢，502 是打不通。
 		// 统一报 502 会把"等太久"伪装成"连不上"，排查时会往网络配置上跑。
+		// 给客户端只回简短结论（不带上游域名/内网地址/底层错误），完整原因
+		// 记在库和 [ERR ] 日志里（面板管理口令可查）。
 		breaker.RecordFailure()
 		kind, isTimeout := upstream.IsTimeout(lastErr)
 		code := 502
 		typ := "upstream_error"
-		msg := "upstream unreachable: " + errText(lastErr)
+		publicMsg := "upstream request failed"
+		storeMsg := "upstream unreachable: " + errText(lastErr)
 		if isTimeout {
 			code, typ = 504, "upstream_timeout"
-			msg = fmt.Sprintf("upstream %s timeout: %v", kind, lastErr)
+			publicMsg = fmt.Sprintf("upstream %s timeout", kind)
+			storeMsg = fmt.Sprintf("upstream %s timeout: %v", kind, lastErr)
 		}
 		s.store.Finish(rowid, store.FinishArgs{Status: code,
-			DurationMs: msSince(t0), Error: msg, KeyID: acq.Kid})
-		s.writeErr(w, code, msg, typ)
+			DurationMs: msSince(t0), Error: storeMsg, KeyID: acq.Kid})
+		s.writeErr(w, code, publicMsg, typ)
 		return
 	}
 
@@ -526,19 +539,20 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 				return
 			}
 			breaker.RecordFailure()
-			if kind, isTimeout := upstream.IsTimeout(readErr); isTimeout {
+			if _, isTimeout := upstream.IsTimeout(readErr); isTimeout {
 				s.client.Metrics.NoteTimeout("body")
 				s.store.Finish(rowid, store.FinishArgs{Status: 504,
-					DurationMs: msSince(t0), Error: "upstream body timeout",
+					DurationMs: msSince(t0), Error: "upstream body timeout: " + readErr.Error(),
 					KeyID: acq.Kid})
-				s.writeErr(w, 504, fmt.Sprintf("upstream body timeout (%s): %v", kind, readErr),
-					"upstream_timeout")
+				s.logUpstreamFailure(rid, readErr)
+				s.writeErr(w, 504, "upstream body timeout", "upstream_timeout")
 				return
 			}
 			s.store.Finish(rowid, store.FinishArgs{Status: 502,
 				DurationMs: msSince(t0), Error: "upstream read failed: " + readErr.Error(),
 				KeyID: acq.Kid})
-			s.writeErr(w, 502, "upstream read failed: "+readErr.Error(), "upstream_error")
+			s.logUpstreamFailure(rid, readErr)
+			s.writeErr(w, 502, "upstream read failed", "upstream_error")
 			return
 		}
 		el := msSince(t0)
@@ -692,7 +706,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 			Error: "stream aborted: " + streamErr.Error(), KeyID: acq.Kid})
 		// 头已经发出去了，只能在流里补一个错误帧让客户端知道原因。
 		payload, _ := json.Marshal(map[string]any{"error": map[string]any{
-			"message": "proxy stream aborted: " + streamErr.Error()}})
+			"message": "proxy stream aborted"}})
 		_, _ = w.Write(append(append([]byte("data: "), payload...), []byte("\n\n")...))
 		if flusher != nil {
 			flusher.Flush()

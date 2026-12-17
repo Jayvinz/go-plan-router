@@ -460,6 +460,19 @@ PROXY_ACCESS_KEYS=my-secret-token simple-llm-router
 口令 —— 用逗号或换行分隔，`--access-key` 也可以重复写。口令错误或缺失返回
 `401`，并在消息里说明原因。
 
+**公网部署务必把「下游口令」和「面板管理口令」分开。** 下游口令只该用来调
+`/v1/*`；面板接口能看用量明细、会话、上游 key 状态，`POST /api/keys` 还能
+停用上游 key。用另一组随机串设管理口令：
+
+```bash
+PROXY_ADMIN_KEYS=$(openssl rand -hex 32) simple-llm-router --access-key <给客户端的口令>
+```
+
+- `/v1/*` 只认 `PROXY_ACCESS_KEYS`（`--access-key`），管理口令不能调 `/v1`。
+- `/api/*` 只认 `PROXY_ADMIN_KEYS`（`--admin-key`），下游口令访问返回 `401`。
+- **不设 `PROXY_ADMIN_KEYS` 时面板沿用下游口令**（兼容老部署），启动横幅会
+  打两行警告提示公网分开。
+
 口令只在本机用常量时间比较（`subtle.ConstantTimeCompare`）比对，**绝不会被转发给上游**。这也正是
 它不能兼作上游 key 的原因：一个头有两个含义，迟早会被发错地方。
 
@@ -472,16 +485,28 @@ PROXY_ACCESS_KEYS=my-secret-token simple-llm-router
 | `/v1/messages` | 是 |
 | `/v1/messages/count_tokens` | 是 |
 | `/v1/models` | 是 —— 否则缓存的模型目录会泄露 |
-| `/api/*`（面板数据） | 是 |
+| `/api/*`（面板数据） | 是 —— 只认管理口令 `PROXY_ADMIN_KEYS`（未设时沿用下游口令） |
 | `/`（面板页面） | 否 —— 只是静态 HTML，且浏览器得先加载页面才有机会弹口令框 |
-| `/health` | 否 —— 反代和监控的存活探针 |
+| `/health` | 否 —— 存活探针匿名只回 `{"ok":true}`；带管理口令才回路径/PID/连接池等详情 |
 
 三条生成端点（`chat/completions`、`responses`、`messages`）各自只转发到**同协议**的
 上游端点，代理不做协议互转；`count_tokens` 跟随 messages 的落点。客户端要换协议，
 是客户端自己换 —— 理由见 README 的「只做同协议转发」一节。
 
-首次打开面板时用 `http://127.0.0.1:45104/?key=my-secret-token`，它会把口令
-存进 `localStorage` 并把它从地址栏清掉。
+首次打开面板时把口令放在 hash 里：`http://127.0.0.1:45104/#key=<管理口令>` ——
+hash 不会随请求发给服务器，也不进反代/CF 访问日志；它会存进 `localStorage`
+并立刻从地址栏清掉。老的 `?key=` 写法仍兼容（读到后同样马上抹掉地址栏），
+但 query 可能留在访问日志里，公网不推荐。
+
+其他公网加固默认值：
+
+- **请求体上限** `PROXY_MAX_REQUEST_MB`（默认 64，`--max-request-mb`），超限
+  直接回 `413 request body too large`；反代层也应配同样的 body 上限。
+- **错误收敛**：502/503/504 给客户端只回简短结论（如 `upstream request
+  failed`、`upstream ttft timeout`），上游域名/内网地址/底层错误只写日志与库。
+- **响应头**：所有响应带 `X-Content-Type-Options: nosniff`、
+  `X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`；面板 HTML 额外带
+  CSP（只允许自身与内联脚本/样式，`frame-ancestors 'none'`）。
 
 `--public` 强制关闭鉴权，覆盖 `PROXY_ACCESS_KEYS`。这样同一份 `.env` 可以给
 需要鉴权的部署带口令，同时你本地不开。
@@ -1129,6 +1154,8 @@ simple-llm-router version
   --breaker-open SEC    熔断后快速失败持续秒数 (默认 15)
   --conn-retries N      建连阶段失败（请求未发出）时的重试次数 (默认 2; 0 = 不重试)
   --access-key KEY      启用下游访问鉴权, 客户端需带该口令 (可重复)
+  --admin-key KEY       面板 /api/* 管理口令, 建议与下游口令分开 (可重复)
+  --max-request-mb N    单个请求体上限 MB (默认 64)
   --public              强制关闭访问鉴权, 覆盖 PROXY_ACCESS_KEYS
   --log-mode MODE       prod | debug            (默认 prod)
   --log-max-mb N        单个日志文件上限, 单位 MB (默认 8, 0 为不限)
@@ -1144,7 +1171,9 @@ Go 的 `flag` 包同时接受 `-port` 和 `--port`，两种写法都对。
 | `OPENCODE_API_KEY` | 单个上游 key |
 | `OPENCODE_API_KEYS` | 多 key 列表，`label=key` 可省 |
 | `OPENCODE_KEY_MODE` | `serial` / `balance` |
-| `PROXY_ACCESS_KEYS` | 访问口令，逗号或换行分隔 |
+| `PROXY_ACCESS_KEYS` | 下游 `/v1/*` 访问口令，逗号或换行分隔 |
+| `PROXY_ADMIN_KEYS` | 面板 `/api/*` 管理口令（不设则沿用下游口令） |
+| `PROXY_MAX_REQUEST_MB` | 单个请求体上限 MB，默认 64，范围 1..1024 |
 | `PORT`、`HOST` | 监听端口与绑定地址 |
 | `PROXY_DIR`、`PROXY_NAME` | 实例目录与实例名（等于 `--dir` / `--name`） |
 | `PROXY_AUTO_PORT`、`PROXY_AUTO_PORT_SPAN` | 等价于 `--auto-port` / `--auto-port-span` |

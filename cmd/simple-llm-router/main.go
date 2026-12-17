@@ -159,6 +159,19 @@ func run(args []string) int {
 	if len(opts.AccessKeys) > 0 {
 		log.Raw(fmt.Sprintf("[proxy] 下游访问鉴权: 已开启 (%d 个口令)", len(opts.AccessKeys)))
 		log.Raw("[proxy]   客户端 Authorization = 访问口令; 上游 key 由服务端池提供, 客户端看不到")
+		if len(opts.AdminKeys) > 0 {
+			log.Raw(fmt.Sprintf("[proxy] 面板管理口令: 已开启 (%d 个, 与下游口令分开)", len(opts.AdminKeys)))
+		} else {
+			log.Raw("[proxy] !! 面板沿用下游访问口令: 拿到 API 口令的人也能看面板/改 key 状态")
+			log.Raw("[proxy] !! 公网部署请另设 PROXY_ADMIN_KEYS (或 --admin-key) 与下游口令分开")
+		}
+	} else if len(opts.AdminKeys) > 0 {
+		log.Raw(fmt.Sprintf("[proxy] 面板管理口令: 已开启 (%d 个); 下游访问鉴权未开启", len(opts.AdminKeys)))
+		if !loopback && keys.Len() > 0 {
+			log.Raw("[proxy] !! 警告: 监听地址是 " + opts.Host + ", 且未启用下游访问鉴权")
+			log.Raw("[proxy] !! 任何能访问此端口的人都会用你的 key 花你的额度")
+			log.Raw("[proxy] !! 建议加 --access-key <口令> 或设置 PROXY_ACCESS_KEYS")
+		}
 	} else if !loopback && keys.Len() > 0 {
 		log.Raw("[proxy] !! 警告: 监听地址是 " + opts.Host + ", 且未启用下游访问鉴权")
 		log.Raw("[proxy] !! 任何能访问此端口的人都会用你的 key 花你的额度")
@@ -405,6 +418,8 @@ func printBanner(log *logx.Logger, opts *config.Options, keys *keypool.Pool,
 		fmt.Sprintf("[proxy] 连接     池空闲 %gs · TCP keepalive %s · 建连重试 %s",
 			opts.PoolIdle.Seconds(), yesno(opts.TCPKeepAlive, "开", "关"),
 			yesno(opts.ConnRetries > 0, fmt.Sprintf("%d 次", opts.ConnRetries), "关")),
+		fmt.Sprintf("[proxy] 请求上限 单请求体 %dMB · 未授权健康检查只回 ok",
+			opts.MaxBodyBytes/(1<<20)),
 	)
 	if opts.BreakerThreshold <= 0 {
 		lines = append(lines, "[proxy] 熔断     已关闭")
@@ -479,6 +494,8 @@ func usage() {
   --auto-port         端口被占用时自动向上找一个空闲端口
   --host <地址>       监听地址 (默认 %s)
   --access-key <口令> 启用下游访问鉴权，可重复
+  --admin-key <口令>  面板 /api/* 管理口令，可重复 (公网请与下游口令分开)
+  --max-request-mb <MB> 单个请求体上限 (默认 64)
   --db <路径>         指标库路径 (默认 <dir>/metrics.db)
   --log-file <路径>   日志落盘路径 (默认只输出到控制台)
   --client-identity <名字>  上游看到的客户端身份 (默认 opencode)
