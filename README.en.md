@@ -2,6 +2,10 @@
 
 [简体中文](README.md) · **English**
 
+> **Why this project exists**: to bring OpenCode Go, CommandCode Gota, OpenDesign Go
+> and similar plans together behind one local gateway — pooling keys, network egress
+> and protocols so separate plan quotas add up to **plenty of low-cost DeepSeek tokens**.
+
 A local LLM router: OpenAI chat, OpenAI Responses and Anthropic Messages are routed
 **verbatim** to their own native upstream endpoints — no protocol translation, no
 body rewriting, only the headers a client form has no field for. Ships a local
@@ -67,7 +71,7 @@ top of that — once requests pass through your own process, recording them is f
 
 Two more motivations shaped the project beyond that first dead end:
 
-- **Making OpenDesign usable on mainland China networks.** OpenDesign's API is
+- **Making OpenDesign Go usable on mainland China networks.** Its API is
   unreliable there: handshakes take a long time and first-token and token
   throughput suffer badly. Sending upstream requests through a local proxy
   (HTTP CONNECT / SOCKS5) makes the handshake and streaming noticeably steadier
@@ -75,9 +79,9 @@ Two more motivations shaped the project beyond that first dead end:
   is therefore not a bonus but a prerequisite for usable performance on a weak
   cross-border link.
 - **Stacking entry-level plans into a high quota.** The cheapest plans from
-  OpenDesign, OpenCode Go, Command Gota and similar services are modest on their
-  own; buying several and combining them is the most cost-effective route to a
-  large DeepSeek quota. The project therefore supports multi-key rotation
+  OpenDesign Go, OpenCode Go, CommandCode Gota and similar services are modest on
+  their own; buying several and combining them is the most cost-effective route
+  to a large DeepSeek quota. The project therefore supports multi-key rotation
   (`serial`) and weighted balancing (`balance`) natively, pinning a session to
   one key to preserve upstream prefix caching (see
   [Multiple upstream keys](#multiple-upstream-keys)).

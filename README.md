@@ -2,6 +2,9 @@
 
 **简体中文** · [English](README.en.md)
 
+> **项目目的**：为整合 OpenCode Go、CommandCode Gota、OpenDesign Go 等多家套餐而生 ——
+> 用一个本地网关统一调度多个 key、网络出口与协议，把分散的套餐额度汇聚成**低成本、量大管饱的 DeepSeek token**。
+
 本地 LLM 路由层：把 OpenAI chat、OpenAI Responses、Anthropic Messages 三套协议
 **原样**路由到上游各自的原生端点 —— 不翻译协议、不改请求体，只补客户端表单填不进去
 的请求头。附一个本地看板：token、延迟、提示词缓存命中率与 miss 归因。
@@ -64,12 +67,12 @@
 
 除了「表单加不了请求头」这个起点，还有两个动机直接塑造了这个项目：
 
-- **让 OpenDesign 在国内网络下真正可用。** OpenDesign 的 API 在国内网络环境里可用性
-  较差，握手耗时长，首字和 token 速度被拖得很慢；上游请求改走本地代理（HTTP CONNECT /
+- **让 OpenDesign Go 在国内网络下真正可用。** 它的 API 在国内网络环境里可用性较差，
+  握手耗时长，首字和 token 速度被拖得很慢；上游请求改走本地代理（HTTP CONNECT /
   SOCKS5）后，握手与流式传输明显更稳、速度显著恢复。所以[上游网络代理](#上游网络代理)
   不是锦上添花，而是弱网环境下正常使用的前提。
-- **把多份最低套餐叠加成高额度。** OpenDesign、OpenCode Go、Command Gota 这类服务的
-  最低档套餐单看额度有限，多买几份叠加起来才是拿到 DeepSeek 高额度最划算的方式。
+- **把多份最低套餐叠加成高额度。** OpenDesign Go、OpenCode Go、CommandCode Gota 这类服务
+  的最低档套餐单看额度有限，多买几份叠加起来才是拿到 DeepSeek 高额度最划算的方式。
   项目因此原生支持多 key 轮转（`serial`）和按权重均衡（`balance`），并让同一会话
   固定落在同一个 key 上以保住上游前缀缓存（见[多个 key](#多个-key)）。
 
