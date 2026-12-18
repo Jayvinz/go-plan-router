@@ -1152,15 +1152,34 @@ $('pg-next').onclick = () => {
   const pages = Math.max(1, Math.ceil(lastTotal / PAGE));
   if(page < pages - 1){ page++; tick(); }
 };
-$('btn-csv').onclick = () => {
-  location.href = '/api/export.csv?hours=' + q().hours
-    + '&key=' + encodeURIComponent(q().key);
+$('btn-csv').onclick = async () => {
+  const {hours, key} = q();
+  const url = '/api/export.csv?hours=' + encodeURIComponent(hours)
+    + '&key=' + encodeURIComponent(key);
+  try{
+    // 不能用 location.href 直接导航：开了管理口令后 /api/* 只认
+    // Authorization 头，浏览器导航不会带它，只会打开一个 401 JSON 页面。
+    // 走 afetch 自动带头，再用 blob URL 触发下载。
+    const r = await afetch(url);
+    if(!r.ok){ alert('导出失败: HTTP ' + r.status); return; }
+    const blob = await r.blob();
+    const d = new Date();
+    const p = n => String(n).padStart(2,'0');
+    const name = `opencode-${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}`
+      + `-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.csv`;
+    const obj = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = obj; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(obj), 1000);
+  }catch(e){ alert('导出失败: ' + e); }
 };
 $('btn-sync').onclick = async () => {
   const b = $('btn-sync'); const label = b.innerHTML;
   b.innerHTML = '同步中…'; b.disabled = true;
   try{
-    const r = await afetch('/api/sync-models',{method:'POST'}).then(x=>x.json());
+    const r = await afetch('/api/sync-models',{method:'POST',
+      headers:{'Content-Type':'application/json'}, body:'{}'}).then(x=>x.json());
     b.innerHTML = r.ok ? `已同步 ${r.count}` : '同步失败';
     await loadModels();
   }catch(e){ b.innerHTML = '同步失败'; }

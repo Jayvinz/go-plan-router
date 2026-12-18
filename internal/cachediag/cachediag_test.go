@@ -170,6 +170,29 @@ func TestIdleExpiryViaDBLookback(t *testing.T) {
 	}
 }
 
+// TestDBLookbackNormalHitNotIdle：重启后回查库内上一轮时会算出 IdleMin，
+// 但那只是间隔；命中没掉不能被判成空闲过期（否则面板/analyze 会把正常
+// 命中误标成"上游缓存已过期"）。
+func TestDBLookbackNormalHitNotIdle(t *testing.T) {
+	d := New()
+	d.AttachPrevLookup(func(sid string) *PrevRecord {
+		return &PrevRecord{TS: float64(time.Now().Unix()) - 45*60,
+			Prompt: 20000, Cached: 18000}
+	})
+	msgs := conv(10)
+	r := d.Compare("ses_a", d.RawSig(msgs), msgs, "m")
+	if r.IdleMin == nil || *r.IdleMin < 44 {
+		t.Fatalf("应算出与上一轮的间隔供判定: %v", r.IdleMin)
+	}
+	d.Record(r, usageOf(20000, 18000), nil, 100)
+	if r.Idle {
+		t.Fatal("命中未下降时不该判成空闲过期")
+	}
+	if !strings.Contains(r.Verdict, "仍被复用") {
+		t.Fatalf("结论 = %q", r.Verdict)
+	}
+}
+
 func TestShortIdleIsNotBlamedOnTTL(t *testing.T) {
 	d := New()
 	d.AttachPrevLookup(func(sid string) *PrevRecord {

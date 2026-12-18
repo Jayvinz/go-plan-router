@@ -78,8 +78,8 @@ if opts.SendSessionHeader {
 3. **整套头是替换，不是合并。** 进来的请求头一个都不透传。把客户端的
    `Accept-Encoding: gzip` 合并进去，`identity` 就悄悄失效了（delta 变成一阵一阵
    地到）；把它的 `Authorization` 合并进去，等于把访问口令发到上游线上。进来的
-   请求只被读三样：`Authorization`（鉴权）、`Content-Type` 与 `Content-Length`
-   （校验并读取 body）。
+   请求只被读四样：`Authorization`（鉴权）、`Content-Type` 与 `Origin`（跨站
+   防护）、`Content-Length`（校验并读取 body）。
 
 其余几个头也是写死而不是转发的 —— `Accept` 明确声明 SSE，免得上游回一个先得整体
 读出来的缓冲 JSON；`User-Agent` 固定下来，这样不管用哪个 SDK，上游看到的都是同一个
@@ -343,7 +343,9 @@ simple-llm-router --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
 
 还有第四个标记 **`闲 45m`（空闲过期）**：这一轮是隔了几十分钟才回来的，内容和键
 都没变，是上游把缓存块丢了。判定要求三条同时成立：与上一轮相隔 **≥ 30 分钟**、
-前缀一条都没被改写、命中相比上一轮掉了九成以上。间隔的出处有两种：
+前缀一条都没被改写、命中相比上一轮掉了九成以上。只有判定真的成立时才会把
+`idle_min` 写进请求行；重启后正常命中的续轮即使隔了 30 分钟以上，也不会被
+面板、CSV 或 `analyze-cache` 标成"缓存已过期"。间隔的出处有两种：
 
 - **内存基线还在**（进程没重启）：`_last_meta` 里记着上一轮的比对时刻，直接相减；
 - **内存基线丢了**（重启 / LRU 淘汰）：回查指标库里该会话的上一轮。没有这次回查，
@@ -487,7 +489,7 @@ PROXY_ADMIN_KEYS=$(openssl rand -hex 32) simple-llm-router --access-key <给客�
 | `/v1/models` | 是 —— 否则缓存的模型目录会泄露 |
 | `/api/*`（面板数据） | 是 —— 只认管理口令 `PROXY_ADMIN_KEYS`（未设时沿用下游口令） |
 | `/`（面板页面） | 否 —— 只是静态 HTML，且浏览器得先加载页面才有机会弹口令框 |
-| `/health` | 否 —— 存活探针匿名只回 `{"ok":true}`；带管理口令才回路径/PID/连接池等详情 |
+| `/health` | 否 —— 存活探针匿名只回 `{"ok":true,"app":"simple-llm-router"}`；带管理口令才回路径/PID/连接池等详情（`app` 是端口冲突时识别本程序实例的公共标识） |
 
 三条生成端点（`chat/completions`、`responses`、`messages`）各自只转发到**同协议**的
 上游端点，代理不做协议互转；`count_tokens` 跟随 messages 的落点。客户端要换协议，
@@ -501,7 +503,14 @@ hash 不会随请求发给服务器，也不进反代/CF 访问日志；它会�
 其他公网加固默认值：
 
 - **请求体上限** `PROXY_MAX_REQUEST_MB`（默认 64，`--max-request-mb`），超限
-  直接回 `413 request body too large`；反代层也应配同样的 body 上限。
+  直接回 `413 request body too large`；反代层也应配同样的 body 上限。请求体
+  读取另有 120 秒截止时间，慢速发送 body 不会长期占住连接。
+- **跨站简单请求防护**：所有 POST 入口（`/v1/*`、`count_tokens`、`/api/*`）
+  要求 `Content-Type: application/json`（否则 `415`），并拒绝 `Origin` 与本次
+  请求 Host 不同源的请求（`403`）。任意网页无法再用 `text/plain` 的 no-cors
+  简单请求借道消耗额度或触发上游同步；不带 `Origin` 的 curl / SDK 不受影响。
+- **先鉴权后解析**：配置访问口令时，`/v1/*` 与 `count_tokens` 在读取请求体、
+  解析 JSON、计算会话指纹之前就先回 401，未认证请求不会产生内存/哈希/写库开销。
 - **错误收敛**：502/503/504 给客户端只回简短结论（如 `upstream request
   failed`、`upstream ttft timeout`），上游域名/内网地址/底层错误只写日志与库。
 - **响应头**：所有响应带 `X-Content-Type-Options: nosniff`、
@@ -523,6 +532,9 @@ hash 不会随请求发给服务器，也不进反代/CF 访问日志；它会�
 
 `simple-llm-router autostart install --host 0.0.0.0` 比这更严格：`.env` 里没有
 `PROXY_ACCESS_KEYS` 时它**直接拒绝安装**，不会留一个「下次登录才暴露」的隐患。
+未显式传 `--host` / `--name` / `--port` 时，自启注册会沿用 `.env` 里的
+`HOST` / `PROXY_NAME` / `PORT`（与手动启动一致）；Windows 的 `.vbs` 以带 BOM 的
+UTF-16LE 写入，中文目录或实例名不会乱码。
 
 > 防火墙另说。Windows 首次监听新端口会弹「是否允许访问网络」，不点允许则只有
 > 本机能连 —— 这是系统层，和代理配置无关。
@@ -976,6 +988,9 @@ UPSTREAM_PROXY=http://user:pass@host:port     # 带认证
 UPSTREAM_PROXY_ENABLED=0                      # 临时关掉，地址保留
 ```
 
+裸写的 `127.0.0.1:7890` / `localhost:7890` 会按 `http://` 自动补全；仍然解析
+不出主机时启动时会给出明确告警（不再静默当成"未配置"）。
+
 - HTTP 代理走标准库的 `set_tunnel()`：先 `CONNECT`，之后的 `Host` 与 TLS SNI
   仍是真正的目标主机，虚拟主机的路由不会因此错乱。
 - SOCKS5 是内置的最小 RFC 1928 实现（no-auth / user-pass，ATYP 1/3/4），
@@ -1156,6 +1171,7 @@ simple-llm-router version
   --access-key KEY      启用下游访问鉴权, 客户端需带该口令 (可重复)
   --admin-key KEY       面板 /api/* 管理口令, 建议与下游口令分开 (可重复)
   --max-request-mb N    单个请求体上限 MB (默认 64)
+  --retention-days N    请求明细保留天数 (默认 90, 0 = 永不清理)
   --public              强制关闭访问鉴权, 覆盖 PROXY_ACCESS_KEYS
   --log-mode MODE       prod | debug            (默认 prod)
   --log-max-mb N        单个日志文件上限, 单位 MB (默认 8, 0 为不限)
@@ -1174,6 +1190,7 @@ Go 的 `flag` 包同时接受 `-port` 和 `--port`，两种写法都对。
 | `PROXY_ACCESS_KEYS` | 下游 `/v1/*` 访问口令，逗号或换行分隔 |
 | `PROXY_ADMIN_KEYS` | 面板 `/api/*` 管理口令（不设则沿用下游口令） |
 | `PROXY_MAX_REQUEST_MB` | 单个请求体上限 MB，默认 64，范围 1..1024 |
+| `PROXY_RETENTION_DAYS` | 请求明细保留天数，默认 90，`0` = 永不清理 |
 | `PORT`、`HOST` | 监听端口与绑定地址 |
 | `PROXY_DIR`、`PROXY_NAME` | 实例目录与实例名（等于 `--dir` / `--name`） |
 | `PROXY_AUTO_PORT`、`PROXY_AUTO_PORT_SPAN` | 等价于 `--auto-port` / `--auto-port-span` |

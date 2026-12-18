@@ -27,6 +27,9 @@ const (
 	// Go 重写期间内部用过 6.0.0（承接 Python 版的 5.x），但那段从未对外发布；
 	// 对外只有 v0.1.0（Python 时代）与这次的 v1.0.0，版本线不该出现断层。
 	Version = "1.0.0"
+	// AppName 是程序标识：写进 /health 的 app 字段，端口探查靠它识别
+	// "这是本程序的实例"（配了口令后匿名 /health 只回 ok+app）。
+	AppName = "simple-llm-router"
 	// UserAgent 是 identity=generic 时打给上游的 UA。
 	UserAgent = "simple-llm-router/1.0"
 )
@@ -47,9 +50,28 @@ type ProxyConfig struct {
 // 支持两种协议：http(s) 走 CONNECT；socks5/socks5h 走内置握手，域名交给
 // 代理解析（这样代理后面的服务可以只有内网名）。凭据写在 URL 里。
 func ParseProxyConfig(raw string, enabled bool) ProxyConfig {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return ProxyConfig{}
+	p, _ := parseProxyConfig(raw, enabled)
+	return p
+}
+
+// parseProxyConfig 是 ParseProxyConfig 的实现，额外返回解析告警。
+func parseProxyConfig(raw string, enabled bool) (ProxyConfig, string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ProxyConfig{}, ""
+	}
+	candidate := raw
+	// 少写 http:// 很常见。裸 "localhost:7890" 会被 url.Parse 解析成
+	// Scheme=localhost、Host=""，于是代理静默变成"未配置"，弱网下所有请求
+	// 都超时还看不出原因 —— 没写 scheme 时按 http 补全。
+	if !strings.Contains(candidate, "://") {
+		candidate = "http://" + candidate
+	}
+	u, err := url.Parse(candidate)
+	if err != nil || u.Hostname() == "" {
+		return ProxyConfig{}, fmt.Sprintf(
+			"UPSTREAM_PROXY / --upstream-proxy = %q 无法解析 (应为 http://host:port 或 socks5://host:port), 按未配置处理",
+			raw)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme == "" {
@@ -72,7 +94,7 @@ func ParseProxyConfig(raw string, enabled bool) ProxyConfig {
 		p.Password, _ = u.User.Password()
 	}
 	p.Enabled = enabled && p.Host != ""
-	return p
+	return p, ""
 }
 
 // Label 给启动横幅用。密码永远不进这个字符串。
@@ -123,6 +145,9 @@ type Options struct {
 	AdminKeys  []string
 	// MaxBodyBytes 是单个请求体上限（防超大请求把内存打满），0 = 用默认值。
 	MaxBodyBytes int64
+	// RetentionDays 是请求明细保留天数；0 表示永不清理。默认 90 天：
+	// requests 表只增不减，一年上百万行会让面板每秒聚合和导出越来越慢。
+	RetentionDays int
 
 	LogMode     string // prod | debug
 	LogFile     string
@@ -236,26 +261,27 @@ func Parse(args []string) (*Options, error) {
 	dir := PrescanDir(args)
 
 	o := &Options{
-		Dir:          dir,
-		Host:         firstNonEmpty(os.Getenv("HOST"), DefaultHost),
-		Port:         envInt(&warn, "PORT", DefaultPort),
-		AutoPort:     IsTruthy(os.Getenv("PROXY_AUTO_PORT")),
-		AutoPortSpan: envInt(&warn, "PROXY_AUTO_PORT_SPAN", 20),
-		SessionMode:  firstNonEmpty(os.Getenv("PROXY_SESSION_MODE"), "conv"),
-		MaxSessions:  1024,
-		Strip:        true,
-		SyncModels:   true,
-		KeyMode:      firstNonEmpty(EnvFirst("UPSTREAM_KEY_MODE", "OPENCODE_KEY_MODE"), "serial"),
-		KeysRaw:      EnvFirst("UPSTREAM_API_KEYS", "OPENCODE_API_KEYS"),
-		SingleKey:    EnvFirst("UPSTREAM_API_KEY", "OPENCODE_API_KEY"),
-		AdminKeys:    splitKeyList(os.Getenv("PROXY_ADMIN_KEYS")),
-		MaxBodyBytes: int64(envFloat(&warn, "PROXY_MAX_REQUEST_MB", 64) * (1 << 20)),
-		LogMode:      firstNonEmpty(os.Getenv("PROXY_LOG_MODE"), "prod"),
-		LogFile:      os.Getenv("PROXY_LOG"),
-		LogMaxBytes:  int64(envFloat(&warn, "PROXY_LOG_MAX_MB", 8.0) * (1 << 20)),
-		LogBackups:   envInt(&warn, "PROXY_LOG_BACKUPS", 3),
-		DBPath:       os.Getenv("METRICS_DB"),
-		Name:         firstNonEmpty(os.Getenv("PROXY_NAME"), os.Getenv("PROXY_INSTANCE_NAME")),
+		Dir:           dir,
+		Host:          firstNonEmpty(os.Getenv("HOST"), DefaultHost),
+		Port:          envInt(&warn, "PORT", DefaultPort),
+		AutoPort:      IsTruthy(os.Getenv("PROXY_AUTO_PORT")),
+		AutoPortSpan:  envInt(&warn, "PROXY_AUTO_PORT_SPAN", 20),
+		SessionMode:   firstNonEmpty(os.Getenv("PROXY_SESSION_MODE"), "conv"),
+		MaxSessions:   1024,
+		Strip:         true,
+		SyncModels:    true,
+		KeyMode:       firstNonEmpty(EnvFirst("UPSTREAM_KEY_MODE", "OPENCODE_KEY_MODE"), "serial"),
+		KeysRaw:       EnvFirst("UPSTREAM_API_KEYS", "OPENCODE_API_KEYS"),
+		SingleKey:     EnvFirst("UPSTREAM_API_KEY", "OPENCODE_API_KEY"),
+		AdminKeys:     splitKeyList(os.Getenv("PROXY_ADMIN_KEYS")),
+		MaxBodyBytes:  int64(envFloat(&warn, "PROXY_MAX_REQUEST_MB", 64) * (1 << 20)),
+		RetentionDays: envInt(&warn, "PROXY_RETENTION_DAYS", 90),
+		LogMode:       firstNonEmpty(os.Getenv("PROXY_LOG_MODE"), "prod"),
+		LogFile:       os.Getenv("PROXY_LOG"),
+		LogMaxBytes:   int64(envFloat(&warn, "PROXY_LOG_MAX_MB", 8.0) * (1 << 20)),
+		LogBackups:    envInt(&warn, "PROXY_LOG_BACKUPS", 3),
+		DBPath:        os.Getenv("METRICS_DB"),
+		Name:          firstNonEmpty(os.Getenv("PROXY_NAME"), os.Getenv("PROXY_INSTANCE_NAME")),
 
 		TimeoutConnect:   secs(envFloat(&warn, "UPSTREAM_TIMEOUT_CONNECT", 15)),
 		TimeoutTTFT:      secs(envFloat(&warn, "UPSTREAM_TIMEOUT_TTFT", 65)),
@@ -266,9 +292,13 @@ func Parse(args []string) (*Options, error) {
 		BreakerThreshold: envInt(&warn, "UPSTREAM_BREAKER_THRESHOLD", 5),
 		BreakerOpen:      secs(envFloat(&warn, "UPSTREAM_BREAKER_OPEN_SECONDS", 15)),
 		ConnRetries:      envInt(&warn, "UPSTREAM_CONN_RETRIES", 2),
-		Proxy: ParseProxyConfig(EnvFirst("UPSTREAM_PROXY"),
-			!IsFalsy(os.Getenv("UPSTREAM_PROXY_ENABLED"))),
 	}
+	proxyCfg, proxyWarn := parseProxyConfig(EnvFirst("UPSTREAM_PROXY"),
+		!IsFalsy(os.Getenv("UPSTREAM_PROXY_ENABLED")))
+	if proxyWarn != "" {
+		warn = append(warn, proxyWarn)
+	}
+	o.Proxy = proxyCfg
 	o.Warnings = warn
 
 	fs := flag.NewFlagSet("simple-llm-router", flag.ContinueOnError)
@@ -316,6 +346,8 @@ func Parse(args []string) (*Options, error) {
 	fs.Var(&adminKeys, "admin-key", "面板 /api/* 的管理口令 (建议与下游口令分开); 可重复")
 	fs.Bool("public", false, "显式关闭下游访问鉴权 (覆盖 PROXY_ACCESS_KEYS)")
 	fs.Float64("max-request-mb", float64(o.MaxBodyBytes)/(1<<20), "单个请求体上限 MB (默认 64)")
+	fs.IntVar(&o.RetentionDays, "retention-days", o.RetentionDays,
+		"请求明细保留天数 (默认 90, 0 表示永不清理)")
 	fs.StringVar(&o.LogMode, "log-mode", o.LogMode, "日志详细程度: prod 只留精炼结论 (默认); debug 加逐阶段耗时")
 	fs.Bool("debug", false, "等同 --log-mode debug")
 	fs.StringVar(&o.LogFile, "log-file", o.LogFile, "日志落盘路径 (默认不落盘, 只输出到控制台)")
@@ -367,6 +399,12 @@ func Parse(args []string) (*Options, error) {
 		mb = 1024
 	}
 	o.MaxBodyBytes = int64(mb * (1 << 20))
+	if o.RetentionDays < 0 {
+		o.RetentionDays = 0
+	}
+	if o.RetentionDays > 3650 {
+		o.RetentionDays = 3650
+	}
 	if len(apiKeys) > 0 {
 		o.KeysRaw = strings.Join(apiKeys, "\n")
 	}
@@ -422,7 +460,11 @@ func Parse(args []string) (*Options, error) {
 	}
 
 	if proxyURL := stringFlag(fs, "upstream-proxy"); proxyURL != "" {
-		o.Proxy = ParseProxyConfig(proxyURL, true)
+		var w string
+		o.Proxy, w = parseProxyConfig(proxyURL, true)
+		if w != "" {
+			o.Warnings = append(o.Warnings, w)
+		}
 	}
 	if boolFlag(fs, "no-upstream-proxy") {
 		o.Proxy.Enabled = false

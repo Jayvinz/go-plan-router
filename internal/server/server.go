@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -76,10 +77,6 @@ type Deps struct {
 
 // New 造一个 server。
 func New(d Deps) *Server {
-	page, err := dashboard.HTML()
-	if err != nil {
-		page = []byte("<h1>dashboard asset missing</h1>")
-	}
 	admin := d.Opts.AdminKeys
 	if len(admin) == 0 {
 		// 兼容老部署：没单设管理口令时面板沿用下游口令。
@@ -93,7 +90,7 @@ func New(d Deps) *Server {
 		opts: d.Opts, store: d.Store, keys: d.Keys, reg: d.Reg, diag: d.Diag,
 		client: d.Client, log: d.Log, catalog: d.Catalog, inst: d.Inst,
 		access: d.Opts.AccessKeys, admin: admin, maxBody: maxBody,
-		dashboard: page, started: time.Now(),
+		dashboard: dashboard.HTML(), started: time.Now(),
 	}
 }
 
@@ -124,8 +121,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 早退路径（404 / 415 / 401）不读请求体，于是连接带着未读数据被关掉。
 	// 在 Windows 上那会发 RST 而不是 FIN，客户端有可能连响应都没收到就报
 	// ECONNRESET —— 表现成"代理没回话"，而 curl 手测却一切正常（谁先到谁赢
-	// 的竞态）。排空再走，成本是一次最多 1MB 的读。
-	defer func() { drainBody(r.Body) }()
+	// 的竞态）。排空再走，成本是一次最多 1MB 的读；但给排空加 5 秒上限，
+	// 免得慢速发送请求体的连接把已写完响应的 handler 一直挂住。
+	defer func() {
+		if r.Body != nil {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(5 * time.Second))
+			drainBody(r.Body)
+			_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+		}
+	}()
 
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
@@ -258,6 +262,35 @@ func (s *Server) identityHeaders() map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+// requireJSONPost 挡住浏览器跨站"简单请求"：
+//
+//   - Content-Type 必须是 application/json。text/plain 的 POST 不触发 CORS
+//     预检，任意网页都能对 127.0.0.1 发出并让代理照常执行（扣费除外还看不
+//     到响应）；要求 JSON 后浏览器会先预检，而本代理不返回 CORS 头。
+//   - 带 Origin 时必须与本次请求的 Host 同源。非浏览器客户端（curl / SDK）
+//     不带 Origin，照常放行；浏览器跨站请求的 Origin 与 Host 不一致，直接
+//     拒绝。
+//
+// 所有 POST 入口（/v1/*、count_tokens、/api/*）共用这一道检查。
+func (s *Server) requireJSONPost(w http.ResponseWriter, r *http.Request) bool {
+	ctype := strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0])
+	if !strings.EqualFold(ctype, "application/json") {
+		s.writeErr(w, 415, "POST requires Content-Type: application/json",
+			"invalid_request_error")
+		return false
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || u.Host == "" ||
+			(u.Scheme != "http" && u.Scheme != "https") ||
+			!strings.EqualFold(u.Host, r.Host) {
+			s.writeErr(w, 403, "cross-origin request rejected", "invalid_request_error")
+			return false
+		}
+	}
+	return true
 }
 
 // gate 过访问鉴权，返回 (caller, 是否放行)。不放行时已经写好 401。

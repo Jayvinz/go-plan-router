@@ -32,16 +32,16 @@ func hitTxt(v float64) string {
 //
 // timing 只在 debug 模式下输出（由 _emit 的级别过滤挡掉）。
 func (s *Server) logDiag(d *cachediag.Result, u usage.Usage, ttft *float64,
-	durMs float64, status int, tim *timing, rid string) {
+	durMs float64, status int, tim *timing, rid string) *cachediag.Result {
 	if tim != nil {
 		s.logTiming(rid, u, ttft, durMs, tim)
 	}
 	if d == nil || s.diag == nil {
-		return
+		return nil
 	}
 	d = s.diag.Record(d, u, ttft, durMs)
 	if d == nil {
-		return
+		return nil
 	}
 	// 分级: 只有"本该命中却没命中"才算故障。首轮和短 prompt 的 miss 是物理
 	// 规律，不是 bug —— 曾经它们也被打成 MISS! 加双重告警，导致真故障被自己的
@@ -92,7 +92,7 @@ func (s *Server) logDiag(d *cachediag.Result, u usage.Usage, ttft *float64,
 
 	// 只有确认是缓存被破坏时才额外打醒目告警。
 	if severity != "alert" {
-		return
+		return d
 	}
 	prevC := "None"
 	if d.PrevCached != nil {
@@ -121,6 +121,20 @@ func (s *Server) logDiag(d *cachediag.Result, u usage.Usage, ttft *float64,
 			s.log.Emit("[CACHE] !!!! 首条即分叉: 整条前缀作废, 这是最坏情况",
 				logx.LevelWarn)
 		}
+	}
+	return d
+}
+
+// finishDiag 记录缓存诊断并输出日志；只有 verdict 真的判成"空闲过期"时
+// 才把 idle_min 写回请求行。重启后正常命中的请求也会算出与上一轮的间隔供
+// 判定使用，但没判 Idle 就不该落库 —— 否则面板和 analyze 会把超过 30 分钟
+// 却仍命中的续轮误报成"上游缓存已过期"。
+func (s *Server) finishDiag(rowid int64, d *cachediag.Result, u usage.Usage,
+	ttft *float64, durMs float64, status int, tim *timing, rid string) {
+	rec := s.logDiag(d, u, ttft, durMs, status, tim, rid)
+	if rec != nil && rec.Idle && rec.IdleMin != nil {
+		v := float64(int(*rec.IdleMin*10+0.5)) / 10
+		s.store.SetIdleMin(rowid, v)
 	}
 }
 

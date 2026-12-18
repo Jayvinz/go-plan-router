@@ -386,3 +386,69 @@ func TestSpeedNotRecordedWhenImplausiblyFast(t *testing.T) {
 		t.Fatalf("端到端速度 = %v, want 约 7.6", rows[0]["speed_e2e_tps"])
 	}
 }
+
+// TestSummaryFailedExcludesInFlight：正在跑的流式请求 (status IS NULL) 在
+// total 里、不在 ok 里，以前 failed=total-ok 会把它算成失败，持续误报。
+func TestSummaryFailedExcludesInFlight(t *testing.T) {
+	s := newStore(t)
+	insert(t, s, BeginArgs{RID: "r1", Model: "m", Protocol: "chat"},
+		FinishArgs{Status: 200})
+	s.Begin(BeginArgs{RID: "r2", Model: "m", Protocol: "chat", Stream: true})
+	sum := s.Summary(24, "")
+	if sum.Total != 2 || sum.OK != 1 || sum.Active != 1 || sum.Failed != 0 {
+		t.Fatalf("汇总口径错误（失败不应包含进行中）: %+v", sum)
+	}
+}
+
+// TestPruneBeforeAndRowsCounter：保留期清理能删掉旧行，rows_all_time 读
+// sqlite_sequence 仍是累计写入数，不再靠每秒全表 COUNT。
+func TestPruneBeforeAndRowsCounter(t *testing.T) {
+	s := newStore(t)
+	insert(t, s, BeginArgs{RID: "r1", Model: "m", Protocol: "chat"},
+		FinishArgs{Status: 200})
+	oldTS := float64(time.Now().Add(-100*24*time.Hour).UnixNano()) / 1e9
+	if _, err := s.w.Exec("INSERT INTO requests (rid,ts,model,in_flight,status) "+
+		"VALUES (?,?,?,0,200)", "r_old", oldTS, "m"); err != nil {
+		t.Fatal(err)
+	}
+	cutoff := float64(time.Now().Add(-90*24*time.Hour).UnixNano()) / 1e9
+	if n := s.PruneBefore(cutoff); n != 1 {
+		t.Fatalf("应删除 1 行超过保留期的记录, 得到 %d", n)
+	}
+	if got := len(s.Requests(10, "", "", "", 0, 0)); got != 1 {
+		t.Fatalf("清理后应剩 1 行, 得到 %d", got)
+	}
+	sum := s.Summary(24, "")
+	if sum.RowsAllTime != 2 {
+		t.Fatalf("rows_all_time 应为累计写入数 2, 得到 %d", sum.RowsAllTime)
+	}
+}
+
+// TestSetIdleMin：只有确认空闲过期后由 finishDiag 写回 idle_min。
+func TestSetIdleMin(t *testing.T) {
+	s := newStore(t)
+	id := s.Begin(BeginArgs{RID: "r1", Model: "m", Protocol: "chat"})
+	s.Finish(id, FinishArgs{Status: 200})
+	s.SetIdleMin(id, 42.5)
+	rows := s.Requests(10, "", "", "", 0, 0)
+	if rows[0]["idle_min"] != 42.5 {
+		t.Fatalf("idle_min 写回失败: %v", rows[0]["idle_min"])
+	}
+}
+
+// TestWriteCSVStreamsSameContent：WriteCSV 直接写 io.Writer 供 HTTP 响应流式
+// 输出，内容必须与 ExportCSV 的旧格式一致。
+func TestWriteCSVStreamsSameContent(t *testing.T) {
+	s := newStore(t)
+	insert(t, s, BeginArgs{RID: "r1", Model: "模型x", Protocol: "messages"},
+		FinishArgs{Status: 200, Usage: usage.Usage{PromptTokens: 10, CachedTokens: 5,
+			OutputTokens: 2}})
+	var buf strings.Builder
+	if err := s.WriteCSV(&buf, 24, ""); err != nil {
+		t.Fatalf("WriteCSV: %v", err)
+	}
+	text := buf.String()
+	if !strings.HasPrefix(text, "\ufeff") || !strings.Contains(text, "模型x") {
+		t.Fatalf("流式 CSV 内容不对: %q", text[:min(len(text), 120)])
+	}
+}

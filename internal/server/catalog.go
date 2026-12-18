@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/Jayvinz/simple-llm-router/internal/config"
@@ -22,10 +21,6 @@ type Catalog struct {
 	endpoint string
 	ttft     time.Duration
 	identity map[string]string // 客户端身份头（含 UA），与转发路径保持一致
-
-	mu        sync.Mutex
-	lastError string
-	lastSync  float64
 }
 
 // NewCatalog 造一个目录同步器。
@@ -50,7 +45,6 @@ func (c *Catalog) Sync(key string) (int, string) {
 		}
 	}
 	if k == "" {
-		c.setError("no key")
 		return 0, "no key"
 	}
 	headers := map[string]string{
@@ -65,46 +59,24 @@ func (c *Catalog) Sync(key string) (int, string) {
 	}
 	resp, err := c.client.Do(context.Background(), "GET", c.endpoint, nil, headers)
 	if err != nil {
-		c.setError(err.Error())
 		fmt.Fprintf(os.Stderr, "[proxy] 模型目录同步失败: %v\n", err)
 		return 0, err.Error()
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, err := c.client.ReadAll(resp.Body, c.ttft)
 	if err != nil {
-		c.setError(err.Error())
 		fmt.Fprintf(os.Stderr, "[proxy] 模型目录读取失败: %v\n", err)
 		return 0, err.Error()
 	}
 	if resp.Status < 200 || resp.Status >= 300 {
-		msg := fmt.Sprintf("HTTP %d", resp.Status)
-		c.setError(msg)
-		return 0, msg
+		return 0, fmt.Sprintf("HTTP %d", resp.Status)
 	}
 	var payload struct {
 		Data []map[string]any `json:"data"`
 	}
 	if err := json.Unmarshal(data, &payload); err != nil {
-		c.setError(err.Error())
 		return 0, err.Error()
 	}
 	n := c.store.UpsertModels(payload.Data)
-	c.mu.Lock()
-	c.lastSync = float64(time.Now().UnixNano()) / 1e9
-	c.lastError = ""
-	c.mu.Unlock()
 	return n, ""
-}
-
-// LastError 返回上一次同步的错误。
-func (c *Catalog) LastError() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.lastError
-}
-
-func (c *Catalog) setError(msg string) {
-	c.mu.Lock()
-	c.lastError = msg
-	c.mu.Unlock()
 }

@@ -48,6 +48,9 @@ type Config struct {
 	Status int
 	// StatusBody 是注入错误时的响应体。
 	StatusBody string
+	// AbortAfterFirstChunk 为 true 时，chat 流式在发出响应头与一个内容块后
+	// 直接断开 TCP 连接（不写 chunked 终止块），模拟上游中途 RST / 断流。
+	AbortAfterFirstChunk bool
 	// FailKeys 按 bearer token 注入"key 淘汰"：前 Times 次回 Status。
 	FailKeys map[string]*KeyFail
 	// RequireKey 非空时校验 Authorization 必须等于它（测访问口令与 key 传递）。
@@ -71,6 +74,8 @@ type Call struct {
 	// Headers 是收到的全部请求头（名字已规范化），用来断言客户端身份。
 	Headers map[string]string
 	Body    map[string]any
+	// RawBody 是上游收到的原始请求体字节（断言逐字节透传用）。
+	RawBody []byte
 }
 
 // Server 是假上游的运行时。
@@ -161,7 +166,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.calls = append(s.calls, Call{Path: path, Model: model, Stream: stream,
 		Auth: auth, Session: sid, AnthropicVersion: anthropicVersion,
-		AnthropicBeta: anthropicBeta, Headers: headers, Body: body})
+		AnthropicBeta: anthropicBeta, Headers: headers, Body: body,
+		RawBody: append([]byte(nil), raw...)})
 	s.mu.Unlock()
 
 	if s.cfg.RequireKey != "" && auth != "Bearer "+s.cfg.RequireKey {
@@ -271,6 +277,10 @@ func (s *Server) chat(w http.ResponseWriter, model string, stream bool, prompt i
 			}},
 			"usage": s.usageBlock(prompt),
 		})
+		return
+	}
+	if s.cfg.AbortAfterFirstChunk {
+		abortAfterFirstChunk(w, id, model)
 		return
 	}
 	flusher := startSSE(w)
@@ -416,6 +426,33 @@ func (s *Server) messages(w http.ResponseWriter, model string, stream bool, prom
 		"usage": u})
 	writeSSE(w, "message_stop", map[string]any{"type": "message_stop"})
 	flusher.Flush()
+}
+
+// abortAfterFirstChunk 直接接管连接，发响应头和一个 chunk 后断开，不写
+// chunked 终止块 —— 客户端读 body 会得到 unexpected EOF，复刻上游中途断流。
+func abortAfterFirstChunk(w http.ResponseWriter, id, model string) {
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		writeErr(w, 500, "hijack unsupported")
+		return
+	}
+	conn, buf, err := hj.Hijack()
+	if err != nil {
+		return
+	}
+	defer func() { _ = conn.Close() }()
+	line := sseLine(map[string]any{
+		"id": id, "object": "chat.completion.chunk", "model": model,
+		"choices": []any{map[string]any{
+			"index": 0, "delta": map[string]any{"content": "partial"},
+		}},
+	})
+	_, _ = buf.WriteString("HTTP/1.1 200 OK\r\n" +
+		"Content-Type: text/event-stream\r\n" +
+		"Cache-Control: no-cache\r\n" +
+		"Transfer-Encoding: chunked\r\n\r\n")
+	_, _ = fmt.Fprintf(buf, "%x\r\n%s\r\n", len(line), line)
+	_ = buf.Flush()
 }
 
 func startSSE(w http.ResponseWriter) http.Flusher {

@@ -192,10 +192,8 @@ func (l *Logger) Emit(line string, lv Level) {
 	}
 }
 
-func (l *Logger) Info(format string, a ...any)   { l.Emit(fmt.Sprintf(format, a...), LevelInfo) }
-func (l *Logger) Debugf(format string, a ...any) { l.Emit(fmt.Sprintf(format, a...), LevelDebug) }
-func (l *Logger) Warn(format string, a ...any)   { l.Emit(fmt.Sprintf(format, a...), LevelWarn) }
-func (l *Logger) Error(format string, a ...any)  { l.Emit(fmt.Sprintf(format, a...), LevelError) }
+func (l *Logger) Warn(format string, a ...any)  { l.Emit(fmt.Sprintf(format, a...), LevelWarn) }
+func (l *Logger) Error(format string, a ...any) { l.Emit(fmt.Sprintf(format, a...), LevelError) }
 
 // Raw 只写控制台，不加时间戳，也不落文件 —— 启动横幅用。
 func (l *Logger) Raw(line string) {

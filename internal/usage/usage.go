@@ -435,7 +435,7 @@ func typeName(v any) string {
 		return "null"
 	case string:
 		return "string"
-	case float64, int, int64:
+	case float64, int, int64, json.Number:
 		return "number"
 	case bool:
 		return "bool"

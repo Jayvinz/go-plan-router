@@ -71,9 +71,10 @@ CREATE TABLE IF NOT EXISTS requests (
   -- 客户端原地压缩: 历史被一条 compact-summary 摘要替换, 但会话 id 没变,
   -- 于是同一命名空间里的前缀被改写。压缩点之前的部分仍然命中。
   compressed     INTEGER DEFAULT 0,
-  -- 与服务端上一轮之间的空闲分钟数。只在"内存里没有可比基线"时回查
-  -- 库内上一条才有值, 平时为 0。上游 prompt cache 有 TTL, 空闲太久
-  -- 过期属于物理规律, 不该和"前缀被破坏"混在一张账上。
+  -- 判成"空闲过期"时与上一轮之间的空闲分钟数；只有缓存诊断的 verdict
+  -- 真的判成 Idle 才写回（重启后正常命中的续轮保持 0），面板/CSV/analyze
+  -- 都以这一列为准。空闲太久导致上游 prompt cache 过期属于物理规律, 不该
+  -- 和"前缀被破坏"混在一张账上。
   idle_min       REAL    DEFAULT 0,
   -- 调用方身份: 启用访问鉴权后按访问口令的哈希归类。
   caller         TEXT    DEFAULT 'default'
@@ -152,8 +153,8 @@ const minGenMsForTPS = 6.0
 const MaxDecodeTPS = 500.0
 
 // SID_WINDOW_DAYS 是"首轮"判定的取数窗口。只认最近这么多天出现过的会话：
-// 标签只对活跃会话有意义，而 requests 表是只增不减的（实测 ~4200 行/天），
-// 全量 DISTINCT 会让启动耗时和内存随时间线性上涨。
+// 标签只对活跃会话有意义，而 requests 表会按保留期清理（默认 90 天，见
+// PROXY_RETENTION_DAYS），全量 DISTINCT 会让启动耗时和内存随时间线性上涨。
 const sidWindowDays = 30
 
 var registerOnce sync.Once
@@ -201,8 +202,12 @@ type Store struct {
 	w    *sql.DB
 	r    *sql.DB
 
-	mu   sync.Mutex // 保护 sids 与需要串行的写事务
-	sids map[string]bool
+	mu sync.Mutex // 保护 sids 与需要串行的写事务
+	// sids 是最近 sidWindowDays 天出现过的会话 id -> 最近出现时间(unix 秒)。
+	// 运行期也要淘汰窗口外的条目，否则长期挂着的进程里这张表会随唯一会话数
+	// 线性增长（启动时只加载了 30 天窗口，运行期以前只进不出）。
+	sids      map[string]float64
+	sidWrites int
 }
 
 // Open 打开（必要时创建）指标库。
@@ -327,7 +332,7 @@ func OpenReadOnly(path string) (*Store, error) {
 	}
 	r.SetMaxOpenConns(2)
 	r.SetMaxIdleConns(2)
-	return &Store{path: path, r: r, sids: map[string]bool{}}, nil
+	return &Store{path: path, r: r, sids: map[string]float64{}}, nil
 }
 
 // AuditRow 是缓存归因需要的最小一行。
@@ -390,11 +395,11 @@ func (s *Store) MarkStale() {
 		"THEN 'interrupted' ELSE error END WHERE in_flight=1")
 }
 
-func (s *Store) loadSeenSIDs() map[string]bool {
-	out := map[string]bool{}
+func (s *Store) loadSeenSIDs() map[string]float64 {
+	out := map[string]float64{}
 	since := float64(time.Now().Unix()) - sidWindowDays*86400
 	rows, err := s.r.Query(
-		"SELECT DISTINCT sid FROM requests WHERE sid<>'' AND ts>=?", since)
+		"SELECT sid, MAX(ts) FROM requests WHERE sid<>'' AND ts>=? GROUP BY sid", since)
 	if err != nil {
 		// 标签是纯展示功能，指标库出问题绝不该让整个代理起不来。
 		fmt.Fprintf(os.Stderr, "[proxy] 载入会话 id 失败, 首轮标签将偏保守: %v\n", err)
@@ -403,8 +408,9 @@ func (s *Store) loadSeenSIDs() map[string]bool {
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var sid string
-		if err := rows.Scan(&sid); err == nil {
-			out[sid] = true
+		var ts sql.NullFloat64
+		if err := rows.Scan(&sid, &ts); err == nil {
+			out[sid] = ts.Float64
 		}
 	}
 	return out
@@ -451,18 +457,30 @@ func (s *Store) Begin(a BeginArgs) int64 {
 	s.mu.Lock()
 	// "首轮"在这里判定，和写入放在同一个临界区：少一次加锁，也免掉"调用方
 	// 必须在 Begin 之前登记 sid"这种一改就容易忘的约定。
-	if first == 0 && a.SID != "" && !s.sids[a.SID] {
-		first = 1
+	now := float64(time.Now().UnixNano()) / 1e9
+	if first == 0 && a.SID != "" {
+		if _, seen := s.sids[a.SID]; !seen {
+			first = 1
+		}
 	}
 	if a.SID != "" {
-		s.sids[a.SID] = true
+		s.sids[a.SID] = now
+		s.sidWrites++
+		if s.sidWrites%1024 == 0 {
+			cutoff := now - sidWindowDays*86400
+			for sid, ts := range s.sids {
+				if ts < cutoff {
+					delete(s.sids, sid)
+				}
+			}
+		}
 	}
 	res, err := s.w.Exec(`INSERT INTO requests
 		(rid,ts,model,stream,protocol,sid,match_len,image_count,audio_count,
 		 video_count,modalities,caller,key_id,agent,first_turn,truncated,
 		 compressed,idle_min)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		a.RID, float64(time.Now().UnixNano())/1e9, a.Model, boolToInt(a.Stream),
+		a.RID, now, a.Model, boolToInt(a.Stream),
 		a.Protocol, a.SID, a.MatchLen, a.ImageCount, a.AudioCount,
 		a.VideoCount, a.Modalities, a.Caller, a.KeyID, a.Agent, first,
 		boolToInt(a.Truncated), boolToInt(a.Compressed), a.IdleMin)
@@ -491,8 +509,6 @@ type FinishArgs struct {
 	Usage      usage.Usage
 	Error      string
 	KeyID      string
-	Stream     *bool
-	SpeedTPS   *float64
 }
 
 // Finish 把结果写回那一行。
@@ -520,17 +536,10 @@ func (s *Store) Finish(rowid int64, a FinishArgs) {
 		sets = append(sets, "key_id=?")
 		vals = append(vals, a.KeyID)
 	}
-	if a.Stream != nil {
-		sets = append(sets, "stream=?")
-		vals = append(vals, boolToInt(*a.Stream))
-	}
 	// 速度统一在存储层兜底计算：
 	//   流式   gen_ms = 首字后到结束的纯生成耗时
 	//   非流式 gen_ms 未提供 -> 用 duration 近似（TTFT 与总时长大致同位）
-	if a.SpeedTPS != nil {
-		sets = append(sets, "speed_tps=?")
-		vals = append(vals, *a.SpeedTPS)
-	} else if a.Usage.OutputTokens > 0 {
+	if a.Usage.OutputTokens > 0 {
 		gen := a.DurationMs
 		if a.GenMs != nil {
 			gen = *a.GenMs
@@ -560,6 +569,30 @@ func (s *Store) SetKey(rowid int64, keyID string) {
 		return
 	}
 	_, _ = s.w.Exec("UPDATE requests SET key_id=? WHERE id=?", keyID, rowid)
+}
+
+// SetIdleMin 把"判成空闲过期"的空闲分钟数写回请求行。
+//
+// 不在 Begin 时写：那时只是知道与上一轮的间隔，还不知道本轮 verdict 是不是
+// 真的 Idle；只有 finishDiag 确认 Idle 才调用这里。
+func (s *Store) SetIdleMin(rowid int64, minutes float64) {
+	if rowid == 0 {
+		return
+	}
+	_, _ = s.w.Exec("UPDATE requests SET idle_min=? WHERE id=?", minutes, rowid)
+}
+
+// PruneBefore 删除 ts < cutoff 的请求明细，返回删除行数。
+//
+// 供后台保留期清理调用（PROXY_RETENTION_DAYS）。请求表会无限增长：默认每
+// 天几千行，一年上百万行，面板每秒的区间聚合和导出都会越来越慢。
+func (s *Store) PruneBefore(cutoff float64) int64 {
+	res, err := s.w.Exec("DELETE FROM requests WHERE ts < ?", cutoff)
+	if err != nil {
+		return 0
+	}
+	n, _ := res.RowsAffected()
+	return n
 }
 
 // ModelItem 是上游 /v1/models 的一项。

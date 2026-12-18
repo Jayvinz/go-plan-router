@@ -35,7 +35,18 @@ tests in `internal/server/server_test.go` assert whole-body equality):
 - `stream_options.include_usage` is injected **only** into chat; the other two
   protocols reject it
 
+When neither rewrite applies, the original request-body bytes are sent
+**verbatim**; when a rewrite is needed, numbers are parsed as `json.Number` so
+integers above 2^53 (e.g. `seed`) survive unchanged instead of going through
+float64.
+
 Responses come back untouched, including SSE `event:` names and framing.
+
+Every POST entry point (the three generation protocols, `count_tokens`,
+`/api/*`) also requires `Content-Type: application/json`, and if `Origin` is
+present it must match the request's `Host` (otherwise `415` / `403`) — this
+stops a random page from spending quota cross-site with a `text/plain` simple
+request.
 
 ### 2.1 Request headers: only three pass through
 

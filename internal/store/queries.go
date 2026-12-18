@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/csv"
 	"fmt"
+	"io"
 	"math"
 	"strconv"
 	"strings"
@@ -191,6 +192,10 @@ func (s *Store) Summary(hours float64, model string) Summary {
 	row := s.r.QueryRow(`SELECT COUNT(*) total,
 		SUM(CASE WHEN status BETWEEN 200 AND 299 THEN 1 ELSE 0 END) ok,
 		SUM(CASE WHEN in_flight=1 THEN 1 ELSE 0 END) active,
+		-- 失败只统计已结束且非 2xx 的行：in_flight 的请求 status 为 NULL，
+		-- 以前 total-ok 会把正在跑的流式请求也算成失败，长流式期间一直误报。
+		SUM(CASE WHEN in_flight=0 AND (status IS NULL OR status NOT BETWEEN 200 AND 299)
+		         THEN 1 ELSE 0 END) failed,
 		SUM(CASE WHEN status BETWEEN 200 AND 299 THEN prompt_tokens ELSE 0 END) prompt,
 		SUM(CASE WHEN status BETWEEN 200 AND 299 THEN cached_tokens ELSE 0 END) cached,
 		SUM(CASE WHEN status BETWEEN 200 AND 299 THEN output_tokens ELSE 0 END) output,
@@ -224,17 +229,24 @@ func (s *Store) Summary(hours float64, model string) Summary {
 		COUNT(CASE WHEN status BETWEEN 200 AND 299 AND list_cost_usd IS NOT NULL THEN 1 END) cost_rows
 		FROM requests `+where, params...)
 
-	var total, ok, active, prompt, cached, output, reasoning, images, streams, costRows int
+	var total, ok, active, failed, prompt, cached, output, reasoning, images, streams, costRows int
 	var ttft, dur, tpsE2E, tpsDec, tpsAvg, cost, listCost, allowance sql.NullFloat64
-	_ = row.Scan(&total, &ok, &active, &prompt, &cached, &output, &reasoning,
+	_ = row.Scan(&total, &ok, &active, &failed, &prompt, &cached, &output, &reasoning,
 		&images, &ttft, &dur, &tpsE2E, &tpsDec, &tpsAvg, &streams, &cost,
 		&listCost, &allowance, &costRows)
 
+	// rows_all_time 读 sqlite_sequence（AUTOINCREMENT 的累计分配值，O(1)），
+	// 不再每秒对 requests 做一次全表 COUNT(*)。含义是"累计写入过的请求数"，
+	// 保留期清理掉旧行后这个累计值仍然单调不减。极老的库若没有
+	// sqlite_sequence 表，退回取主键最大值（同样走 PK 索引，O(1)）。
 	var allTime int
-	_ = s.r.QueryRow("SELECT COUNT(*) FROM requests").Scan(&allTime)
+	if err := s.r.QueryRow("SELECT COALESCE((SELECT seq FROM sqlite_sequence " +
+		"WHERE name='requests'), 0)").Scan(&allTime); err != nil {
+		_ = s.r.QueryRow("SELECT COALESCE(MAX(id), 0) FROM requests").Scan(&allTime)
+	}
 
 	out := Summary{
-		WindowHours: hours, Total: total, OK: ok, Failed: total - ok, Active: active,
+		WindowHours: hours, Total: total, OK: ok, Failed: failed, Active: active,
 		PromptTokens: prompt, CachedTokens: cached, OutputTokens: output,
 		ReasoningTokens: reasoning, ImageCount: images,
 		AvgTTFTms: nullToPtr(ttft), AvgDurationMs: nullToPtr(dur),
@@ -632,8 +644,11 @@ func (s *Store) CountRequests(model, status, keyID string, hours float64) int {
 	return n
 }
 
-// ExportCSV 导出明细（带 BOM，Excel 才能正确识别中文）。
-func (s *Store) ExportCSV(hours float64, keyID string) []byte {
+// WriteCSV 把明细流式写成 CSV（带 BOM，Excel 才能正确识别中文）。
+//
+// 直接写 io.Writer 而不是先把全部行物化成 map 再拼进 bytes.Buffer：
+// 导出"全部"(hours=8760) 时几十万行全读进内存能有几百 MB。
+func (s *Store) WriteCSV(out io.Writer, hours float64, keyID string) error {
 	clause, params := requestFilter("", "", keyID, 0)
 	since := float64(time.Now().UnixNano())/1e9 - hours*3600
 	sqlText := "SELECT " + strings.Join(requestCols, ",") + " FROM requests WHERE ts >= ?"
@@ -644,17 +659,21 @@ func (s *Store) ExportCSV(hours float64, keyID string) []byte {
 	sqlText += " ORDER BY id DESC"
 	rows, err := s.r.Query(sqlText, params...)
 	if err != nil {
-		return []byte("\ufeff")
+		return err
 	}
 	defer func() { _ = rows.Close() }()
 
-	var buf bytes.Buffer
-	buf.WriteString("\ufeff")
-	w := csv.NewWriter(&buf)
-	_ = w.Write([]string{"时间", "模型", "流式", "协议", "Agent", "首轮", "回退",
-		"压缩", "空闲min", "状态", "Key", "首字ms", "持续ms", "生成ms", "解码t/s",
-		"端到端t/s", "输入", "缓存命中", "命中率", "输出", "推理", "实扣USD",
-		"牌价USD", "额度USD", "计费来源", "图片", "模态", "会话", "匹配", "错误"})
+	if _, err := out.Write([]byte("\ufeff")); err != nil {
+		return err
+	}
+	w := csv.NewWriter(out)
+	if err := w.Write([]string{"时间", "模型", "流式", "协议", "Agent", "首轮",
+		"回退", "压缩", "空闲min", "状态", "Key", "首字ms", "持续ms", "生成ms",
+		"解码t/s", "端到端t/s", "输入", "缓存命中", "命中率", "输出", "推理",
+		"实扣USD", "牌价USD", "额度USD", "计费来源", "图片", "模态", "会话",
+		"匹配", "错误"}); err != nil {
+		return err
+	}
 	for rows.Next() {
 		d, ok := scanRequestRow(rows)
 		if !ok {
@@ -672,7 +691,7 @@ func (s *Store) ExportCSV(hours float64, keyID string) []byte {
 			e2e = round(float64(outTokens)/(dur/1000.0), 2)
 		}
 		ts := asFloat(d["ts"])
-		_ = w.Write([]string{
+		if err := w.Write([]string{
 			time.Unix(0, int64(ts*1e9)).Format("2006-01-02 15:04:05"),
 			str(d["model"]), yesNo(asInt(d["stream"]) == 1), str(d["protocol"]),
 			str(d["agent"]), flag(d["first_turn"]), flag(d["truncated"]),
@@ -687,9 +706,21 @@ func (s *Store) ExportCSV(hours float64, keyID string) []byte {
 			cell(nullable(d["allowance_usd"])), str(d["billing_source"]),
 			strconv.Itoa(asInt(d["image_count"])), str(d["modalities"]),
 			str(d["sid"]), strconv.Itoa(asInt(d["match_len"])), str(d["error"]),
-		})
+		}); err != nil {
+			return err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
 	}
 	w.Flush()
+	return w.Error()
+}
+
+// ExportCSV 是 WriteCSV 的内存版（测试与小数据量调用方用）。
+func (s *Store) ExportCSV(hours float64, keyID string) []byte {
+	var buf bytes.Buffer
+	_ = s.WriteCSV(&buf, hours, keyID)
 	return buf.Bytes()
 }
 

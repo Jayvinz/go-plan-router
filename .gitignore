@@ -43,3 +43,7 @@ desktop.ini
 
 # ---- 历史遗留: 旧版本在项目里生成的启动器 ----
 .runtime/
+
+# ---- 旧 Python 版本留下的字节码缓存 ----
+__pycache__/
+*.pyc

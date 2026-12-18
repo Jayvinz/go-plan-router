@@ -15,7 +15,7 @@ func clearEnv(t *testing.T) {
 		"PORT", "HOST", "PROXY_DIR", "PROXY_NAME", "PROXY_INSTANCE_NAME",
 		"METRICS_DB", "PROXY_SESSION_MODE", "PROXY_LOG", "PROXY_LOG_MODE",
 		"PROXY_LOG_MAX_MB", "PROXY_LOG_BACKUPS", "PROXY_ACCESS_KEYS",
-		"PROXY_ADMIN_KEYS", "PROXY_MAX_REQUEST_MB",
+		"PROXY_ADMIN_KEYS", "PROXY_MAX_REQUEST_MB", "PROXY_RETENTION_DAYS",
 		"PROXY_AUTO_PORT", "PROXY_AUTO_PORT_SPAN",
 		"UPSTREAM_API_KEY", "UPSTREAM_API_KEYS", "OPENCODE_API_KEY",
 		"OPENCODE_API_KEYS", "UPSTREAM_KEY_MODE", "OPENCODE_KEY_MODE",
@@ -335,6 +335,49 @@ func TestProxyConfigParsing(t *testing.T) {
 	}
 	if o.Proxy.Label() == "未配置" {
 		t.Fatal("禁用时横幅仍应显示地址")
+	}
+
+	// 裸 host:port 没写 scheme 时按 http 补全，不能静默变成"未配置"
+	for _, raw := range []string{"127.0.0.1:7890", "localhost:7890"} {
+		t.Setenv("UPSTREAM_PROXY", raw)
+		t.Setenv("UPSTREAM_PROXY_ENABLED", "1")
+		o = parseOK(t, "--dir", t.TempDir())
+		if !o.Proxy.Enabled || o.Proxy.Port != 7890 {
+			t.Fatalf("%q 应被识别为 http 代理: %+v", raw, o.Proxy)
+		}
+		wantHost := "127.0.0.1"
+		if raw == "localhost:7890" {
+			wantHost = "localhost"
+		}
+		if o.Proxy.Host != wantHost || o.Proxy.Scheme != "http" {
+			t.Fatalf("%q 解析结果不对: %+v", raw, o.Proxy)
+		}
+		if len(o.Warnings) != 0 {
+			t.Fatalf("合法的裸地址不该告警: %v", o.Warnings)
+		}
+	}
+	// 真解析不出来时必须告警，而不是静默当未配置
+	t.Setenv("UPSTREAM_PROXY", "http://%zz")
+	o = parseOK(t, "--dir", t.TempDir())
+	if len(o.Warnings) == 0 {
+		t.Fatal("无法解析的 UPSTREAM_PROXY 应留下告警")
+	}
+}
+
+func TestRetentionDaysParsing(t *testing.T) {
+	clearEnv(t)
+	o := parseOK(t, "--dir", t.TempDir())
+	if o.RetentionDays != 90 {
+		t.Fatalf("默认保留天数 = %d, want 90", o.RetentionDays)
+	}
+	t.Setenv("PROXY_RETENTION_DAYS", "0")
+	o = parseOK(t, "--dir", t.TempDir())
+	if o.RetentionDays != 0 {
+		t.Fatalf("0 应表示关闭清理: %d", o.RetentionDays)
+	}
+	o = parseOK(t, "--dir", t.TempDir(), "--retention-days", "-5")
+	if o.RetentionDays != 0 {
+		t.Fatalf("负值应钳到 0: %d", o.RetentionDays)
 	}
 }
 

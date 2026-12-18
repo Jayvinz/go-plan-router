@@ -346,6 +346,30 @@ func TestIsCompactMsg(t *testing.T) {
 	}
 }
 
+// TestSigCacheDigestsLongStrings：65KB~256KB 的字符串 content 以前原样进
+// 缓存键，20,000 条最坏能撑到几个 GB；必须和列表内容一样先哈希成摘要。
+func TestSigCacheDigestsLongStrings(t *testing.T) {
+	r := NewRegistry(ModePrefix, 64, true, nil)
+	big := strings.Repeat("长", 40000) // 约 120KB UTF-8：>64KB 且 <256KB
+	sig := r.BuildSig([]any{map[string]any{"role": "user", "content": big}})
+	if len(sig) != 1 || sig[0] == "" {
+		t.Fatalf("签名异常: %v", sig)
+	}
+	r.sigMu.RLock()
+	defer r.sigMu.RUnlock()
+	if len(r.sigCache) != 1 {
+		t.Fatalf("应有 1 条缓存键, 得到 %d", len(r.sigCache))
+	}
+	for k := range r.sigCache {
+		if len(k) > 1024 {
+			t.Fatalf("长字符串被原样放进缓存键（长度 %d）", len(k))
+		}
+		if !strings.Contains(k, "sha:") {
+			t.Fatalf("长字符串内容应被摘要: %.80s", k)
+		}
+	}
+}
+
 func TestAgentTypeAndLineage(t *testing.T) {
 	h := headers("X-Agent-Type", "  SUB-AGENT  ", "X-Conversation-ID", "abcdefghijk")
 	if got := AgentType(h); got != "sub-agent" {

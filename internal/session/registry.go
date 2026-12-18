@@ -130,7 +130,7 @@ func (r *Registry) Mode() Mode { return r.mode }
 
 // strip 关闭归一化时置空实现（配合 --no-strip）。
 func (r *Registry) sigOf(m map[string]any) string {
-	c, hasContent := m["content"]
+	c := m["content"]
 	size := 0
 	if s, ok := c.(string); ok {
 		size = len(s)
@@ -145,9 +145,12 @@ func (r *Registry) sigOf(m map[string]any) string {
 		contentKey = s
 	} else {
 		contentKey = jsonCompact(orNil(c))
-		if len(contentKey) > (64 << 10) {
-			contentKey = "sha:" + SHA(contentKey, 32)
-		}
+	}
+	// 超过 64KB 的内容统一换成摘要进缓存键，字符串和列表一样处理：
+	// 长代码片段 / 长 system prompt / 工具输出在 65KB~256KB 之间时如果原样
+	// 进键，20,000 条缓存最坏能占几个 GB；诊断器还另有一份 Registry。
+	if len(contentKey) > (64 << 10) {
+		contentKey = "sha:" + SHA(contentKey, 32)
 	}
 	var tcKey string
 	if tc := m["tool_calls"]; tc != nil {
@@ -190,7 +193,6 @@ func (r *Registry) sigOf(m map[string]any) string {
 			delete(r.sigCache, k)
 		}
 	}
-	_ = hasContent
 	return v
 }
 

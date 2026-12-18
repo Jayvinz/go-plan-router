@@ -110,6 +110,13 @@ func run(args []string) int {
 	}
 	defer st.Close()
 	st.MarkStale()
+	// 请求明细按保留期清理（默认 90 天，PROXY_RETENTION_DAYS=0 关闭）。
+	// 常驻进程不清理的话 requests 表会无限增长，面板聚合与导出越来越慢。
+	stopRetention := make(chan struct{})
+	defer close(stopRetention)
+	if opts.RetentionDays > 0 {
+		go runRetention(st, log, time.Duration(opts.RetentionDays)*24*time.Hour, stopRetention)
+	}
 
 	keys, warn := keypool.Build(opts.KeysRaw, opts.SingleKey, opts.KeyMode)
 	if warn != "" {
@@ -275,6 +282,29 @@ func run(args []string) int {
 	return 0
 }
 
+// runRetention 定时清理超过保留期的请求明细。启动时先跑一次，之后每 6 小时
+// 检查一遍；保留期 <= 0 时调用方不会启动这个 goroutine。
+func runRetention(st *store.Store, log *logx.Logger, keep time.Duration, stop <-chan struct{}) {
+	prune := func() {
+		cutoff := float64(time.Now().Add(-keep).UnixNano()) / 1e9
+		if n := st.PruneBefore(cutoff); n > 0 {
+			log.Raw(fmt.Sprintf("[proxy] 已清理 %d 条超过 %d 天的请求明细",
+				n, int(keep.Hours()/24)))
+		}
+	}
+	prune()
+	ticker := time.NewTicker(6 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			prune()
+		case <-stop:
+			return
+		}
+	}
+}
+
 // listen 绑定端口。--auto-port 时向上顺延找一个空闲端口。
 //
 // 端口被占用时的报错必须带占用者信息: 直接 bind 失败给出的是
@@ -421,6 +451,12 @@ func printBanner(log *logx.Logger, opts *config.Options, keys *keypool.Pool,
 		fmt.Sprintf("[proxy] 请求上限 单请求体 %dMB · 未授权健康检查只回 ok",
 			opts.MaxBodyBytes/(1<<20)),
 	)
+	if opts.RetentionDays > 0 {
+		lines = append(lines, fmt.Sprintf("[proxy] 保留     请求明细 %d 天 (PROXY_RETENTION_DAYS=0 可关闭)",
+			opts.RetentionDays))
+	} else {
+		lines = append(lines, "[proxy] 保留     请求明细不清理 (PROXY_RETENTION_DAYS=0)")
+	}
 	if opts.BreakerThreshold <= 0 {
 		lines = append(lines, "[proxy] 熔断     已关闭")
 	} else {

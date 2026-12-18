@@ -1,13 +1,16 @@
 package main
 
 import (
+	"encoding/binary"
 	"flag"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"unicode/utf16"
 
 	"github.com/Jayvinz/simple-llm-router/internal/config"
 	"github.com/Jayvinz/simple-llm-router/internal/instance"
@@ -40,12 +43,11 @@ func autostartMain(args []string) int {
 		d = config.PrescanDir(nil)
 	}
 	config.LoadDotEnv(d)
-	if *name == "" {
-		*name = filepath.Base(d)
-	}
-	if env := strings.TrimSpace(os.Getenv("PORT")); env != "" && !isFlagSet(fs, "port") {
-		fmt.Sscanf(env, "%d", port)
-	}
+	// 未显式传参时跟着 .env / 环境变量走：之前 HOST 固定写死 127.0.0.1，
+	// .env 里声明 HOST=0.0.0.0 + 口令的部署注册自启后被悄悄绑回回环；
+	// 实例名同理，要认 PROXY_NAME。
+	applyAutostartEnv(fs, port, host)
+	*name = autostartName(*name, d)
 	// 绑到非回环地址又没有访问口令 = 把额度送给整个网段。这条不商量。
 	if !isLoopback(*host) && strings.TrimSpace(os.Getenv("PROXY_ACCESS_KEYS")) == "" {
 		fmt.Fprintf(os.Stderr, "[autostart] 拒绝安装: 监听地址是 %s 但没有配置 PROXY_ACCESS_KEYS\n", *host)
@@ -85,7 +87,7 @@ func autostartMain(args []string) int {
 			fmt.Fprintf(os.Stderr, "[autostart] 目录创建失败: %v\n", err)
 			return 1
 		}
-		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		if err := os.WriteFile(path, autostartFileBytes(runtime.GOOS, body), 0o644); err != nil {
 			fmt.Fprintf(os.Stderr, "[autostart] 写入失败: %v\n", err)
 			return 1
 		}
@@ -125,6 +127,55 @@ func autostartMain(args []string) int {
 	}
 	fmt.Fprintf(os.Stderr, "[autostart] 未知动作: %s (应为 install/status/uninstall)\n", action)
 	return 2
+}
+
+// applyAutostartEnv 在未显式传 --port / --host 时，从环境（.env 已被
+// LoadDotEnv 读进环境）取 PORT / HOST，与程序主配置保持一致。
+func applyAutostartEnv(fs *flag.FlagSet, port *int, host *string) {
+	if !isFlagSet(fs, "port") {
+		if env := strings.TrimSpace(os.Getenv("PORT")); env != "" {
+			if v, err := strconv.Atoi(env); err == nil {
+				*port = v
+			}
+		}
+	}
+	if !isFlagSet(fs, "host") {
+		if env := strings.TrimSpace(os.Getenv("HOST")); env != "" {
+			*host = env
+		}
+	}
+}
+
+// autostartName 决定实例名：显式 --name > PROXY_NAME/PROXY_INSTANCE_NAME > 目录名。
+func autostartName(flagVal, dir string) string {
+	if v := strings.TrimSpace(flagVal); v != "" {
+		return v
+	}
+	for _, k := range []string{"PROXY_NAME", "PROXY_INSTANCE_NAME"} {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return filepath.Base(dir)
+}
+
+// autostartFileBytes 把启动器内容编码成目标平台需要的形式。
+//
+// Windows Script Host 读取 .vbs 时按系统 ANSI 代码页或 UTF-16 BOM 解码，
+// 直接写 UTF-8 会让含中文目录 / 实例名的脚本乱码甚至语法错误；带 BOM 的
+// UTF-16LE 是 WSH 原生支持的 Unicode 编码。其他平台（systemd / launchd）
+// 本来就是 UTF-8。
+func autostartFileBytes(goos, content string) []byte {
+	if goos != "windows" {
+		return []byte(content)
+	}
+	units := utf16.Encode([]rune(content))
+	buf := make([]byte, 2+len(units)*2)
+	buf[0], buf[1] = 0xFF, 0xFE // UTF-16LE BOM
+	for i, u := range units {
+		binary.LittleEndian.PutUint16(buf[2+i*2:], u)
+	}
+	return buf
 }
 
 func isFlagSet(fs *flag.FlagSet, name string) bool {
@@ -198,12 +249,22 @@ func autostartContent(goos, label, exe, dir string, args []string) string {
 	case "windows":
 		// .vbs 而不是 .cmd: cmd 窗口会闪一下并且关掉就停服；vbs 用 Run(...,0)
 		// 隐藏启动，且不依赖用户登录后手动点。
+		//
+		// 这里不能用 Go 的 %q：它会把反斜杠写成 \\，而 VBScript 不认反斜杠
+		// 转义，路径就会带着双反斜杠（Windows 上多数情况能容忍，但遇到网络
+		// 路径 / 引号参数就是坏路径）。VBScript 字符串里只把双引号写成 ""。
+		parts := make([]string, 0, len(args)+1)
+		parts = append(parts, windowsArg(exe))
+		for _, a := range args {
+			parts = append(parts, windowsArg(a))
+		}
+		winCmd := strings.Join(parts, " ")
 		return fmt.Sprintf(`' simple-llm-router 开机自启 (由 autostart install 生成)
 ' 实例: %s
 Set sh = CreateObject("WScript.Shell")
-sh.CurrentDirectory = %q
-sh.Run "%s", 0, False
-`, label, dir, strings.ReplaceAll(cmdline, `"`, `""`))
+sh.CurrentDirectory = %s
+sh.Run %s, 0, False
+`, label, vbsQuote(dir), vbsQuote(winCmd))
 	case "darwin":
 		var sb strings.Builder
 		sb.WriteString(`<?xml version="1.0" encoding="UTF-8"?>
@@ -242,6 +303,16 @@ RestartSec=3
 WantedBy=default.target
 `, label, dir, cmdline)
 	}
+}
+
+// windowsArg 给 Windows 命令行参数加引号；引号本身按 Windows 规则转义。
+func windowsArg(s string) string {
+	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+}
+
+// vbsQuote 把任意字符串变成 VBScript 字符串字面量（双引号写成 ""）。
+func vbsQuote(s string) string {
+	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 }
 
 func xmlEscape(s string) string {

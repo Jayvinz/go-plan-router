@@ -1,11 +1,14 @@
 package server
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Jayvinz/simple-llm-router/internal/config"
 )
 
 // floatQuery 读一个浮点查询参数，坏了就用默认值。
@@ -69,15 +72,18 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 		return
 
 	case "/health":
-		// 存活探针要能秒回且不带鉴权，所以匿名只回 ok；配置开口令后，
-		// 路径 / PID / 连接池这些内部信息只给带管理口令的请求看。
+		// 存活探针要能秒回且不带鉴权，所以匿名只回 ok + app 标识；
+		// 配置开口令后，路径 / PID / 连接池这些内部信息只给带管理口令的请求看。
+		// app 字段是端口探查认"自己人"的公共标识（不敏感，开鉴权后也要有）：
+		// 以前靠 pool 字段识别，配了口令的实例反而认不出来。
 		if !s.healthAuthorized(r) {
-			s.writeJSON(w, 200, map[string]any{"ok": true})
+			s.writeJSON(w, 200, map[string]any{"ok": true, "app": config.AppName})
 			return
 		}
 		// 只回本进程的真实状态，不打上游 —— 探针要能秒回。
 		s.writeJSON(w, 200, map[string]any{
 			"ok":       true,
+			"app":      config.AppName,
 			"sessions": s.reg.Size(),
 			"pool":     s.client.Stats(s.opts.Endpoints.Chat),
 			"db":       s.store.Path(),
@@ -149,11 +155,17 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 		return
 
 	case "/api/export.csv":
-		data := s.store.ExportCSV(floatQuery(r, "hours", 24), r.URL.Query().Get("key"))
+		// 直接流式写响应体，不把整张表读进内存再拼接（hours=8760 时可能是
+		// 几十万行）。面板那边用 afetch 取 blob 下载，能自动带管理口令。
 		name := time.Now().Format("opencode-20060102-150405.csv")
-		s.writeRaw(w, 200, data, "text/csv; charset=utf-8", map[string]string{
-			"Content-Disposition": fmt.Sprintf("attachment; filename=%q", name),
-		})
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name))
+		w.WriteHeader(200)
+		if err := s.store.WriteCSV(w, floatQuery(r, "hours", 24),
+			r.URL.Query().Get("key")); err != nil {
+			s.log.Warn("[API ] export.csv 写出失败: %v", err)
+		}
 		return
 	}
 
@@ -217,49 +229,61 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	breaker := s.client.BreakerFor(s.opts.Endpoints.Models)
-	allowed, _ := breaker.Allow()
-	var key string
-	if allowed {
-		key = s.pickKey("").Key
+	// 先选 key 再拿熔断探测名额。反过来（先 Allow 再 pickKey）时，如果池里
+	// 没有可用 key，代码会跳过上游请求直接回本地缓存，探测名额永远不释放，
+	// 熔断器卡死在 half_open+probing，之后所有请求都 503 直到重启。
+	key := ""
+	if e := s.pickKey("").Entry; e != nil {
+		key = e.Key
 	}
 	if key != "" {
-		headers := map[string]string{
-			"Authorization":   "Bearer " + key,
-			"Accept":          "application/json",
-			"Accept-Encoding": "identity",
-		}
-		for name, value := range s.identityHeaders() {
-			headers[name] = value
-		}
-		resp, err := s.client.Do(r.Context(), "GET", s.opts.Endpoints.Models, nil, headers)
-		if err == nil {
-			data, readErr := s.client.ReadAll(resp.Body, s.opts.TimeoutTTFT)
-			_ = resp.Body.Close()
-			if readErr == nil && resp.Status >= 200 && resp.Status < 300 {
-				var payload struct {
-					Data []map[string]any `json:"data"`
-				}
-				if jsonUnmarshal(data, &payload) == nil {
-					s.store.UpsertModels(payload.Data)
-					breaker.RecordSuccess()
-					s.writeRaw(w, 200, data, "application/json; charset=utf-8", nil)
-					return
-				}
+		if allowed, _ := breaker.Allow(); allowed {
+			headers := map[string]string{
+				"Authorization":   "Bearer " + key,
+				"Accept":          "application/json",
+				"Accept-Encoding": "identity",
 			}
-			// 口径和 POST 路径一致：5xx 说明这台上游现在不行，计入熔断；
-			// 4xx（含 key 无效/限流）说明它活着、能回话，反而要重置连续失败，
-			// 否则一个 4xx 夹在几次抖动之间就会误开。
-			if resp.Status == 502 || resp.Status == 503 || resp.Status == 504 {
+			for name, value := range s.identityHeaders() {
+				headers[name] = value
+			}
+			resp, err := s.client.Do(r.Context(), "GET", s.opts.Endpoints.Models, nil, headers)
+			if err == nil {
+				data, readErr := s.client.ReadAll(resp.Body, s.opts.TimeoutTTFT)
+				_ = resp.Body.Close()
+				if readErr != nil {
+					// 读 body 失败不能落进下面的"2xx 即成功"分支。
+					if callerCanceled(r, readErr) {
+						breaker.ReleaseProbe()
+					} else {
+						breaker.RecordFailure()
+					}
+				} else if resp.Status >= 200 && resp.Status < 300 {
+					var payload struct {
+						Data []map[string]any `json:"data"`
+					}
+					if json.Unmarshal(data, &payload) == nil {
+						s.store.UpsertModels(payload.Data)
+						breaker.RecordSuccess()
+						s.writeRaw(w, 200, data, "application/json; charset=utf-8", nil)
+						return
+					}
+					// 2xx 但 body 不是预期 JSON：上游活着，只是目录读不了。
+					breaker.RecordSuccess()
+				} else if resp.Status == 502 || resp.Status == 503 || resp.Status == 504 {
+					// 口径和 POST 路径一致：5xx 说明这台上游现在不行，计入熔断；
+					// 4xx（含 key 无效/限流）说明它活着、能回话，反而要重置连续失败，
+					// 否则一个 4xx 夹在几次抖动之间就会误开。
+					breaker.RecordFailure()
+				} else {
+					breaker.RecordSuccess()
+				}
+			} else if !callerCanceled(r, err) {
+				// 连不上 / 超时 -> 上游确实不健康。
+				// 下游自己取消的那一次不算，不能让它给熔断器记失败。
 				breaker.RecordFailure()
 			} else {
-				breaker.RecordSuccess()
+				breaker.ReleaseProbe()
 			}
-		} else if !callerCanceled(r, err) {
-			// 连不上 / 超时 / 返回的不是 JSON -> 上游确实不健康。
-			// 下游自己取消的那一次不算，不能让它给熔断器记失败。
-			breaker.RecordFailure()
-		} else {
-			breaker.ReleaseProbe()
 		}
 	}
 	cached := s.store.Models()
@@ -275,6 +299,12 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 		if _, ok := s.gateAdmin(w, r); !ok {
 			return
 		}
+	}
+	// 所有 POST 入口统一防跨站简单请求（Content-Type 必须 JSON，Origin 必须
+	// 同源）。/api/sync-models 以前只看 gateAdmin，第三方页面可以用 text/plain
+	// 不发预检就触发上游同步；/v1/* 与 count_tokens 更是能直接盗刷额度。
+	if !s.requireJSONPost(w, r) {
+		return
 	}
 
 	switch path {
@@ -302,16 +332,8 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 
 // handleSetKey 处理面板上的启用/停用。
 func (s *Server) handleSetKey(w http.ResponseWriter, r *http.Request) {
-	// 只接受 application/json：这是一个改状态的口子。浏览器里对被访问的
-	// 127.0.0.1 发 application/json 会先发 CORS 预检，而本代理不返回 CORS 头，
-	// 预检必失败 —— 等于挡住第三方页面顺手把它关掉。text/plain 的"简单请求"
-	// 过不了这道检查。
-	ctype := strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0])
-	if !strings.EqualFold(ctype, "application/json") {
-		s.writeErr(w, 415, "POST /api/keys requires Content-Type: application/json",
-			"invalid_request_error")
-		return
-	}
+	// Content-Type / Origin 的跨站防护已由 handlePost 的 requireJSONPost 统一
+	// 处理（这是一个改状态的口子，不能接受 text/plain 之类的简单请求）。
 	_, body, ok := readJSONBodyChecked(w, r)
 	if !ok {
 		return

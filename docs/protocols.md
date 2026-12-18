@@ -30,7 +30,14 @@
 - `session` / `session_id` 字段会被当作会话覆盖消费掉并剥离（本代理的扩展）
 - `stream_options.include_usage` **只**往 chat 注入；另两条协议塞进去会被上游拒
 
+没有这两处改写时，原始请求体字节**原样送出**；需要改写时也按 `json.Number`
+保留数字字面量，`>2^53` 的大整数（如 `seed`）不会经 float64 失真。
+
 响应侧一律原样回传，包括 SSE 的 `event:` 名与分帧。
+
+所有 POST 入口（三套生成协议、`count_tokens`、`/api/*`）还要求
+`Content-Type: application/json`，且若带 `Origin` 必须与请求 `Host` 同源
+（否则 `415` / `403`）——防止任意网页用 `text/plain` 简单请求跨站消耗额度。
 
 ### 2.1 请求头：只透传三个
 

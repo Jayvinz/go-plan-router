@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Jayvinz/simple-llm-router/internal/config"
 )
 
 // Free 判断端口能不能绑。能绑返回空串，不能绑返回一句原因。
@@ -86,7 +88,10 @@ func ProbeSelf(host string, port int) map[string]any {
 	if ok, _ := body["ok"].(bool); !ok {
 		return nil
 	}
-	if _, has := body["pool"]; !has {
+	// app 字段是开鉴权后匿名 /health 也保留的公共标识；老版本实例没有它，
+	// 继续用 pool 字段兜底识别。
+	app, _ := body["app"].(string)
+	if _, hasPool := body["pool"]; app != config.AppName && !hasPool {
 		return nil
 	}
 	return body

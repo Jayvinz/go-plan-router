@@ -153,6 +153,23 @@ func TestReportStateMachine(t *testing.T) {
 	}
 }
 
+func TestDisabledKeyNotRevivedByReport(t *testing.T) {
+	p, _ := Build("a=oc_sk_aaaa1111", "", "serial")
+	e := p.ByKid(Kid("oc_sk_aaaa1111"))
+	if _, err := p.SetState(e.Kid, "disable"); err != nil {
+		t.Fatal(err)
+	}
+	if st := p.Report(e, 200, ""); st != StateDisabled || e.State != StateDisabled {
+		t.Fatalf("停用的 key 不该被在飞请求的成功回报复活: st=%q state=%q", st, e.State)
+	}
+	if st := p.Report(e, 401, "bad key"); st != StateDisabled || e.State != StateDisabled {
+		t.Fatalf("停用的 key 失败回报也不该改状态: st=%q state=%q", st, e.State)
+	}
+	if p.Pick("", nil) != nil {
+		t.Fatal("停用的 key 不该再被选中")
+	}
+}
+
 func TestBackoffGrowsAndCaps(t *testing.T) {
 	if Backoff(20, 600, 1) != 20 {
 		t.Fatal("第一次冷却应等于基数")

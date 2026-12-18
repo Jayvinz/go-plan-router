@@ -84,9 +84,9 @@ Three things make that work:
    is copied through. Merging the client's `Accept-Encoding: gzip` would silently
    undo `identity` (deltas arrive in blocks instead of as they are written);
    merging its `Authorization` would put the access password on the wire to the
-   upstream. The incoming request is read for three things only: `Authorization`
-   for the gate, `Content-Type` and `Content-Length` to validate and read the
-   body.
+   upstream. The incoming request is read for four things only: `Authorization`
+   for the gate, `Content-Type` and `Origin` for the cross-site guard,
+   `Content-Length` to validate and read the body.
 
 The remaining headers are fixed rather than forwarded — `Accept` states SSE
 explicitly so the upstream does not answer with a buffered JSON body that has to
@@ -331,8 +331,10 @@ text carries a single `来源` (source) line.
 A fourth badge, **`闲 45m` (idle)**, marks a turn that came back after a long
 pause — content and key unchanged, the upstream simply dropped the blocks. Three
 things must hold: the gap is **at least 30 minutes**, not a single message in the
-prefix changed, and the hit count collapsed by more than 90%. The gap comes from
-one of two places:
+prefix changed, and the hit count collapsed by more than 90%. `idle_min` is only
+written to the request row when that verdict actually holds; a normal cache hit
+after a restart is no longer labelled "expired" on the dashboard, in the CSV or
+by `analyze-cache`. The gap comes from one of two places:
 
 - **the in-memory baseline is alive** (no restart): `_last_meta` remembers when
   the previous turn was compared, so it is a plain subtraction;
@@ -494,7 +496,7 @@ Which surfaces are protected:
 | `/v1/models` | yes — otherwise the cached model list leaks |
 | `/api/*` (dashboard data) | yes — admin key `PROXY_ADMIN_KEYS` only (falls back to downstream key if unset) |
 | `/` (dashboard page) | no — static HTML, and the browser needs to load it before it can prompt for a password |
-| `/health` | no — anonymous probes get only `{"ok":true}`; paths/PID/pool details require the admin key |
+| `/health` | no — anonymous probes get only `{"ok":true,"app":"simple-llm-router"}`; paths/PID/pool details require the admin key (`app` is the public identifier used to recognise another instance during port conflicts) |
 
 The three generation endpoints (`chat/completions`, `responses`, `messages`)
 each forward only to their **own** protocol upstream; the proxy never translates
@@ -511,7 +513,17 @@ Other public-hardening defaults:
 
 - **Request body limit** `PROXY_MAX_REQUEST_MB` (default 64, `--max-request-mb`);
   larger bodies get `413 request body too large`. Configure the same limit at
-  the reverse proxy as well.
+  the reverse proxy as well. Body reads also carry a 120 s deadline so a slow
+  upload cannot pin a connection indefinitely.
+- **Cross-site simple-request guard**: every POST entry point (`/v1/*`,
+  `count_tokens`, `/api/*`) requires `Content-Type: application/json` (otherwise
+  `415`) and rejects requests whose `Origin` does not match the request Host
+  (`403`). A random web page can no longer spend quota or trigger an upstream
+  sync with a `text/plain` no-cors POST; curl / SDK clients that send no
+  `Origin` are unaffected.
+- **Auth before parsing**: with an access password configured, `/v1/*` and
+  `count_tokens` return 401 before reading the body, parsing JSON or computing
+  session signatures — unauthenticated requests cause no memory/CPU/database work.
 - **Error sanitisation**: 502/503/504 responses only carry a short reason
   (`upstream request failed`, `upstream ttft timeout`, ...); upstream hostnames,
   internal addresses and low-level errors stay in logs and the database.
@@ -536,7 +548,10 @@ so in four lines:
 
 `simple-llm-router autostart install --host 0.0.0.0` goes further and **refuses to
 install** unless `PROXY_ACCESS_KEYS` is in `.env` — it will not leave behind a
-service that only becomes exposed at the next logon.
+service that only becomes exposed at the next logon. When `--host` / `--name` /
+`--port` are not passed explicitly, the installer inherits `HOST` / `PROXY_NAME`
+/ `PORT` from `.env` just like a manual start; on Windows the `.vbs` is written
+as UTF-16LE with BOM so non-ASCII directories or instance names do not garble.
 
 > The firewall is a separate layer. On Windows the first listen on a new port
 > raises an "allow network access" prompt; declining it leaves the port
@@ -1038,6 +1053,10 @@ UPSTREAM_PROXY=http://user:pass@host:port     # with credentials
 UPSTREAM_PROXY_ENABLED=0                      # temporarily off, URL kept
 ```
 
+A bare `127.0.0.1:7890` / `localhost:7890` gets `http://` prepended
+automatically; values that still cannot be parsed now produce a startup warning
+instead of silently counting as "not configured".
+
 - HTTP proxies use the standard library's `set_tunnel()`: `CONNECT` first, with
   `Host` and TLS SNI still pointing at the real target, so virtual-host routing
   stays correct.
@@ -1243,6 +1262,7 @@ simple-llm-router version
   --access-key KEY      enable downstream access control (repeatable)
   --admin-key KEY       dashboard /api/* admin key, keep it separate (repeatable)
   --max-request-mb N    max request body size in MB (default 64)
+  --retention-days N    request-row retention in days (default 90; 0 = keep forever)
   --public              force access control off, overriding PROXY_ACCESS_KEYS
   --log-mode MODE       prod | debug             (default prod)
   --log-max-mb N        per-file log size limit in MB (default 8, 0 = unlimited)
@@ -1261,6 +1281,7 @@ Go's `flag` package accepts both `-port` and `--port`.
 | `PROXY_ACCESS_KEYS` | downstream `/v1/*` access passwords, comma or newline separated |
 | `PROXY_ADMIN_KEYS` | dashboard `/api/*` admin passwords (falls back to access keys if unset) |
 | `PROXY_MAX_REQUEST_MB` | max request body size in MB, default 64, range 1..1024 |
+| `PROXY_RETENTION_DAYS` | request-row retention in days, default 90, `0` = keep forever |
 | `PORT`, `HOST` | listen port and bind address |
 | `PROXY_DIR`, `PROXY_NAME` | instance directory and name (same as `--dir` / `--name`) |
 | `PROXY_AUTO_PORT`, `PROXY_AUTO_PORT_SPAN` | same as `--auto-port` / `--auto-port-span` |

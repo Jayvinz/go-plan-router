@@ -78,6 +78,30 @@ func TestProbeSelfRecognizesOwnHealth(t *testing.T) {
 	}
 }
 
+// TestProbeSelfRecognizesAppFieldWithoutPool：配了口令的实例匿名 /health
+// 只回 ok+app（不带 pool），端口冲突时也要能认出是自己人。
+func TestProbeSelfRecognizesAppFieldWithoutPool(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true,"app":"simple-llm-router"}`))
+	}))
+	defer srv.Close()
+	host, port := hostPort(t, srv.URL)
+	if ProbeSelf(host, port) == nil {
+		t.Fatal("带 app 标识的匿名 /health 应被认成本程序实例")
+	}
+	for _, body := range []string{`{"ok":true}`, `{"ok":true,"app":"other"}`} {
+		srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(body))
+		}))
+		h2, p2 := hostPort(t, srv2.URL)
+		got := ProbeSelf(h2, p2)
+		srv2.Close()
+		if got != nil {
+			t.Fatalf("body=%s 不该被认成本程序实例: %+v", body, got)
+		}
+	}
+}
+
 func TestProbeSelfRejectsForeignService(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"hello":"world"}`))

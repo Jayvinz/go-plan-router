@@ -28,6 +28,22 @@ type acquireResult struct {
 	Entry  *keypool.Entry
 }
 
+// bodyReadTimeout 是读取请求体的上限。http.Server 只设了 ReadHeaderTimeout
+// （不能设全局 ReadTimeout/WriteTimeout：上传大图片与长流式响应都是正常业务），
+// 不设这个的话，未认证或已认证的慢速连接只要一点点发 body 就能长期占住
+// goroutine 与内存。正常上传 64MB 即使只有 1MB/s 也只需要 64 秒。
+const bodyReadTimeout = 120 * time.Second
+
+func armBodyReadDeadline(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyReadTimeout))
+}
+
+func clearBodyReadDeadline(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+}
+
+// readJSONBody 读取并解析请求体。数字用 json.Number 保留原始文本，避免大整数
+// 经 float64 失真；需要原样转发时由调用方直接使用 raw 字节，不重新序列化。
 func readJSONBody(r *http.Request) ([]byte, map[string]any, error) {
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -37,7 +53,16 @@ func readJSONBody(r *http.Request) ([]byte, map[string]any, error) {
 		raw = []byte("{}")
 	}
 	var body map[string]any
-	if err := json.Unmarshal(raw, &body); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&body); err != nil {
+		return raw, nil, err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			err = errors.New("unexpected trailing JSON value")
+		}
 		return raw, nil, err
 	}
 	if body == nil {
@@ -46,8 +71,24 @@ func readJSONBody(r *http.Request) ([]byte, map[string]any, error) {
 	return raw, body, nil
 }
 
+// marshalJSONNoEscape 序列化改写后的请求体。默认的 json.Marshal 会把 < > &
+// 转成 \u003c 等转义，改写过的请求体没必要再动这些字节。
+func marshalJSONNoEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
 // readJSONBodyChecked 在解析失败时已经把 400 写好，返回 ok=false。
+// 读体前后加/清读取截止时间：未认证的请求已经在调用它之前被 gate 拦掉，
+// 这里挡的是"认证通过但慢慢发 body"的连接。
 func readJSONBodyChecked(w http.ResponseWriter, r *http.Request) ([]byte, map[string]any, bool) {
+	armBodyReadDeadline(w)
+	defer clearBodyReadDeadline(w)
 	raw, body, err := readJSONBody(r)
 	if err != nil {
 		writeBadJSON(w, err)
@@ -85,14 +126,12 @@ func (s *Server) pickKey(sid string) acquireResult {
 	return acquireResult{Key: e.Key, Kid: e.Kid, Entry: e}
 }
 
-// acquire 过访问鉴权 + 选一个上游 key。ok=false 表示响应已经写好。
+// pickUpstreamKey 在鉴权通过后选一个上游 key。ok=false 表示响应已经写好。
 //
-// 池空时返回 503 而不是 401 —— 这是服务端没配置，不是客户端的问题。
-func (s *Server) acquire(w http.ResponseWriter, r *http.Request, sid string) (acquireResult, bool) {
-	caller, allowed := s.gate(w, r)
-	if !allowed {
-		return acquireResult{}, false
-	}
+// 访问鉴权必须由调用方在读请求体、解析、算会话指纹之前完成：否则未认证的
+// 请求也能让代理分配内存、算哈希甚至往库里写会话摘要，访问口令挡不住资源
+// 消耗。池空时返回 503 而不是 401 —— 这是服务端没配置，不是客户端的问题。
+func (s *Server) pickUpstreamKey(w http.ResponseWriter, caller, sid string) (acquireResult, bool) {
 	// 对外只说"没可用上游 key"，具体的 key 标签/冷却时间只进日志与面板，
 	// 不把池内状态暴露给下游调用方。
 	if s.keys == nil || s.keys.Len() == 0 {
@@ -114,18 +153,31 @@ func (s *Server) acquire(w http.ResponseWriter, r *http.Request, sid string) (ac
 // 的 /messages/count_tokens，与 messages 同一个上游、同一套 key。记进 requests
 // 表会让面板多出一堆 prompt=0 的行，把速度和命中率的统计口径搅乱。
 func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
-	_, body, ok := readJSONBodyChecked(w, r)
+	// 先过访问鉴权再读 body / 算会话指纹：未认证的请求不该消耗解析与写库。
+	caller, ok := s.gate(w, r)
 	if !ok {
 		return
 	}
-	delete(body, "session_id")
-	delete(body, "session")
+	raw, body, ok := readJSONBodyChecked(w, r)
+	if !ok {
+		return
+	}
+	// 只有真的剥离了客户端扩展字段才需要重新编码；否则原样转发 raw。
+	modified := false
+	if _, has := body["session_id"]; has {
+		delete(body, "session_id")
+		modified = true
+	}
+	if _, has := body["session"]; has {
+		delete(body, "session")
+		modified = true
+	}
 	view := session.MessagesView(body)
 	sig := s.reg.BuildSig(view)
 	model, _ := body["model"].(string)
 	sid, _ := s.reg.Resolve(sig, model, session.Affinity(r.Header))
 
-	acq, ok := s.acquire(w, r, sid)
+	acq, ok := s.pickUpstreamKey(w, caller, sid)
 	if !ok {
 		return
 	}
@@ -140,10 +192,15 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 			"upstream_unavailable")
 		return
 	}
-	payload, err := json.Marshal(body)
-	if err != nil {
-		s.writeErr(w, 400, "invalid json: "+err.Error(), "invalid_request_error")
-		return
+	payload := raw
+	if modified {
+		var mErr error
+		payload, mErr = marshalJSONNoEscape(body)
+		if mErr != nil {
+			breaker.ReleaseProbe()
+			s.writeErr(w, 400, "invalid json: "+mErr.Error(), "invalid_request_error")
+			return
+		}
 	}
 	// count_tokens 是 Messages 协议族的一员, 同样需要 anthropic-version。
 	headers := s.upstreamHeaders(r, usage.ProtoMessages, acq.Key, sid, false)
@@ -259,6 +316,12 @@ type timing struct {
 // 模态统计、记账、重试全部共用。
 func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto string) {
 	tStart := time.Now()
+	// 访问鉴权必须在读 body / 解析 / 算会话指纹之前：否则开了口令后，未认证
+	// 的请求仍能让代理分配内存、算哈希，甚至往库里写 conv_prefix。
+	caller, ok := s.gate(w, r)
+	if !ok {
+		return
+	}
 	raw, body, ok := readJSONBodyChecked(w, r)
 	if !ok {
 		return
@@ -272,8 +335,16 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 		override, _ = body["session"].(string)
 	}
 	// 两个字段都删掉再转发：留着只会让上游困惑，而它们是客户端本地约定。
-	delete(body, "session_id")
-	delete(body, "session")
+	// 只有确实存在时才重新序列化，其余请求原样转发 raw 字节。
+	modified := false
+	if _, has := body["session_id"]; has {
+		delete(body, "session_id")
+		modified = true
+	}
+	if _, has := body["session"]; has {
+		delete(body, "session")
+		modified = true
+	}
 
 	stream, _ := body["stream"].(bool)
 	model, _ := body["model"].(string)
@@ -301,10 +372,10 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 		sid, mlen = s.reg.Resolve(sig, model, session.Affinity(r.Header))
 	}
 
-	// 凭据: 先过访问鉴权，再决定用哪个上游 key。必须放在会话 id 之后 ——
-	// 负载均衡模式按会话做粘性映射，挑 key 需要 sid。每个请求独立选，不放
-	// 全局状态，否则并发时 A 的 key 会被 B 用掉。
-	acq, ok := s.acquire(w, r, sid)
+	// 凭据: 访问鉴权已经在读体之前通过，这里只按会话 id 选上游 key。必须放
+	// 在会话 id 之后 —— 负载均衡模式按会话做粘性映射，挑 key 需要 sid。每个
+	// 请求独立选，不放全局状态，否则并发时 A 的 key 会被 B 用掉。
+	acq, ok := s.pickUpstreamKey(w, caller, sid)
 	if !ok {
 		return
 	}
@@ -322,11 +393,33 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 	// 字段；responses 的用量默认就在终止事件里，塞进去会被上游以"未知参数"拒绝。
 	if stream && proto == usage.ProtoChat {
 		so, _ := body["stream_options"].(map[string]any)
-		if so == nil {
-			so = map[string]any{}
+		already := false
+		if so != nil {
+			if v, ok := so["include_usage"].(bool); ok && v {
+				already = true
+			}
 		}
-		so["include_usage"] = true
-		body["stream_options"] = so
+		if !already {
+			if so == nil {
+				so = map[string]any{}
+			}
+			so["include_usage"] = true
+			body["stream_options"] = so
+			modified = true
+		}
+	}
+
+	// 没有改写就逐字节转发原始请求体；改写时也用 UseNumber 解析过的 map，
+	// 大整数（>2^53）不会经过 float64 失真。
+	payload := raw
+	if modified {
+		var mErr error
+		payload, mErr = marshalJSONNoEscape(body)
+		if mErr != nil {
+			s.writeErr(w, 500, "internal error: body marshal failed: "+mErr.Error(),
+				"server_error")
+			return
+		}
 	}
 
 	rid := newRID()
@@ -337,18 +430,17 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 	// 三个都在这里算，而不是等请求结束再 UPDATE 补: 一次 INSERT 写完；更要紧
 	// 的是 compacting/team 这类请求要跑 20~30 秒，若等 finish 才打标签，面板在
 	// 这半分钟里恰好看不到"这条为什么贵"。
+	// idle_min 不在这里写：此时还不知道本轮是否真的判成"空闲过期"，只有
+	// verdict 落定后（finishDiag）确认 Idle 才写回，避免重启后正常命中的
+	// 请求被面板/analyze 误标成"缓存已过期"。
 	truncated := diag != nil && diag.Truncated
 	compressed := diag != nil && diag.Compressed
-	idleMin := 0.0
-	if diag != nil && diag.IdleMin != nil {
-		idleMin = float64(int(*diag.IdleMin*10+0.5)) / 10
-	}
 	rowid := s.store.Begin(store.BeginArgs{
 		RID: rid, Model: model, Stream: stream, Protocol: proto, SID: sid,
 		MatchLen: mlen, ImageCount: mod.Count, AudioCount: mod.AudioCount,
 		VideoCount: mod.VideoCount, Modalities: mod.Labels, Caller: acq.Caller,
 		KeyID: acq.Kid, Agent: session.AgentType(r.Header),
-		Truncated: truncated, Compressed: compressed, IdleMin: idleMin,
+		Truncated: truncated, Compressed: compressed,
 	})
 	t0 := time.Now()
 	prepMs := float64(t0.Sub(tStart).Microseconds()) / 1000.0
@@ -363,13 +455,6 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 			line += " " + hint
 		}
 		s.log.Emit(line, logx.LevelDebug)
-	}
-
-	payload, err := json.Marshal(body)
-	if err != nil {
-		s.writeErr(w, 500, "internal error: body marshal failed: "+err.Error(),
-			"server_error")
-		return
 	}
 
 	endpoint := s.endpointFor(proto)
@@ -429,11 +514,10 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 			break
 		}
 		if resp.Status >= 200 && resp.Status < 300 {
-			// 成功的这一下同时充当"待验证"的转正依据
-			if acq.Entry != nil && s.keys != nil {
-				s.keys.Report(acq.Entry, resp.Status, "")
-			}
-			breaker.RecordSuccess()
+			// 拿到 2xx 响应头不立刻记成功：流式响应可能中途 RST / 流内超时，
+			// 非流式也可能读 body 失败。等响应完整结束后由各分支统一
+			// noteSuccess() 记账；否则连续流内超时会被下一次的 2xx 响应头
+			// 清零 fails，熔断阈值 >1 永远打不开。
 			break
 		}
 
@@ -561,9 +645,10 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 		// （拿到完整结果才算"首字"），gen_ms 同样取总耗时 -> 速度 = 输出/总耗时，
 		// 这是非流式唯一可解释的吞吐（端到端），会略低于流式纯解码速度。
 		ttft, gen := el, el
+		s.noteSuccess(breaker, acq, resp.Status)
 		s.store.Finish(rowid, store.FinishArgs{Status: resp.Status,
 			DurationMs: el, TTFTms: &ttft, GenMs: &gen, Usage: u, KeyID: acq.Kid})
-		s.logDiag(diag, u, &ttft, el, resp.Status, tim, rid)
+		s.finishDiag(rowid, diag, u, &ttft, el, resp.Status, tim, rid)
 		s.writeRaw(w, resp.Status, data, ctype, nil)
 		return
 	}
@@ -676,14 +761,18 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 			endMs := msSince(t0)
 			gen := genMs()
 			u := usage.ScanUsage(tail, proto)
+			s.noteSuccess(breaker, acq, resp.Status)
 			s.store.Finish(rowid, store.FinishArgs{Status: resp.Status,
 				DurationMs: endMs, TTFTms: ttft, GenMs: &gen, Usage: u, KeyID: acq.Kid})
 			tim.genMs = &gen
-			s.logDiag(diag, u, ttft, endMs, resp.Status, tim, rid)
+			s.finishDiag(rowid, diag, u, ttft, endMs, resp.Status, tim, rid)
 			s.log.Emit(fmt.Sprintf("[DONE] %s 终止帧已送达, 客户端提前关流按成功记 (in=%d out=%d)",
 				rid, u.PromptTokens, u.OutputTokens), logx.LevelDebug)
 			return
 		}
+		// 下游中途断开时这次探测没有拿到上游结论，把半开探测名额还回去，
+		// 否则熔断器会卡在半开（probing 永远为 true）。
+		breaker.ReleaseProbe()
 		// Windows 上客户端中途关连接抛的是 connection abort（WinError 10053），
 		// 不显式归到 499 就会被记成上游的 200 —— 把"用户取消"算成"成功"，
 		// 污染成功率、token 与费用统计。
@@ -699,18 +788,19 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 		s.store.Finish(rowid, store.FinishArgs{Status: 504,
 			DurationMs: msSince(t0), TTFTms: ttft,
 			Error: "upstream stream idle timeout", KeyID: acq.Kid})
+		// 头已经发出去了，补一条 SSE error 帧让客户端知道是超时而不是正常结束；
+		// handler 返回后 net/http 会补上终止块并关闭这条流。
+		writeStreamError(w, flusher, "upstream stream idle timeout")
 		return
 	case streamErr != nil:
-		s.store.Finish(rowid, store.FinishArgs{Status: resp.Status,
+		// 响应头到了（2xx）但流在中途被上游 RST / 读失败：这不是成功，按
+		// 502 记账并计入熔断，否则连续流内失败会被统计成成功、熔断也打不开。
+		breaker.RecordFailure()
+		s.store.Finish(rowid, store.FinishArgs{Status: 502,
 			DurationMs: msSince(t0), TTFTms: ttft,
 			Error: "stream aborted: " + streamErr.Error(), KeyID: acq.Kid})
 		// 头已经发出去了，只能在流里补一个错误帧让客户端知道原因。
-		payload, _ := json.Marshal(map[string]any{"error": map[string]any{
-			"message": "proxy stream aborted"}})
-		_, _ = w.Write(append(append([]byte("data: "), payload...), []byte("\n\n")...))
-		if flusher != nil {
-			flusher.Flush()
-		}
+		writeStreamError(w, flusher, "proxy stream aborted")
 		return
 	}
 
@@ -720,10 +810,31 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 	// 让 0.4ms 在数据里就长得像 0.4ms。
 	gen := genMs()
 	u := usage.ScanUsage(tail, proto)
+	s.noteSuccess(breaker, acq, resp.Status)
 	s.store.Finish(rowid, store.FinishArgs{Status: resp.Status,
 		DurationMs: endMs, TTFTms: ttft, GenMs: &gen, Usage: u, KeyID: acq.Kid})
 	tim.genMs = &gen
-	s.logDiag(diag, u, ttft, endMs, resp.Status, tim, rid)
+	s.finishDiag(rowid, diag, u, ttft, endMs, resp.Status, tim, rid)
+}
+
+// noteSuccess 在响应完整结束后才记成功：key 的"待验证"转正与熔断器
+// RecordSuccess 都推迟到这一刻。响应头到达就记成功会让中途失败的上游在
+// 下一次请求里被当成健康节点。
+func (s *Server) noteSuccess(breaker *upstream.Breaker, acq acquireResult, status int) {
+	if acq.Entry != nil && s.keys != nil {
+		s.keys.Report(acq.Entry, status, "")
+	}
+	breaker.RecordSuccess()
+}
+
+// writeStreamError 在已经发出 200 的 SSE 流里补一个错误帧并刷新。
+func writeStreamError(w http.ResponseWriter, flusher http.Flusher, msg string) {
+	payload, _ := json.Marshal(map[string]any{"error": map[string]any{
+		"type": "upstream_error", "message": msg}})
+	_, _ = w.Write(append(append([]byte("data: "), payload...), []byte("\n\n")...))
+	if flusher != nil {
+		flusher.Flush()
+	}
 }
 
 func (s *Server) endpointFor(proto string) string {
@@ -830,8 +941,6 @@ func indexByte(b []byte, c byte) int {
 	}
 	return -1
 }
-
-func jsonUnmarshal(data []byte, v any) error { return json.Unmarshal(data, v) }
 
 // sseScanner 在任意分块的字节流上按行识别 SSE 控制帧（终止帧 / [DONE]）。
 // 行可能被拆到两块里，所以未完成的行留在 buf 里等下一块。

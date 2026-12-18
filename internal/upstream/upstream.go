@@ -155,17 +155,23 @@ func (m *Metrics) NoteTimeout(kind string) {
 // 失败；但用户可能把 messages 指到另一台机器，一台坏不该连累另一台。
 // 只把"上游整体不可用"的信号算作失败。401/402/403/429 是 key 或请求本身的
 // 问题，交给 key 池淘汰 —— 一个号被限流不代表整台上游挂了。
+// breakerProbeTTL 是半开探测名额的兜底有效期。正常情况下每个 Allow 都会
+// 由 RecordSuccess / RecordFailure / ReleaseProbe 结清；万一将来新增了提前
+// 返回路径忘了结清，过期后也能重新放行探测，而不是永久卡死在半开。
+const breakerProbeTTL = 5 * time.Minute
+
 type Breaker struct {
 	disabled  bool
 	threshold int
 	openFor   time.Duration
 
-	mu        sync.Mutex
-	fails     int
-	state     string // closed | open | half_open
-	openUntil time.Time
-	probing   bool
-	Opened    int64
+	mu         sync.Mutex
+	fails      int
+	state      string // closed | open | half_open
+	openUntil  time.Time
+	probing    bool
+	probeUntil time.Time
+	Opened     int64
 }
 
 // NewBreaker 造一个熔断器。threshold <= 0 表示显式关闭。
@@ -199,11 +205,12 @@ func (b *Breaker) Allow() (bool, time.Duration) {
 		// 冷却到期 -> 半开，只放一个探测请求出去。
 		b.state = "half_open"
 		b.probing = true
+		b.probeUntil = now.Add(breakerProbeTTL)
 		return true, 0
 	}
 	// half_open：探测还在飞时，其余请求继续快速失败，免得上游刚恢复就被并发
-	// 打满、又被判一次 open。
-	if b.probing {
+	// 打满、又被判一次 open。探测名额超过兜底有效期未结清就回收重发。
+	if b.probing && now.Before(b.probeUntil) {
 		left := b.openUntil.Sub(now)
 		if left < 0 {
 			left = 0
@@ -211,6 +218,7 @@ func (b *Breaker) Allow() (bool, time.Duration) {
 		return false, left
 	}
 	b.probing = true
+	b.probeUntil = now.Add(breakerProbeTTL)
 	return true, 0
 }
 
@@ -221,6 +229,7 @@ func (b *Breaker) RecordSuccess() {
 	b.state = "closed"
 	b.openUntil = time.Time{}
 	b.probing = false
+	b.probeUntil = time.Time{}
 	b.mu.Unlock()
 }
 
@@ -232,6 +241,7 @@ func (b *Breaker) RecordFailure() {
 	b.mu.Lock()
 	b.fails++
 	b.probing = false
+	b.probeUntil = time.Time{}
 	if b.state == "half_open" || b.fails >= b.threshold {
 		b.state = "open"
 		b.openUntil = time.Now().Add(b.openFor)
@@ -250,6 +260,7 @@ func (b *Breaker) ReleaseProbe() {
 	b.mu.Lock()
 	if b.state == "half_open" && b.probing {
 		b.probing = false
+		b.probeUntil = time.Time{}
 	}
 	b.mu.Unlock()
 }

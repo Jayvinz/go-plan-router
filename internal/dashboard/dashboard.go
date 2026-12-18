@@ -10,5 +10,5 @@ import _ "embed"
 //go:embed index.html
 var indexHTML []byte
 
-// HTML 返回面板页内容。
-func HTML() ([]byte, error) { return indexHTML, nil }
+// HTML 返回面板页内容。资源用 go:embed 编进二进制，永不缺失。
+func HTML() []byte { return indexHTML }

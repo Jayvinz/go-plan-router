@@ -471,6 +471,14 @@ func (p *Pool) Report(e *Entry, status int, errText string) string {
 	defer p.mu.Unlock()
 	now := time.Now()
 	secs := float64(now.UnixNano()) / 1e9
+	// 手动停用是用户的明确意图，不能被在飞请求的回报撤销：正在跑的请求
+	// 结束时无论是成功还是 401/429，都不能把 disabled 改成 active/invalid。
+	if e.State == StateDisabled {
+		if status >= 200 && status < 300 {
+			e.LastUsed = secs
+		}
+		return StateDisabled
+	}
 	e.LastStatus = status
 	if status >= 200 && status < 300 {
 		changed := e.State != StateActive || e.Fails != 0
