@@ -29,7 +29,7 @@ func clearEnv(t *testing.T) {
 		"UPSTREAM_TIMEOUT_TTFT", "UPSTREAM_TIMEOUT_IDLE",
 		"UPSTREAM_POOL_IDLE_SECONDS", "UPSTREAM_POOL_MAX_IDLE",
 		"UPSTREAM_TCP_KEEPALIVE", "UPSTREAM_BREAKER_THRESHOLD",
-		"UPSTREAM_BREAKER_OPEN_SECONDS", "PROXY_NO_DOTENV",
+		"UPSTREAM_BREAKER_OPEN_SECONDS", "UPSTREAM_HTTP2", "PROXY_NO_DOTENV",
 		"PROXY_CLIENT_IDENTITY", "PROXY_CLIENT_UA", "PROXY_CLIENT_HEADERS",
 	}
 	for _, n := range names {
@@ -304,6 +304,24 @@ func TestAdminKeysAndMaxBodyParsing(t *testing.T) {
 	o = parseOK(t, "--dir", t.TempDir())
 	if len(o.AdminKeys) != 0 {
 		t.Fatalf("未设管理口令应为空: %v", o.AdminKeys)
+	}
+}
+
+// TestHTTP2Option 守住 HTTP/2 开关的默认值（关）与两种开启方式。
+func TestHTTP2Option(t *testing.T) {
+	clearEnv(t)
+	o := parseOK(t, "--dir", t.TempDir())
+	if o.HTTP2 {
+		t.Fatal("未配置时 HTTP/2 必须默认关闭, 保持 HTTP/1.1 连接池")
+	}
+	t.Setenv("UPSTREAM_HTTP2", "1")
+	o = parseOK(t, "--dir", t.TempDir())
+	if !o.HTTP2 {
+		t.Fatal("UPSTREAM_HTTP2=1 应开启 HTTP/2")
+	}
+	o = parseOK(t, "--dir", t.TempDir(), "--http2=false")
+	if o.HTTP2 {
+		t.Fatal("--http2=false 应覆盖环境变量")
 	}
 }
 

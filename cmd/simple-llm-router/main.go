@@ -199,6 +199,7 @@ func run(args []string) int {
 		BreakerThreshold: opts.BreakerThreshold,
 		BreakerOpen:      opts.BreakerOpen,
 		RetryConn:        opts.ConnRetries,
+		HTTP2:            opts.HTTP2,
 	})
 	defer client.Close()
 
@@ -445,9 +446,10 @@ func printBanner(log *logx.Logger, opts *config.Options, keys *keypool.Pool,
 		fmt.Sprintf("[proxy] 超时     建连 %gs / 首字 %gs / 流内 %gs",
 			opts.TimeoutConnect.Seconds(), opts.TimeoutTTFT.Seconds(),
 			opts.TimeoutIdle.Seconds()),
-		fmt.Sprintf("[proxy] 连接     池空闲 %gs · TCP keepalive %s · 建连重试 %s",
+		fmt.Sprintf("[proxy] 连接     池空闲 %gs · TCP keepalive %s · 建连重试 %s · HTTP/2 %s",
 			opts.PoolIdle.Seconds(), yesno(opts.TCPKeepAlive, "开", "关"),
-			yesno(opts.ConnRetries > 0, fmt.Sprintf("%d 次", opts.ConnRetries), "关")),
+			yesno(opts.ConnRetries > 0, fmt.Sprintf("%d 次", opts.ConnRetries), "关"),
+			yesno(opts.HTTP2, "开 (多路复用)", "关 (HTTP/1.1 连接池)")),
 		fmt.Sprintf("[proxy] 请求上限 单请求体 %dMB · 未授权健康检查只回 ok",
 			opts.MaxBodyBytes/(1<<20)),
 	)
@@ -532,6 +534,7 @@ func usage() {
   --access-key <口令> 启用下游访问鉴权，可重复
   --admin-key <口令>  面板 /api/* 管理口令，可重复 (公网请与下游口令分开)
   --max-request-mb <MB> 单个请求体上限 (默认 64)
+  --http2             上游连接协商 HTTP/2 多路复用 (默认关; 并发共享一条 TLS 连接)
   --db <路径>         指标库路径 (默认 <dir>/metrics.db)
   --log-file <路径>   日志落盘路径 (默认只输出到控制台)
   --client-identity <名字>  上游看到的客户端身份 (默认 opencode)

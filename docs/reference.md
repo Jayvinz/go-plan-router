@@ -1008,7 +1008,7 @@ UPSTREAM_PROXY_ENABLED=0                      # 临时关掉，地址保留
 [proxy] 上游     https://api.example.com/v1/chat/completions
 [proxy] 上游代理 http://127.0.0.1:7890
 [proxy] 超时     建连 15s / 首字 65s / 流内 35s
-[proxy] 连接     池空闲 90s · TCP keepalive 开 · 建连重试 2 次
+[proxy] 连接     池空闲 90s · TCP keepalive 开 · 建连重试 2 次 · HTTP/2 关 (HTTP/1.1 连接池)
 [proxy] 熔断     5 次连续失败 -> 快速失败 15s
 ```
 
@@ -1076,6 +1076,42 @@ UPSTREAM_PROXY_ENABLED=0                      # 临时关掉，地址保留
   - 熔断器按**请求**记失败：一次请求重试用尽只记 1 次熔断失败，而池指标
     `failures` 也是 1 次；但 `requests` 会多出重试次数。排查时不要拿
     `breaker.fails` 和 `requests` 直接对比。
+
+### HTTP/2（默认关闭）
+
+默认只走 HTTP/1.1：每条连接同一时刻只跑一个请求，靠连接池承接并发。
+`UPSTREAM_HTTP2=1` 或 `--http2` 打开后，网关与上游（或其 CDN 边缘）用
+ALPN 协商出 `h2`，同一上游的并发请求**共享一条 TLS 连接**（多路复用；
+并发流超过上游 `MAX_CONCURRENT_STREAMS` 上限时，Transport 会自动再开新连接）。
+
+- **中间隔着代理层照样生效。** Clash 7890 的 `HTTP CONNECT`（以及
+  SOCKS5 隧道）只搬 TCP 字节，不终止 TLS；TLS 握手、ALPN 与 h2 帧都是
+  网关 ↔ 上游端到端协商的，代理不解开也不参与。已由单元测试
+  （`TestHTTP2ThroughHTTPConnectProxy`）与真实链路探针共同验证。
+- **HTTP/3（QUIC）用不上。** 它走 UDP，穿不过 `CONNECT` 隧道；Go 标准库
+  也不支持 h3。上游响应里的 `alt-svc: h3` 不跟随。
+- **弱网代价：队头阻塞集中。** h2 默认把同一 host 的并发流放在一条 TCP
+  连接上，这条链路（含代理节点到上游）一旦丢包/抖动，共享它的所有流会
+  一起被拖住；HTTP/1.1 每条请求独立连接，慢请求互不影响。机场节点质量差
+  时，多路复用未必比连接池快 —— 这正是做成开关、默认关闭的原因。
+- **连接被掐断后自动重建。** 代理切换节点、隧道空闲回收会打断当前 h2
+  连接；下一个请求由 Transport 重新建连（`TestHTTP2ReconnectsAfterConnectionLost`
+  覆盖）。注意已发出请求字节、又在等响应的那一个流不会重试（与 HTTP/1.1
+  一致，避免重复生成/计费）；h2 内部只对可重放请求做流级重试。
+- **超时与看门狗语义不变。** `ResponseHeaderTimeout`（TTFT）由 Transport
+  透传给内置 h2 实现，超时仍归 `ttft`、阶段 `response`；流内 idle 看门狗
+  作用在每个 h2 流上；下游取消仍记 `stage=canceled`、不计失败与超时
+  （`TestHTTP2ResponseHeaderTimeoutEnforced` / `TestHTTP2StreamIdleTimeoutEnforced` /
+  `TestHTTP2DownstreamCancelNotCounted`）。
+- **池指标口径。** `created` / `reused` 按"请求是否首个使用某条 h2 连接"
+  计：一个连接建立的瞬间只有 1 个请求记 `created`，之后跑在它上面的所有
+  流都记 `reused`，所以 `reuse_rate` 会明显升高，这是预期的。
+- **建连阶段重试仍生效。** 还没协商出可用 h2 连接就失败（代理 CONNECT
+  握手 / TLS 失败）依旧按 `UPSTREAM_CONN_RETRIES` 换新连接重试
+  （`TestHTTP2RetriesConnStageFailure`）。
+
+> 建议的上线顺序：先在一台机器上打开开关对比（并发数、TTFB 分位、失败率、
+> 代理节点抖动时的表现），确认收益再考虑默认开启。
 
 ### 上游熔断
 
@@ -1168,6 +1204,7 @@ simple-llm-router version
   --breaker-threshold N 连续失败多少次后熔断上游 (默认 5; 0 = 关闭)
   --breaker-open SEC    熔断后快速失败持续秒数 (默认 15)
   --conn-retries N      建连阶段失败（请求未发出）时的重试次数 (默认 2; 0 = 不重试)
+  --http2               上游连接启用 HTTP/2 多路复用 (默认关; 并发共享一条 TLS 连接)
   --access-key KEY      启用下游访问鉴权, 客户端需带该口令 (可重复)
   --admin-key KEY       面板 /api/* 管理口令, 建议与下游口令分开 (可重复)
   --max-request-mb N    单个请求体上限 MB (默认 64)
@@ -1212,6 +1249,7 @@ Go 的 `flag` 包同时接受 `-port` 和 `--port`，两种写法都对。
 | `UPSTREAM_TCP_KEEPALIVE` | `0` 关闭 TCP keepalive，默认开 |
 | `UPSTREAM_BREAKER_THRESHOLD`、`UPSTREAM_BREAKER_OPEN_SECONDS` | 熔断阈值与冷却秒数，阈值 `0` = 关闭 |
 | `UPSTREAM_CONN_RETRIES` | 建连阶段失败（请求未发出）的重试次数，默认 2，`0` = 不重试 |
+| `UPSTREAM_HTTP2` | 上游连接启用 HTTP/2 多路复用，默认关（只走 HTTP/1.1）；`1` 开启，等价 `--http2` |
 | `UPSTREAM_URL` | 上一版的完整 chat 地址别名，仍兼容；有 `UPSTREAM_BASE_URL` 时忽略 |
 | `OPENCODE_UPSTREAM`、`OPENCODE_UPSTREAM_MODELS` 等 `OPENCODE_*` | 老名，仍兼容；与通用名冲突时通用名优先 |
 

@@ -405,6 +405,18 @@ failing after a connection was obtained are never retried.
 `/api/summary`'s `pool` object and `/health` expose reuse rate, failure rate,
 per-stage timeout counts and breaker state.
 
+**HTTP/2 multiplexing (opt-in, off by default).** The default is the HTTP/1.1
+connection pool only. Setting `UPSTREAM_HTTP2=1` or `--http2` negotiates `h2`
+via ALPN so concurrent requests to the same upstream share one TLS connection
+(Transport opens an extra connection by itself when in-flight streams exceed
+the upstream's `MAX_CONCURRENT_STREAMS` limit).
+It works across Clash's `HTTP CONNECT` proxy layer as well — the proxy only
+relays TCP bytes while TLS and ALPN are negotiated end-to-end; HTTP/3 (QUIC)
+runs over UDP and is unusable. On weak links beware head-of-line blocking:
+streams on one TCP connection stall together on a single packet loss, which is
+why it stays off by default — enable it on one host and measure first. See the
+HTTP/2 section in `docs/reference.en.md`.
+
 ---
 
 ## Troubleshooting

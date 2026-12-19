@@ -176,7 +176,11 @@ type Options struct {
 	BreakerThreshold int
 	BreakerOpen      time.Duration
 	ConnRetries      int
-	Warnings         []string
+	// HTTP2 控制上游连接是否协商 HTTP/2（多路复用）。默认关闭：HTTP/1.1
+	// 一条连接一个请求，配合连接池；开启后同一上游的并发请求共享一条 TLS
+	// 连接。详见 docs/reference.md「HTTP/2」一节。
+	HTTP2    bool
+	Warnings []string
 }
 
 // Debug 是日志等级的便捷判断。
@@ -292,6 +296,7 @@ func Parse(args []string) (*Options, error) {
 		BreakerThreshold: envInt(&warn, "UPSTREAM_BREAKER_THRESHOLD", 5),
 		BreakerOpen:      secs(envFloat(&warn, "UPSTREAM_BREAKER_OPEN_SECONDS", 15)),
 		ConnRetries:      envInt(&warn, "UPSTREAM_CONN_RETRIES", 2),
+		HTTP2:            IsTruthy(os.Getenv("UPSTREAM_HTTP2")),
 	}
 	proxyCfg, proxyWarn := parseProxyConfig(EnvFirst("UPSTREAM_PROXY"),
 		!IsFalsy(os.Getenv("UPSTREAM_PROXY_ENABLED")))
@@ -342,6 +347,7 @@ func Parse(args []string) (*Options, error) {
 	fs.Int("breaker-threshold", o.BreakerThreshold, "连续失败多少次后熔断上游 (0 表示关闭)")
 	fs.Float64("breaker-open", o.BreakerOpen.Seconds(), "熔断后快速失败持续秒数")
 	fs.Int("conn-retries", o.ConnRetries, "建连阶段失败（请求未发出）时的重试次数, 0 表示不重试")
+	fs.Bool("http2", o.HTTP2, "上游连接启用 HTTP/2 多路复用 (默认关; 开启后同一上游的并发请求共享一条 TLS 连接)")
 	fs.Var(&accessKeys, "access-key", "启用下游访问鉴权, 客户端需带 Authorization: Bearer KEY; 可重复")
 	fs.Var(&adminKeys, "admin-key", "面板 /api/* 的管理口令 (建议与下游口令分开); 可重复")
 	fs.Bool("public", false, "显式关闭下游访问鉴权 (覆盖 PROXY_ACCESS_KEYS)")
@@ -432,6 +438,7 @@ func Parse(args []string) (*Options, error) {
 	if o.ConnRetries > 10 {
 		o.ConnRetries = 10
 	}
+	o.HTTP2 = boolFlag(fs, "http2")
 	o.LogMaxBytes = int64(floatFlag(fs, "log-max-mb") * (1 << 20))
 
 	o.resolveUpstream(fs)

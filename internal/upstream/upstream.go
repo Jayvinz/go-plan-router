@@ -109,6 +109,17 @@ type Config struct {
 	// 额外重试次数。0 表示不重试。拿到连接之后的失败一律不重试（请求可能已
 	// 被上游处理，重试有重复生成/重复计费的风险）。
 	RetryConn int
+	// HTTP2 为 true 时上游连接协商 HTTP/2（ALPN h2），同一上游的并发请求
+	// 复用同一条 TLS 连接（多路复用）。默认 false，保持 HTTP/1.1。
+	//
+	// 中间隔着 HTTP CONNECT / SOCKS5 代理层也不影响：代理只搬 TCP 字节，
+	// TLS 握手与 ALPN 是端到端协商的。但 HTTP/3 (QUIC) 走 UDP，穿过 CONNECT
+	// 隧道不可用，这里也不支持。
+	//
+	// 注意弱网下有一条真实代价：同一 host 的并发流共享一条 TCP 连接，链路
+	// 丢包/抖动造成的队头阻塞会同时卡住所有流；HTTP/1.1 每条请求独立连接，
+	// 慢请求互不影响。默认关闭就是留给实测后再决定。
+	HTTP2 bool
 }
 
 // Response 是一次上游响应的元信息 + 可读 body。
@@ -316,10 +327,12 @@ func New(cfg Config) *Client {
 		// 关掉压缩：我们自己发 Accept-Encoding: identity，上游按字节回什么
 		// 我们就转发什么，中间不要再被透明解压改一遍。
 		DisableCompression: true,
-		// 与 Python 版保持一致：只用 HTTP/1.1。HTTP/2 的多路复用会让"流内
-		// idle"与"连接复用"的语义变得难以对应到面板上的指标。
-		ForceAttemptHTTP2: false,
-		TLSNextProto:      map[string]func(string, *tls.Conn) http.RoundTripper{},
+		// 默认保持 HTTP/1.1（Config.HTTP2 关闭）：行为与以往一致，且弱网下
+		// 同一 TCP 上的并发流会被一次丢包一起拖住（队头阻塞），不像每条请求
+		// 独立连接那样互不影响。显式打开后用 ALPN 协商 h2；池指标
+		// （created/reused）、idle 看门狗与连接池空闲回收在 h2 下语义不变，
+		// 已由 http2_test.go 覆盖。
+		ForceAttemptHTTP2: cfg.HTTP2,
 		TLSClientConfig: &tls.Config{
 			// 会话复用：TLS 1.3 走 PSK、1.2 走 session ticket，重连时省掉整轮
 			// 握手。Go 默认**不**开客户端会话缓存，所以不加这行的话，每条新
@@ -330,6 +343,15 @@ func New(cfg Config) *Client {
 			MinVersion:         tls.VersionTLS12,
 		},
 	}
+	if !cfg.HTTP2 {
+		// 空 map 是 net/http 文档里"显式禁用 HTTP/2"的写法：即使上游 ALPN
+		// 选了 h2 也不会用它，始终 HTTP/1.1。
+		c.transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	}
+	// HTTP2 打开时 TLSNextProto 保持 nil，Transport 会在首次请求时自动装载
+	// 内置的 HTTP/2 实现：通过上面的 DialContext 先拿到 TCP（直连 / CONNECT
+	// 隧道 / SOCKS5 隧道），再由 Transport 自己握手并把 ALPN h2 的连接升级
+	// 成多路复用。代理层全程只搬字节，不参与 TLS 与 ALPN 协商。
 	c.http = &http.Client{
 		Transport: c.transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {

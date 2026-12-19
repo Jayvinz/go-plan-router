@@ -1077,7 +1077,7 @@ The startup banner prints the effective provider, proxy and stability settings:
 [proxy] 上游     https://api.example.com/v1/chat/completions
 [proxy] 上游代理 http://127.0.0.1:7890
 [proxy] 超时     建连 15s / 首字 65s / 流内 35s
-[proxy] 连接     池空闲 90s · TCP keepalive 开 · 建连重试 2 次
+[proxy] 连接     池空闲 90s · TCP keepalive 开 · 建连重试 2 次 · HTTP/2 关 (HTTP/1.1 连接池)
 [proxy] 熔断     5 次连续失败 -> 快速失败 15s
 ```
 
@@ -1159,6 +1159,54 @@ the request, so nothing can be generated or billed twice.
     adds one breaker failure, same as the pool's `failures`, while `requests`
     gains the retry attempts. Do not compare `breaker.fails` against
     `requests` directly.
+
+### HTTP/2 (off by default)
+
+By default the gateway only speaks HTTP/1.1: one request per connection at a
+time, with the connection pool carrying concurrency. Setting `UPSTREAM_HTTP2=1`
+or `--http2` negotiates `h2` with the upstream (or its CDN edge) via ALPN, so
+concurrent requests to the same upstream **share one TLS connection**
+(multiplexing; when in-flight streams exceed the upstream's
+`MAX_CONCURRENT_STREAMS` limit, Transport opens an extra connection by itself).
+
+- **Still works behind a proxy layer.** Clash 7890's `HTTP CONNECT` (and SOCKS5
+  tunnels) only relays TCP bytes and does not terminate TLS; the TLS handshake,
+  ALPN and HTTP/2 frames are negotiated end-to-end between the gateway and the
+  upstream. Covered by `TestHTTP2ThroughHTTPConnectProxy` and live probes.
+- **HTTP/3 (QUIC) is not usable.** It runs over UDP and cannot traverse a
+  `CONNECT` tunnel; Go's standard library does not support h3 either. An
+  upstream `alt-svc: h3` advertisement is ignored.
+- **Weak-network trade-off: head-of-line blocking concentrates.** h2 puts all
+  concurrent streams to one host on a single TCP connection; packet loss or
+  jitter anywhere along that path (including proxy node to upstream) stalls
+  every stream sharing it. HTTP/1.1 gives each request its own connection, so a
+  slow request does not hurt others. With a flaky proxy node multiplexing is
+  not necessarily faster than the pool — hence an opt-in switch that stays off
+  by default.
+- **Reconnects after the connection is cut.** Node switches or idle tunnel
+  reclaim kill the current h2 connection; the next request dials a fresh one
+  (`TestHTTP2ReconnectsAfterConnectionLost`). Note that a stream whose request
+  bytes were already sent and that is waiting for a response is not retried
+  (same as HTTP/1.1, to avoid duplicate generation/billing); h2 only retries
+  replayable requests at the stream level.
+- **Timeout and watchdog semantics are unchanged.** `ResponseHeaderTimeout`
+  (TTFT) is forwarded by `Transport` to the bundled h2 implementation; timeouts
+  still classify as `ttft`, stage `response`. The idle watchdog applies per h2
+  stream; downstream cancellation still records `stage=canceled` and counts
+  neither failure nor timeout (`TestHTTP2ResponseHeaderTimeoutEnforced` /
+  `TestHTTP2StreamIdleTimeoutEnforced` / `TestHTTP2DownstreamCancelNotCounted`).
+- **Pool metric definitions.** `created` / `reused` are per request ("first
+  request to use a given h2 connection" vs "not"): only one request per new
+  connection is `created`; every later stream on it is `reused`, so one expects
+  `reuse_rate` to rise noticeably.
+- **Connect-stage retries still apply.** A failure before a usable h2
+  connection exists (proxy CONNECT handshake / TLS failure) is still retried on
+  a fresh connection per `UPSTREAM_CONN_RETRIES`
+  (`TestHTTP2RetriesConnStageFailure`).
+
+> Suggested rollout: enable the switch on one machine first and compare
+> (concurrency, TTFB percentiles, failure rate, behaviour when the proxy node
+> flaps); only consider making it the default if it clearly wins.
 
 ### Upstream circuit breaker
 
@@ -1259,6 +1307,7 @@ simple-llm-router version
   --breaker-threshold N consecutive failures before tripping (default 5; 0 = off)
   --breaker-open SEC    fast-fail duration once tripped (default 15)
   --conn-retries N      retries on connect-stage failures (request not sent) (default 2; 0 = off)
+  --http2               enable HTTP/2 multiplexing to the upstream (default off; concurrent requests share one TLS connection)
   --access-key KEY      enable downstream access control (repeatable)
   --admin-key KEY       dashboard /api/* admin key, keep it separate (repeatable)
   --max-request-mb N    max request body size in MB (default 64)
@@ -1303,6 +1352,7 @@ Go's `flag` package accepts both `-port` and `--port`.
 | `UPSTREAM_TCP_KEEPALIVE` | `0` disables TCP keepalive, on by default |
 | `UPSTREAM_BREAKER_THRESHOLD`, `UPSTREAM_BREAKER_OPEN_SECONDS` | breaker threshold and cooldown; `0` disables |
 | `UPSTREAM_CONN_RETRIES` | retries on connect-stage failures (request not sent), default 2, `0` disables |
+| `UPSTREAM_HTTP2` | enable HTTP/2 multiplexing to the upstream, off by default (HTTP/1.1 only); `1` enables, same as `--http2` |
 | `UPSTREAM_URL` | previous full-chat-URL alias; ignored when `UPSTREAM_BASE_URL` is set |
 | `OPENCODE_UPSTREAM`, `OPENCODE_UPSTREAM_MODELS`, other `OPENCODE_*` | legacy names, still honoured; generic names win on conflict |
 
