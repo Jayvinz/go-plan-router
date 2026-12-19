@@ -170,7 +170,9 @@ func TestEnvExampleCoversDocumentedSwitches(t *testing.T) {
 	text := string(raw)
 	for _, want := range []string{"PORT=", "PROXY_NAME=", "PROXY_ACCESS_KEYS=",
 		"UPSTREAM_API_KEY=", "UPSTREAM_PROXY=", "UPSTREAM_TIMEOUT_IDLE=",
-		"UPSTREAM_BREAKER_THRESHOLD=", "UPSTREAM_HTTP2="} {
+		"UPSTREAM_BREAKER_THRESHOLD=", "UPSTREAM_HTTP2=", "UPSTREAM_HTTP2_PING_SECONDS=",
+		"UPSTREAM_HTTP2_PING_TIMEOUT_SECONDS=", "UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS=",
+		"UPSTREAM_HTTP3="} {
 		if !strings.Contains(text, want) {
 			t.Errorf(".env.example 里缺少 %s", want)
 		}

@@ -562,7 +562,14 @@ UPSTREAM_PROXY_ENABLED=1                    # 设 0 临时关掉，不必删地�
 再开新连接）。中间隔着 Clash 的 `HTTP CONNECT` 代理层照样生效 ——
 代理只搬 TCP 字节，TLS 与 ALPN 端到端协商；HTTP/3 (QUIC) 走 UDP 用不了。
 弱网下要注意：共享一条 TCP 的流会被同一次丢包一起拖住（队头阻塞），所以
-默认关闭，建议先单机开启实测对比再决定。详见 `docs/reference.md`「HTTP/2」。
+默认关闭，建议先单机开启实测对比再决定。开启后可用
+`UPSTREAM_HTTP2_PING_SECONDS`（如 40，协议层 PING 帧探活，不耗额度）配合
+加长的 `UPSTREAM_POOL_IDLE_SECONDS`（如 300~600）跨思考间隔保住连接，
+`UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS`（如 30）给半死隧道的写入兜底；
+三者默认关闭/15s。另有 `UPSTREAM_HTTP3=1` / `--http3` 可改用 HTTP/3（QUIC）：
+仅无上游代理的直连部署可用且上游须为 `https://`（配了代理或端点含 `http://`
+会被告警并忽略），生效时忽略 HTTP/2 设置，没有自动降级。详见
+`docs/reference.md`「HTTP/2」「HTTP/3」。
 
 ---
 

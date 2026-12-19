@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -29,7 +30,9 @@ func clearEnv(t *testing.T) {
 		"UPSTREAM_TIMEOUT_TTFT", "UPSTREAM_TIMEOUT_IDLE",
 		"UPSTREAM_POOL_IDLE_SECONDS", "UPSTREAM_POOL_MAX_IDLE",
 		"UPSTREAM_TCP_KEEPALIVE", "UPSTREAM_BREAKER_THRESHOLD",
-		"UPSTREAM_BREAKER_OPEN_SECONDS", "UPSTREAM_HTTP2", "PROXY_NO_DOTENV",
+		"UPSTREAM_BREAKER_OPEN_SECONDS", "UPSTREAM_HTTP2", "UPSTREAM_HTTP2_PING_SECONDS",
+		"UPSTREAM_HTTP2_PING_TIMEOUT_SECONDS", "UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS",
+		"UPSTREAM_HTTP3", "PROXY_NO_DOTENV",
 		"PROXY_CLIENT_IDENTITY", "PROXY_CLIENT_UA", "PROXY_CLIENT_HEADERS",
 	}
 	for _, n := range names {
@@ -322,6 +325,94 @@ func TestHTTP2Option(t *testing.T) {
 	o = parseOK(t, "--dir", t.TempDir(), "--http2=false")
 	if o.HTTP2 {
 		t.Fatal("--http2=false 应覆盖环境变量")
+	}
+}
+
+// TestHTTP2TuningOptions 守住 HTTP/2 探活 / 写超时的默认值、env 与 flag 覆盖及钳制。
+func TestHTTP2TuningOptions(t *testing.T) {
+	clearEnv(t)
+	o := parseOK(t, "--dir", t.TempDir())
+	if o.HTTP2Ping != 0 || o.HTTP2WriteTimeout != 0 {
+		t.Fatalf("探活与写超时应默认关闭: ping=%v write=%v", o.HTTP2Ping, o.HTTP2WriteTimeout)
+	}
+	if o.HTTP2PingTimeout != 15*time.Second {
+		t.Fatalf("ping 等待超时应默认 15s: %v", o.HTTP2PingTimeout)
+	}
+
+	t.Setenv("UPSTREAM_HTTP2", "1")
+	t.Setenv("UPSTREAM_HTTP2_PING_SECONDS", "40")
+	t.Setenv("UPSTREAM_HTTP2_PING_TIMEOUT_SECONDS", "10")
+	t.Setenv("UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS", "30")
+	o = parseOK(t, "--dir", t.TempDir())
+	if o.HTTP2Ping != 40*time.Second || o.HTTP2PingTimeout != 10*time.Second || o.HTTP2WriteTimeout != 30*time.Second {
+		t.Fatalf("env 解析不对: ping=%v pingTimeout=%v write=%v", o.HTTP2Ping, o.HTTP2PingTimeout, o.HTTP2WriteTimeout)
+	}
+
+	o = parseOK(t, "--dir", t.TempDir(), "--http2-ping", "0", "--http2-ping-timeout", "0", "--http2-write-timeout", "-5")
+	if o.HTTP2Ping != 0 || o.HTTP2WriteTimeout != 0 {
+		t.Fatalf("0/负数应视为关闭: ping=%v write=%v", o.HTTP2Ping, o.HTTP2WriteTimeout)
+	}
+	if o.HTTP2PingTimeout != 15*time.Second {
+		t.Fatalf("ping 等待超时传 0 应回落到 15s: %v", o.HTTP2PingTimeout)
+	}
+}
+
+// TestHTTP3Option 守住 HTTP/3 开关：默认关；env/--http3 开启；配置了上游代理
+// 时不能走 QUIC（UDP 过不了 CONNECT 隧道）—— 告警并忽略，不阻止启动。
+func TestHTTP3Option(t *testing.T) {
+	clearEnv(t)
+	o := parseOK(t, "--dir", t.TempDir())
+	if o.HTTP3 {
+		t.Fatal("未配置时 HTTP/3 必须默认关闭")
+	}
+
+	t.Setenv("UPSTREAM_HTTP3", "1")
+	o = parseOK(t, "--dir", t.TempDir())
+	if !o.HTTP3 {
+		t.Fatal("UPSTREAM_HTTP3=1 且无代理时应开启 HTTP/3")
+	}
+	o = parseOK(t, "--dir", t.TempDir(), "--http3=false")
+	if o.HTTP3 {
+		t.Fatal("--http3=false 应覆盖环境变量")
+	}
+
+	// 上游端点是 http://（QUIC 只承载 HTTPS）：同样忽略 HTTP/3 并告警。
+	t.Setenv("UPSTREAM_BASE_URL", "http://127.0.0.1:8080/v1")
+	o = parseOK(t, "--dir", t.TempDir())
+	if o.HTTP3 {
+		t.Fatal("上游端点非 https 时 HTTP/3 必须被忽略")
+	}
+	foundHTTPSWarn := false
+	for _, w := range o.Warnings {
+		if strings.Contains(w, "HTTP/3") && strings.Contains(w, "https") {
+			foundHTTPSWarn = true
+		}
+	}
+	if !foundHTTPSWarn {
+		t.Fatalf("非 https 上游应给出 HTTP/3 告警, 得到 %v", o.Warnings)
+	}
+	t.Setenv("UPSTREAM_BASE_URL", "")
+
+	// 配了上游代理：忽略 HTTP/3 并给出告警。
+	o = parseOK(t, "--dir", t.TempDir(), "--upstream-proxy", "http://127.0.0.1:7890")
+	if o.HTTP3 {
+		t.Fatal("配置了上游代理时 HTTP/3 必须被忽略")
+	}
+	foundWarn := false
+	for _, w := range o.Warnings {
+		if strings.Contains(w, "HTTP/3") && strings.Contains(w, "代理") {
+			foundWarn = true
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("代理冲突应给出 HTTP/3 告警, 得到 %v", o.Warnings)
+	}
+
+	// 显式 --no-upstream-proxy 关掉代理后，--http3 生效。
+	t.Setenv("UPSTREAM_PROXY", "http://127.0.0.1:7890")
+	o = parseOK(t, "--dir", t.TempDir(), "--http3", "--no-upstream-proxy")
+	if !o.HTTP3 {
+		t.Fatal("--no-upstream-proxy 后 --http3 应生效")
 	}
 }
 

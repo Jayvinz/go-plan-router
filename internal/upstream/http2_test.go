@@ -465,3 +465,78 @@ func TestHTTP2DownstreamCancelNotCounted(t *testing.T) {
 		}
 	}
 }
+
+// TestHTTP2TuningConfigWired 守住探活 / 写超时只按配置接到 http.Transport.HTTP2：
+// HTTP2 关时不配置（避免意外启用 h2），开了才透传 SendPingTimeout /
+// PingTimeout / WriteByteTimeout。
+func TestHTTP2TuningConfigWired(t *testing.T) {
+	base := Config{
+		ConnectTimeout: time.Second, TTFTimeout: time.Second,
+		IdleTimeout: time.Second, PoolIdle: time.Second,
+		MaxIdlePerHost: 4, KeepAlive: true,
+	}
+	c := New(base)
+	if c.transport.HTTP2 != nil {
+		t.Fatal("HTTP2 关闭时不应配置 Transport.HTTP2")
+	}
+	c.Close()
+
+	off := base
+	off.HTTP2 = false
+	off.HTTP2Ping = 40 * time.Second
+	off.HTTP2PingTimeout = 10 * time.Second
+	off.HTTP2WriteTimeout = 30 * time.Second
+	c = New(off)
+	if c.transport.HTTP2 != nil {
+		t.Fatal("HTTP2 关闭时探活/写超时不应生效")
+	}
+	c.Close()
+
+	on := base
+	on.HTTP2 = true
+	on.HTTP2Ping = 40 * time.Second
+	on.HTTP2PingTimeout = 10 * time.Second
+	on.HTTP2WriteTimeout = 30 * time.Second
+	c = New(on)
+	defer c.Close()
+	h2 := c.transport.HTTP2
+	if h2 == nil {
+		t.Fatal("HTTP2 开启且配置了探活/写超时应写入 Transport.HTTP2")
+	}
+	if h2.SendPingTimeout != 40*time.Second || h2.PingTimeout != 10*time.Second || h2.WriteByteTimeout != 30*time.Second {
+		t.Fatalf("探活/写超时未按配置透传: %+v", h2)
+	}
+}
+
+// TestHTTP2PingKeepsHealthyConnection 守住探活对健康连接是透明的：空闲超过
+// 多个 ping 周期后，连接仍被复用（不新建 TCP），请求正常完成。PING 帧由 h2
+// 实现自动应答，不会打断流。
+func TestHTTP2PingKeepsHealthyConnection(t *testing.T) {
+	srv, accepts := startH2Backend(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	c := New(Config{
+		ConnectTimeout: 3 * time.Second, TTFTimeout: 3 * time.Second,
+		IdleTimeout: 2 * time.Second, PoolIdle: 30 * time.Second,
+		MaxIdlePerHost: 8, KeepAlive: true, BreakerThreshold: 0,
+		HTTP2: true, HTTP2Ping: 60 * time.Millisecond, HTTP2PingTimeout: 2 * time.Second,
+	})
+	c.transport.TLSClientConfig.InsecureSkipVerify = true
+	defer c.Close()
+
+	if got := doGetBody(t, c, srv.URL); got != "ok" {
+		t.Fatalf("首次请求返回 %q", got)
+	}
+	// 空闲 400ms 足以触发多次 PING 探活。
+	time.Sleep(400 * time.Millisecond)
+	if got := doGetBody(t, c, srv.URL); got != "ok" {
+		t.Fatalf("探活后的请求返回 %q", got)
+	}
+	if got := accepts.Load(); got != 1 {
+		t.Fatalf("探活不应导致重建连接, 服务端收到 %d 条连接", got)
+	}
+	st := c.Stats(srv.URL)
+	if st["created"].(int64) != 1 || st["reused"].(int64) != 1 || st["failures"].(int64) != 0 {
+		t.Fatalf("指标不对: created=%v reused=%v failures=%v", st["created"], st["reused"], st["failures"])
+	}
+}

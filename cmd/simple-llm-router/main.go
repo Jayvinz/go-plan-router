@@ -189,17 +189,21 @@ func run(args []string) int {
 	}
 
 	client := upstream.New(upstream.Config{
-		Proxy:            opts.Proxy,
-		ConnectTimeout:   opts.TimeoutConnect,
-		TTFTimeout:       opts.TimeoutTTFT,
-		IdleTimeout:      opts.TimeoutIdle,
-		PoolIdle:         opts.PoolIdle,
-		MaxIdlePerHost:   opts.PoolMaxIdle,
-		KeepAlive:        opts.TCPKeepAlive,
-		BreakerThreshold: opts.BreakerThreshold,
-		BreakerOpen:      opts.BreakerOpen,
-		RetryConn:        opts.ConnRetries,
-		HTTP2:            opts.HTTP2,
+		Proxy:             opts.Proxy,
+		ConnectTimeout:    opts.TimeoutConnect,
+		TTFTimeout:        opts.TimeoutTTFT,
+		IdleTimeout:       opts.TimeoutIdle,
+		PoolIdle:          opts.PoolIdle,
+		MaxIdlePerHost:    opts.PoolMaxIdle,
+		KeepAlive:         opts.TCPKeepAlive,
+		BreakerThreshold:  opts.BreakerThreshold,
+		BreakerOpen:       opts.BreakerOpen,
+		RetryConn:         opts.ConnRetries,
+		HTTP2:             opts.HTTP2,
+		HTTP2Ping:         opts.HTTP2Ping,
+		HTTP2PingTimeout:  opts.HTTP2PingTimeout,
+		HTTP2WriteTimeout: opts.HTTP2WriteTimeout,
+		HTTP3:             opts.HTTP3,
 	})
 	defer client.Close()
 
@@ -446,10 +450,10 @@ func printBanner(log *logx.Logger, opts *config.Options, keys *keypool.Pool,
 		fmt.Sprintf("[proxy] 超时     建连 %gs / 首字 %gs / 流内 %gs",
 			opts.TimeoutConnect.Seconds(), opts.TimeoutTTFT.Seconds(),
 			opts.TimeoutIdle.Seconds()),
-		fmt.Sprintf("[proxy] 连接     池空闲 %gs · TCP keepalive %s · 建连重试 %s · HTTP/2 %s",
+		fmt.Sprintf("[proxy] 连接     池空闲 %gs · TCP keepalive %s · 建连重试 %s · 上游协议 %s",
 			opts.PoolIdle.Seconds(), yesno(opts.TCPKeepAlive, "开", "关"),
 			yesno(opts.ConnRetries > 0, fmt.Sprintf("%d 次", opts.ConnRetries), "关"),
-			yesno(opts.HTTP2, "开 (多路复用)", "关 (HTTP/1.1 连接池)")),
+			protocolSummary(opts)),
 		fmt.Sprintf("[proxy] 请求上限 单请求体 %dMB · 未授权健康检查只回 ok",
 			opts.MaxBodyBytes/(1<<20)),
 	)
@@ -505,6 +509,24 @@ func yesno(b bool, yes, no string) string {
 	return no
 }
 
+// protocolSummary 是启动横幅里上游协议的简述：h1 连接池 / h2 / h3（+ 已配置的探活与写超时）。
+func protocolSummary(opts *config.Options) string {
+	if opts.HTTP3 {
+		return "HTTP/3 开 (QUIC 多路复用 · 忽略 HTTP/2 设置)"
+	}
+	if !opts.HTTP2 {
+		return "HTTP/2 关 (HTTP/1.1 连接池)"
+	}
+	s := "HTTP/2 开 (多路复用"
+	if opts.HTTP2Ping > 0 {
+		s += fmt.Sprintf(" · ping %gs/%gs", opts.HTTP2Ping.Seconds(), opts.HTTP2PingTimeout.Seconds())
+	}
+	if opts.HTTP2WriteTimeout > 0 {
+		s += fmt.Sprintf(" · 写超时 %gs", opts.HTTP2WriteTimeout.Seconds())
+	}
+	return s + ")"
+}
+
 func trimFloat(v float64) string {
 	s := fmt.Sprintf("%g", v)
 	return s
@@ -535,6 +557,10 @@ func usage() {
   --admin-key <口令>  面板 /api/* 管理口令，可重复 (公网请与下游口令分开)
   --max-request-mb <MB> 单个请求体上限 (默认 64)
   --http2             上游连接协商 HTTP/2 多路复用 (默认关; 并发共享一条 TLS 连接)
+  --http2-ping <秒>   HTTP/2 连接空闲多少秒后发 PING 探活 (0 = 关闭)
+  --http2-ping-timeout <秒>  PING 等待 ACK 的超时 (默认 15)
+  --http2-write-timeout <秒> HTTP/2 写数据无进展的超时 (0 = 关闭)
+  --http3             上游改用 HTTP/3 (QUIC; 仅直连可用, 有上游代理时忽略; 生效时忽略 --http2)
   --db <路径>         指标库路径 (默认 <dir>/metrics.db)
   --log-file <路径>   日志落盘路径 (默认只输出到控制台)
   --client-identity <名字>  上游看到的客户端身份 (默认 opencode)

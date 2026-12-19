@@ -179,7 +179,21 @@ type Options struct {
 	// HTTP2 控制上游连接是否协商 HTTP/2（多路复用）。默认关闭：HTTP/1.1
 	// 一条连接一个请求，配合连接池；开启后同一上游的并发请求共享一条 TLS
 	// 连接。详见 docs/reference.md「HTTP/2」一节。
-	HTTP2    bool
+	HTTP2 bool
+	// HTTP2Ping 是 HTTP/2 连接空闲多久没收到任何帧就发一个 PING 探活，
+	// 0 表示关闭。只对 HTTP/2 生效；需要 HTTP2 同时打开。
+	HTTP2Ping time.Duration
+	// HTTP2PingTimeout 是 PING 发出后等待 ACK 的超时，超时则关闭该连接
+	// （0 按 Go 默认 15s）。只对 HTTP/2 生效。
+	HTTP2PingTimeout time.Duration
+	// HTTP2WriteTimeout 是 HTTP/2 连接写数据毫无进展时的超时，超时则关闭
+	// 该连接；0 表示关闭（写阻塞无上界）。只对 HTTP/2 生效。
+	HTTP2WriteTimeout time.Duration
+	// HTTP3 控制上游连接是否改用 HTTP/3（QUIC）。QUIC 走 UDP，只能直连且
+	// 上游端点必须是 https://：同时启用了上游代理（HTTP CONNECT / SOCKS5 只
+	// 搬 TCP）或端点含 http:// 时，Parse 会告警并忽略 HTTP3；HTTP3 生效时
+	// 忽略 HTTP2 设置。详见 docs/reference.md「HTTP/3（QUIC，默认关闭，仅直连）」。
+	HTTP3    bool
 	Warnings []string
 }
 
@@ -287,16 +301,20 @@ func Parse(args []string) (*Options, error) {
 		DBPath:        os.Getenv("METRICS_DB"),
 		Name:          firstNonEmpty(os.Getenv("PROXY_NAME"), os.Getenv("PROXY_INSTANCE_NAME")),
 
-		TimeoutConnect:   secs(envFloat(&warn, "UPSTREAM_TIMEOUT_CONNECT", 15)),
-		TimeoutTTFT:      secs(envFloat(&warn, "UPSTREAM_TIMEOUT_TTFT", 65)),
-		TimeoutIdle:      secs(envFloat(&warn, "UPSTREAM_TIMEOUT_IDLE", 35)),
-		PoolIdle:         secs(envFloat(&warn, "UPSTREAM_POOL_IDLE_SECONDS", 90)),
-		PoolMaxIdle:      envInt(&warn, "UPSTREAM_POOL_MAX_IDLE", 64),
-		TCPKeepAlive:     !IsFalsy(os.Getenv("UPSTREAM_TCP_KEEPALIVE")),
-		BreakerThreshold: envInt(&warn, "UPSTREAM_BREAKER_THRESHOLD", 5),
-		BreakerOpen:      secs(envFloat(&warn, "UPSTREAM_BREAKER_OPEN_SECONDS", 15)),
-		ConnRetries:      envInt(&warn, "UPSTREAM_CONN_RETRIES", 2),
-		HTTP2:            IsTruthy(os.Getenv("UPSTREAM_HTTP2")),
+		TimeoutConnect:    secs(envFloat(&warn, "UPSTREAM_TIMEOUT_CONNECT", 15)),
+		TimeoutTTFT:       secs(envFloat(&warn, "UPSTREAM_TIMEOUT_TTFT", 65)),
+		TimeoutIdle:       secs(envFloat(&warn, "UPSTREAM_TIMEOUT_IDLE", 35)),
+		PoolIdle:          secs(envFloat(&warn, "UPSTREAM_POOL_IDLE_SECONDS", 90)),
+		PoolMaxIdle:       envInt(&warn, "UPSTREAM_POOL_MAX_IDLE", 64),
+		TCPKeepAlive:      !IsFalsy(os.Getenv("UPSTREAM_TCP_KEEPALIVE")),
+		BreakerThreshold:  envInt(&warn, "UPSTREAM_BREAKER_THRESHOLD", 5),
+		BreakerOpen:       secs(envFloat(&warn, "UPSTREAM_BREAKER_OPEN_SECONDS", 15)),
+		ConnRetries:       envInt(&warn, "UPSTREAM_CONN_RETRIES", 2),
+		HTTP2:             IsTruthy(os.Getenv("UPSTREAM_HTTP2")),
+		HTTP2Ping:         secs(envFloat(&warn, "UPSTREAM_HTTP2_PING_SECONDS", 0)),
+		HTTP2PingTimeout:  secs(envFloat(&warn, "UPSTREAM_HTTP2_PING_TIMEOUT_SECONDS", 15)),
+		HTTP2WriteTimeout: secs(envFloat(&warn, "UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS", 0)),
+		HTTP3:             IsTruthy(os.Getenv("UPSTREAM_HTTP3")),
 	}
 	proxyCfg, proxyWarn := parseProxyConfig(EnvFirst("UPSTREAM_PROXY"),
 		!IsFalsy(os.Getenv("UPSTREAM_PROXY_ENABLED")))
@@ -348,6 +366,10 @@ func Parse(args []string) (*Options, error) {
 	fs.Float64("breaker-open", o.BreakerOpen.Seconds(), "熔断后快速失败持续秒数")
 	fs.Int("conn-retries", o.ConnRetries, "建连阶段失败（请求未发出）时的重试次数, 0 表示不重试")
 	fs.Bool("http2", o.HTTP2, "上游连接启用 HTTP/2 多路复用 (默认关; 开启后同一上游的并发请求共享一条 TLS 连接)")
+	fs.Float64("http2-ping", o.HTTP2Ping.Seconds(), "HTTP/2 连接空闲多少秒后发 PING 探活 (0 = 关闭; 仅 --http2 生效)")
+	fs.Float64("http2-ping-timeout", o.HTTP2PingTimeout.Seconds(), "HTTP/2 PING 等待 ACK 的超时秒数 (默认 15; 超时关闭该连接)")
+	fs.Float64("http2-write-timeout", o.HTTP2WriteTimeout.Seconds(), "HTTP/2 连接写数据无进展的超时秒数 (0 = 关闭; 仅 --http2 生效)")
+	fs.Bool("http3", o.HTTP3, "上游连接改用 HTTP/3 (QUIC; 仅直连可用, 配置了上游代理时会被忽略; 生效时忽略 --http2)")
 	fs.Var(&accessKeys, "access-key", "启用下游访问鉴权, 客户端需带 Authorization: Bearer KEY; 可重复")
 	fs.Var(&adminKeys, "admin-key", "面板 /api/* 的管理口令 (建议与下游口令分开); 可重复")
 	fs.Bool("public", false, "显式关闭下游访问鉴权 (覆盖 PROXY_ACCESS_KEYS)")
@@ -439,6 +461,14 @@ func Parse(args []string) (*Options, error) {
 		o.ConnRetries = 10
 	}
 	o.HTTP2 = boolFlag(fs, "http2")
+	// 0 表示关闭（ping / 写超时）或按 Go 默认（ping 等待 15s）；负数按 0 处理。
+	o.HTTP2Ping = optionalSecs(floatFlag(fs, "http2-ping"))
+	o.HTTP2WriteTimeout = optionalSecs(floatFlag(fs, "http2-write-timeout"))
+	o.HTTP2PingTimeout = optionalSecs(floatFlag(fs, "http2-ping-timeout"))
+	if o.HTTP2PingTimeout == 0 {
+		o.HTTP2PingTimeout = 15 * time.Second
+	}
+	o.HTTP3 = boolFlag(fs, "http3")
 	o.LogMaxBytes = int64(floatFlag(fs, "log-max-mb") * (1 << 20))
 
 	o.resolveUpstream(fs)
@@ -476,6 +506,20 @@ func Parse(args []string) (*Options, error) {
 	if boolFlag(fs, "no-upstream-proxy") {
 		o.Proxy.Enabled = false
 	}
+	// QUIC 走 UDP，HTTP CONNECT / SOCKS5 隧道只搬 TCP，配了代理就用不了 h3。
+	// 不报错而是告警后忽略：保持服务能启动，按 HTTP/2 或 HTTP/1.1 正常跑。
+	if o.HTTP3 && o.Proxy.Enabled {
+		o.Warnings = append(o.Warnings,
+			"UPSTREAM_HTTP3=1 需要直连 (QUIC/UDP), 当前启用了上游代理, 已忽略 HTTP/3 (仍按 HTTP/2 或 HTTP/1.1 运行)")
+		o.HTTP3 = false
+	}
+	// QUIC 只承载 HTTPS；上游端点是 http:// 时 h3 传输在发请求时才会报
+	// unsupported scheme，这里提前告警并忽略，回落到 h2/h1。
+	if o.HTTP3 && !allHTTPS(o.Endpoints.Chat, o.Endpoints.Responses, o.Endpoints.Messages, o.Endpoints.Models) {
+		o.Warnings = append(o.Warnings,
+			"UPSTREAM_HTTP3=1 需要 https:// 上游地址 (QUIC 只承载 HTTPS), 当前端点包含 http://, 已忽略 HTTP/3 (仍按 HTTP/2 或 HTTP/1.1 运行)")
+		o.HTTP3 = false
+	}
 	if o.MaxSessions < 16 {
 		o.MaxSessions = 16
 	}
@@ -500,9 +544,30 @@ var ErrVersionRequested = errors.New("version requested")
 
 func secs(v float64) time.Duration { return time.Duration(v * float64(time.Second)) }
 
+// allHTTPS 判断所有非空的上游端点是否都是 https://（HTTP/3/QUIC 只承载 HTTPS）。
+func allHTTPS(endpoints ...string) bool {
+	for _, ep := range endpoints {
+		if ep == "" {
+			continue
+		}
+		if !strings.HasPrefix(strings.ToLower(ep), "https://") {
+			return false
+		}
+	}
+	return true
+}
+
 func clampSecs(v, min float64) time.Duration {
 	if v < min {
 		v = min
+	}
+	return secs(v)
+}
+
+// optionalSecs 允许 0（表示关闭），负数按 0 处理。
+func optionalSecs(v float64) time.Duration {
+	if v <= 0 {
+		return 0
 	}
 	return secs(v)
 }

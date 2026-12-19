@@ -75,7 +75,11 @@ func setup(t *testing.T, mcfg mockupstream.Config, args ...string) *harness {
 		PoolIdle: opts.PoolIdle, MaxIdlePerHost: opts.PoolMaxIdle,
 		KeepAlive: opts.TCPKeepAlive, BreakerThreshold: opts.BreakerThreshold,
 		BreakerOpen: opts.BreakerOpen, RetryConn: opts.ConnRetries,
-		HTTP2: opts.HTTP2,
+		HTTP2:             opts.HTTP2,
+		HTTP2Ping:         opts.HTTP2Ping,
+		HTTP2PingTimeout:  opts.HTTP2PingTimeout,
+		HTTP2WriteTimeout: opts.HTTP2WriteTimeout,
+		HTTP3:             opts.HTTP3,
 	})
 	t.Cleanup(client.Close)
 

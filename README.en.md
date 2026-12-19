@@ -414,8 +414,16 @@ It works across Clash's `HTTP CONNECT` proxy layer as well — the proxy only
 relays TCP bytes while TLS and ALPN are negotiated end-to-end; HTTP/3 (QUIC)
 runs over UDP and is unusable. On weak links beware head-of-line blocking:
 streams on one TCP connection stall together on a single packet loss, which is
-why it stays off by default — enable it on one host and measure first. See the
-HTTP/2 section in `docs/reference.en.md`.
+why it stays off by default — enable it on one host and measure first. Once
+enabled, `UPSTREAM_HTTP2_PING_SECONDS` (e.g. 40; a protocol PING frame, no
+quota cost) plus a longer `UPSTREAM_POOL_IDLE_SECONDS` (e.g. 300-600) keeps
+the connection across thinking pauses, and `UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS`
+(e.g. 30) bounds writes on half-dead tunnels; defaults are off / 15s. There is
+also `UPSTREAM_HTTP3=1` / `--http3` to switch to HTTP/3 (QUIC): direct
+deployments without an upstream proxy and with `https://` endpoints only
+(warns and ignores when a proxy is set or an endpoint uses `http://`),
+overrides HTTP/2 options, and has no automatic fallback. See the HTTP/2 and
+HTTP/3 sections in `docs/reference.en.md`.
 
 ---
 

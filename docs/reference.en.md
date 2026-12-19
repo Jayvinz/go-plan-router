@@ -722,8 +722,9 @@ connection was obtained at all (DNS / dial / TLS / proxy handshake), followed
 by `stage=...`: `dial` direct TCP dial failed, `proxy_dial` cannot reach the
 local proxy, `proxy_connect` the proxy CONNECT handshake failed, `proxy_socks`
 SOCKS5 handshake failed, `tls` the TLS handshake to the target failed or was
-dropped. When connect-stage retries were exhausted the line also carries
-`tries=N` (`total=` is then the cumulative time including retries).
+dropped, `quic` the HTTP/3 (QUIC) handshake failed. When connect-stage retries
+were exhausted the line also carries `tries=N` (`total=` is then the cumulative
+time including retries).
 
 The `[REQ ]` line can carry a trailing **session lineage** segment, but only
 when the client actually sends those headers:
@@ -1077,7 +1078,7 @@ The startup banner prints the effective provider, proxy and stability settings:
 [proxy] 上游     https://api.example.com/v1/chat/completions
 [proxy] 上游代理 http://127.0.0.1:7890
 [proxy] 超时     建连 15s / 首字 65s / 流内 35s
-[proxy] 连接     池空闲 90s · TCP keepalive 开 · 建连重试 2 次 · HTTP/2 关 (HTTP/1.1 连接池)
+[proxy] 连接     池空闲 90s · TCP keepalive 开 · 建连重试 2 次 · 上游协议 HTTP/2 关 (HTTP/1.1 连接池)
 [proxy] 熔断     5 次连续失败 -> 快速失败 15s
 ```
 
@@ -1203,10 +1204,87 @@ concurrent requests to the same upstream **share one TLS connection**
   connection exists (proxy CONNECT handshake / TLS failure) is still retried on
   a fresh connection per `UPSTREAM_CONN_RETRIES`
   (`TestHTTP2RetriesConnStageFailure`).
+- **Idle keepalive ping and write timeout (optional, off by default).**
+  Interactive sessions often pause for minutes between turns; once the idle
+  pool reaper fires (default 90s) the connection is closed and the first request
+  after the pause has to redo the proxy CONNECT + TLS handshake (0.5-5.9s on a
+  weak link, longer than TTFB).
+  - `UPSTREAM_HTTP2_PING_SECONDS=40` (`--http2-ping`): when an h2 connection has
+    received no frame for 40s, the h2 implementation sends a PING frame — a
+    protocol frame, not an HTTP request, so it consumes no quota;
+    `UPSTREAM_HTTP2_PING_TIMEOUT_SECONDS` (default 15, `--http2-ping-timeout`)
+    closes the connection if no ACK arrives in time, and the next request dials
+    a fresh one. Pair it with a longer `UPSTREAM_POOL_IDLE_SECONDS` (e.g.
+    300-600) to keep one tunnel across thinking pauses and to notice a silently
+    dead tunnel early (instead of hitting TTFT timeout on the next request).
+    0 = off (default).
+  - `UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS=30` (`--http2-write-timeout`): closes
+    the connection when no bytes can be written for 30s, bounding half-dead
+    tunnels during request body upload. 0 = off (default).
+  - Both apply only to HTTP/2 and require `UPSTREAM_HTTP2=1`; the startup
+    banner shows `HTTP/2 开 (多路复用 · ping 40s/15s · 写超时 30s)`.
+  - Note the upstream/CDN edge (Cloudflare) may GOAWAY idle connections first;
+    the actual useful lifetime is environment-specific. Either way, dead
+    connections are detected by the ping or rebuilt on the next request without
+    affecting correctness.
 
 > Suggested rollout: enable the switch on one machine first and compare
 > (concurrency, TTFB percentiles, failure rate, behaviour when the proxy node
 > flaps); only consider making it the default if it clearly wins.
+
+### HTTP/3 (QUIC, off by default, direct connections only)
+
+Setting `UPSTREAM_HTTP3=1` or `--http3` makes the gateway talk HTTP/3 (QUIC,
+UDP 443) to the upstream via [quic-go](https://github.com/quic-go/quic-go)'s
+`http3.Transport`. When HTTP/3 is in effect the HTTP/2 switch and tuning
+options are ignored; connection reuse, TTFT timeout, stream idle watchdog and
+downstream-cancel accounting carry over unchanged (`http3_test.go` covers
+them).
+
+- **Direct connections only; ignored when an upstream proxy is configured.**
+  QUIC runs over UDP while Clash / HTTP CONNECT / SOCKS5 tunnels only carry
+  TCP. If `UPSTREAM_HTTP3=1` and an upstream proxy is enabled, startup logs a
+  warning and ignores HTTP/3, staying on HTTP/2 or HTTP/1.1 (the service still
+  starts). Use `--no-upstream-proxy` or leave `UPSTREAM_PROXY` unset, as in the
+  cloud-host direct deployment.
+- **Upstream endpoints must be `https://`.** QUIC only carries HTTPS; if any
+  endpoint (chat / responses / messages / models) uses `http://`, startup logs
+  a warning and ignores HTTP/3, falling back to HTTP/2 or HTTP/1.1 instead of
+  failing every request later with an unsupported-scheme error.
+- **Confirm UDP 443 works before enabling.** If a firewall drops QUIC, every
+  request fails in the connect stage with `stage=quic`; probe first or validate
+  on a temporary instance before switching production.
+- **Why it helps.** Concurrent streams to the same upstream share one QUIC
+  connection; QUIC loss recovery is per stream, so there is no single-TCP
+  head-of-line blocking as with HTTP/2 over TCP. The QUIC layer sends a PING
+  every 10s to keep the connection alive (protocol level, no upstream quota),
+  so thinking pauses do not force a new handshake.
+- **No automatic fallback.** With `UPSTREAM_HTTP3=1` and no proxy, all upstream
+  requests use h3; if QUIC is unavailable there is no fallback to h2/h1 — set
+  `UPSTREAM_HTTP3` back to `0` (or remove it) and restart to roll back.
+- **Same pool metric definitions as HTTP/2.** The first request records
+  `created`, later streams on the same QUIC connection record `reused`; `acq`
+  is the time from starting the request until a usable QUIC connection exists.
+  A cold-start burst also records exactly one `created`: the other requests
+  that waited on the same handshake are counted as `reused` (decided by
+  whether the request actually started the QUIC dial).
+- **Timeouts and retries.**
+  - The connect (QUIC handshake) timeout uses `UPSTREAM_TIMEOUT_CONNECT`
+    (`quic.Config.HandshakeIdleTimeout`); failures classify as `connect`, stage
+    `quic`, and timeouts are not retried (same as h1/h2).
+  - The response-header timeout uses `UPSTREAM_TIMEOUT_TTFT` via a wrapper, and
+    its timer **starts only after the QUIC connection is obtained** (handshake
+    done), matching h1/h2 `ResponseHeaderTimeout` so a slow handshake does not
+    eat into the TTFT budget: on timeout the stream is cancelled and classified
+    as `ttft`, stage `response`; the timer stops as soon as headers arrive, so
+    streaming reads are not affected.
+  - Stream idle watchdog and downstream-cancel accounting behave exactly as in
+    h1/h2.
+- **HTTP/2-only options do not apply.** `UPSTREAM_HTTP2_PING_*` and
+  `UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS` configure only the h2 transport; h3
+  relies on QUIC's own keepalive and flow control.
+- **No 0-RTT.** To avoid replaying non-idempotent chat requests, QUIC 0-RTT is
+  left disabled; every fresh handshake is a full 1-RTT.
 
 ### Upstream circuit breaker
 
@@ -1308,6 +1386,10 @@ simple-llm-router version
   --breaker-open SEC    fast-fail duration once tripped (default 15)
   --conn-retries N      retries on connect-stage failures (request not sent) (default 2; 0 = off)
   --http2               enable HTTP/2 multiplexing to the upstream (default off; concurrent requests share one TLS connection)
+  --http2-ping SEC      send a PING when an HTTP/2 connection is idle this many seconds (default 0 = off)
+  --http2-ping-timeout SEC  timeout waiting for the PING ACK (default 15; closes the connection)
+  --http2-write-timeout SEC timeout when no bytes can be written to an HTTP/2 connection (default 0 = off)
+  --http3               use HTTP/3 (QUIC) to the upstream (direct connections only; ignored when a proxy is set; overrides --http2)
   --access-key KEY      enable downstream access control (repeatable)
   --admin-key KEY       dashboard /api/* admin key, keep it separate (repeatable)
   --max-request-mb N    max request body size in MB (default 64)
@@ -1353,6 +1435,10 @@ Go's `flag` package accepts both `-port` and `--port`.
 | `UPSTREAM_BREAKER_THRESHOLD`, `UPSTREAM_BREAKER_OPEN_SECONDS` | breaker threshold and cooldown; `0` disables |
 | `UPSTREAM_CONN_RETRIES` | retries on connect-stage failures (request not sent), default 2, `0` disables |
 | `UPSTREAM_HTTP2` | enable HTTP/2 multiplexing to the upstream, off by default (HTTP/1.1 only); `1` enables, same as `--http2` |
+| `UPSTREAM_HTTP2_PING_SECONDS` | send a PING when an HTTP/2 connection is idle this many seconds, default 0 (off); needs `UPSTREAM_HTTP2=1` |
+| `UPSTREAM_HTTP2_PING_TIMEOUT_SECONDS` | seconds to wait for the PING ACK, default 15; closes the connection on timeout |
+| `UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS` | seconds without write progress before closing an HTTP/2 connection, default 0 (off); needs `UPSTREAM_HTTP2=1` |
+| `UPSTREAM_HTTP3` | use HTTP/3 (QUIC) to the upstream, off by default; direct connections only and endpoints must be `https://` (warns and ignores when an upstream proxy is set or an endpoint uses `http://`); overrides HTTP2 options; same as `--http3` |
 | `UPSTREAM_URL` | previous full-chat-URL alias; ignored when `UPSTREAM_BASE_URL` is set |
 | `OPENCODE_UPSTREAM`, `OPENCODE_UPSTREAM_MODELS`, other `OPENCODE_*` | legacy names, still honoured; generic names win on conflict |
 

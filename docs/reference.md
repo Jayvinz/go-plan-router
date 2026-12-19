@@ -685,7 +685,7 @@ simple-llm-router --log-mode debug --log-file app.log
 `conn=none` 是连连接都没拿到（DNS / 建连 / TLS / 代理握手），后面跟
 `stage=...` 细分：`dial` 直连建连失败、`proxy_dial` 连不上本地代理、
 `proxy_connect` 代理 CONNECT 握手失败、`proxy_socks` SOCKS5 握手失败、`tls`
-到目标的 TLS 握手被断开；建连阶段失败重试过仍失败时行尾还有 `tries=N`
+到目标的 TLS 握手被断开、`quic` HTTP/3（QUIC）握手失败；建连阶段失败重试过仍失败时行尾还有 `tries=N`
 （此时 `total=` 是含重试的累计耗时）。
 
 `[REQ ]` 行尾可能多出一段**会话血缘**，仅当客户端主动发了相关头时出现：
@@ -1008,7 +1008,7 @@ UPSTREAM_PROXY_ENABLED=0                      # 临时关掉，地址保留
 [proxy] 上游     https://api.example.com/v1/chat/completions
 [proxy] 上游代理 http://127.0.0.1:7890
 [proxy] 超时     建连 15s / 首字 65s / 流内 35s
-[proxy] 连接     池空闲 90s · TCP keepalive 开 · 建连重试 2 次 · HTTP/2 关 (HTTP/1.1 连接池)
+[proxy] 连接     池空闲 90s · TCP keepalive 开 · 建连重试 2 次 · 上游协议 HTTP/2 关 (HTTP/1.1 连接池)
 [proxy] 熔断     5 次连续失败 -> 快速失败 15s
 ```
 
@@ -1109,9 +1109,67 @@ ALPN 协商出 `h2`，同一上游的并发请求**共享一条 TLS 连接**（�
 - **建连阶段重试仍生效。** 还没协商出可用 h2 连接就失败（代理 CONNECT
   握手 / TLS 失败）依旧按 `UPSTREAM_CONN_RETRIES` 换新连接重试
   （`TestHTTP2RetriesConnStageFailure`）。
+- **空闲探活与写超时（可选，默认关）。** 交互式会话两轮之间常隔几分钟，
+  池空闲回收（默认 90s）到点就会关掉连接，间隔后的第一条请求又要重走
+  代理 CONNECT + TLS 握手（弱网下 0.5~5.9s，比 TTFB 还长）。
+  - `UPSTREAM_HTTP2_PING_SECONDS=40`（`--http2-ping`）：h2 连接空闲 40s
+    没收到任何帧就发 PING 帧探活 —— 这是协议层帧，不是 HTTP 请求，不耗
+    上游额度；`UPSTREAM_HTTP2_PING_TIMEOUT_SECONDS`（默认 15，`--http2-ping-timeout`）
+    内收不到 ACK 就关掉该连接，下一请求自动重建。配合把
+    `UPSTREAM_POOL_IDLE_SECONDS` 调到 300~600 使用，跨思考间隔可保住同一条
+    隧道连接，也能在隧道被中间层静默掐断时较快发现（而不是等下一个请求
+    拿旧连接卡到 TTFT 超时）。0 = 关闭（默认）。
+  - `UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS=30`（`--http2-write-timeout`）：
+    写数据毫无进展超过 30s 就关闭连接，给隧道半死时的请求体上传兜底。
+    0 = 关闭（默认）。
+  - 两者都只对 HTTP/2 生效，且需要同时打开 `UPSTREAM_HTTP2=1`；启动横幅
+    会显示 `HTTP/2 开 (多路复用 · ping 40s/15s · 写超时 30s)`。
+  - 注意上游/CDN 边缘（Cloudflare）可能先发 GOAWAY 回收空闲连接，实际能
+    保活多久需按部署环境实测；无论哪种情况，失效连接都会被探测或下一请求
+    自动重建，不影响正确性。
 
 > 建议的上线顺序：先在一台机器上打开开关对比（并发数、TTFB 分位、失败率、
 > 代理节点抖动时的表现），确认收益再考虑默认开启。
+
+### HTTP/3（QUIC，默认关闭，仅直连）
+
+`UPSTREAM_HTTP3=1` 或 `--http3` 打开后，网关改用 HTTP/3（QUIC，UDP 443）
+访问上游，基于 [quic-go](https://github.com/quic-go/quic-go) 的
+`http3.Transport`。HTTP3 生效时忽略 HTTP2 的开关与参数；连接复用、TTFT
+超时、流式 idle 看门狗、下游取消口径全部沿用（`http3_test.go` 覆盖）。
+
+- **只能直连，配了上游代理会被忽略。** QUIC 走 UDP，Clash / HTTP CONNECT /
+  SOCKS5 的隧道只搬 TCP。`UPSTREAM_HTTP3=1` 且启用了上游代理时，启动会打出
+  告警并忽略 HTTP/3，仍按 HTTP/2 或 HTTP/1.1 运行（不阻止启动）。需要
+  `--no-upstream-proxy` 或不配 `UPSTREAM_PROXY`，就像云主机直连部署那样。
+- **上游端点必须是 `https://`。** QUIC 只承载 HTTPS；端点（chat / responses /
+  messages / models）里只要有 `http://`，启动同样会告警并忽略 HTTP/3，
+  回落到 HTTP/2 或 HTTP/1.1，避免启动成功但每个请求才报 unsupported scheme。
+- **启用前先确认 UDP 443 通。** 若防火墙挡掉 QUIC，全部请求都会在建连阶段
+  `stage=quic` 失败；先探测或用临时实例验证再切换生产配置。
+- **收益。** 同一上游的并发流复用一条 QUIC 连接；QUIC 的丢包恢复是流级的，
+  没有 HTTP/2 over TCP 的单连接队头阻塞。QUIC 层每 10s 发一次 PING 保活
+  （协议层，不耗上游额度），跨思考间隔不用重握手。
+- **没有自动降级。** `UPSTREAM_HTTP3=1` 且无代理时所有上游请求都走 h3；
+  QUIC 不可用时不会自动回落到 h2/h1，把 `UPSTREAM_HTTP3` 设回 `0`（或删掉）
+  并重启即可回退。
+- **连接指标口径与 HTTP/2 相同。** 首条请求记 `created`，之后同一条 QUIC
+  连接上的流记 `reused`；`acq` 是从发起请求到拿到可用 QUIC 连接的时间。
+  冷启动时的并发突发也只记 1 个 `created`，其余等在同一次握手后拿到连接的
+  请求按 `reused` 记（以是否真正发起 QUIC 握手区分）。
+- **超时与重试。**
+  - 建连（QUIC 握手）超时取 `UPSTREAM_TIMEOUT_CONNECT`
+    （`quic.Config.HandshakeIdleTimeout`），失败归 `connect`、阶段 `quic`；
+    超时不重试（与 h1/h2 一致）。
+  - 等响应头超时取 `UPSTREAM_TIMEOUT_TTFT`，由包装层单独计时，且**从拿到
+    QUIC 连接（握手完成）后才开始**（与 h1/h2 的 `ResponseHeaderTimeout`
+    对齐，慢握手不挤占 TTFT 预算）：超时取消该流并归 `ttft`、阶段
+    `response`；拿到响应头后立即停表，不影响后续流式读取。
+  - 流式 idle 看门狗、下游取消不计失败等语义与 h1/h2 一致。
+- **h2 专属参数不生效。** `UPSTREAM_HTTP2_PING_*`、`UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS`
+  只配置在 h2 传输上；h3 使用 QUIC 自带的 keepalive 与流控。
+- **不做 0-RTT。** 为避免非幂等的对话请求被重放，不开启 QUIC 0-RTT；每次
+  重新握手都是完整的 1-RTT。
 
 ### 上游熔断
 
@@ -1205,6 +1263,10 @@ simple-llm-router version
   --breaker-open SEC    熔断后快速失败持续秒数 (默认 15)
   --conn-retries N      建连阶段失败（请求未发出）时的重试次数 (默认 2; 0 = 不重试)
   --http2               上游连接启用 HTTP/2 多路复用 (默认关; 并发共享一条 TLS 连接)
+  --http2-ping SEC      HTTP/2 连接空闲多少秒后发 PING 探活 (默认 0 = 关闭)
+  --http2-ping-timeout SEC  HTTP/2 PING 等待 ACK 的超时 (默认 15; 超时关闭该连接)
+  --http2-write-timeout SEC HTTP/2 写数据无进展超时 (默认 0 = 关闭)
+  --http3               上游改用 HTTP/3 (QUIC; 仅直连可用, 有上游代理时忽略; 生效时忽略 --http2)
   --access-key KEY      启用下游访问鉴权, 客户端需带该口令 (可重复)
   --admin-key KEY       面板 /api/* 管理口令, 建议与下游口令分开 (可重复)
   --max-request-mb N    单个请求体上限 MB (默认 64)
@@ -1250,6 +1312,10 @@ Go 的 `flag` 包同时接受 `-port` 和 `--port`，两种写法都对。
 | `UPSTREAM_BREAKER_THRESHOLD`、`UPSTREAM_BREAKER_OPEN_SECONDS` | 熔断阈值与冷却秒数，阈值 `0` = 关闭 |
 | `UPSTREAM_CONN_RETRIES` | 建连阶段失败（请求未发出）的重试次数，默认 2，`0` = 不重试 |
 | `UPSTREAM_HTTP2` | 上游连接启用 HTTP/2 多路复用，默认关（只走 HTTP/1.1）；`1` 开启，等价 `--http2` |
+| `UPSTREAM_HTTP2_PING_SECONDS` | HTTP/2 连接空闲多少秒后发 PING 探活，默认 0（关闭）；需 `UPSTREAM_HTTP2=1` |
+| `UPSTREAM_HTTP2_PING_TIMEOUT_SECONDS` | PING 等待 ACK 的超时秒数，默认 15；超时关闭该连接 |
+| `UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS` | HTTP/2 写数据无进展超时秒数，默认 0（关闭）；需 `UPSTREAM_HTTP2=1` |
+| `UPSTREAM_HTTP3` | 上游改用 HTTP/3（QUIC），默认关；仅直连可用且上游须为 `https://`，配了上游代理或端点含 `http://` 会被告警并忽略；生效时忽略 HTTP2 设置，等价 `--http3` |
 | `UPSTREAM_URL` | 上一版的完整 chat 地址别名，仍兼容；有 `UPSTREAM_BASE_URL` 时忽略 |
 | `OPENCODE_UPSTREAM`、`OPENCODE_UPSTREAM_MODELS` 等 `OPENCODE_*` | 老名，仍兼容；与通用名冲突时通用名优先 |
 

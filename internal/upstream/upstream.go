@@ -24,6 +24,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/quic-go/quic-go/http3"
+
 	"github.com/Jayvinz/simple-llm-router/internal/config"
 )
 
@@ -114,12 +116,28 @@ type Config struct {
 	//
 	// 中间隔着 HTTP CONNECT / SOCKS5 代理层也不影响：代理只搬 TCP 字节，
 	// TLS 握手与 ALPN 是端到端协商的。但 HTTP/3 (QUIC) 走 UDP，穿过 CONNECT
-	// 隧道不可用，这里也不支持。
+	// 隧道不可用；要走 HTTP/3 请用 Config.HTTP3（仅直连部署可用）。
 	//
 	// 注意弱网下有一条真实代价：同一 host 的并发流共享一条 TCP 连接，链路
 	// 丢包/抖动造成的队头阻塞会同时卡住所有流；HTTP/1.1 每条请求独立连接，
 	// 慢请求互不影响。默认关闭就是留给实测后再决定。
 	HTTP2 bool
+	// HTTP2Ping 是 h2 连接空闲多久没收到帧就发 PING 探活（0 = 关闭）；
+	// HTTP2PingTimeout 是等 PING ACK 的超时（0 用 Go 默认 15s）；
+	// HTTP2WriteTimeout 是写数据无进展超时（0 = 关闭）。三者在 HTTP2 关闭时无效。
+	HTTP2Ping         time.Duration
+	HTTP2PingTimeout  time.Duration
+	HTTP2WriteTimeout time.Duration
+	// HTTP3 为 true 时上游连接改用 HTTP/3（QUIC，UDP 443），语义同 HTTP2 的
+	// 多路复用，但走的是 QUIC 的流级复用 + 无队头阻塞的丢包恢复。
+	//
+	// 只支持直连：QUIC 走 UDP，HTTP CONNECT / SOCKS5 代理隧道只承载 TCP，
+	// 因此同时配置了上游代理（Proxy.Enabled）时会忽略 HTTP3（仍按 HTTP2 /
+	// HTTP1.1 运行，config.Parse 会给出告警）。HTTP3 生效时忽略 HTTP2 设置。
+	// 超时与看门狗语义沿用现有字段：ConnectTimeout 作为 QUIC 握手超时，
+	// TTFTimeout 由 doOnce 外的包装层单独限制等响应头，IdleTimeout 由流式
+	// 读取看门狗负责。
+	HTTP3 bool
 }
 
 // Response 是一次上游响应的元信息 + 可读 body。
@@ -295,6 +313,7 @@ func (b *Breaker) State() map[string]any {
 type Client struct {
 	cfg       Config
 	transport *http.Transport
+	h3        *http3.Transport
 	http      *http.Client
 
 	mu       sync.Mutex
@@ -316,6 +335,17 @@ func New(cfg Config) *Client {
 		dialer.KeepAlive = -1
 	}
 	d := &proxyDialer{cfg: cfg, base: dialer}
+	// TLS 配置两份传输（HTTP/1.1+HTTP/2 的 Transport 与 HTTP/3）共用同一个对象：
+	// 会话缓存只有一份，测试里在首次请求前改 InsecureSkipVerify 也能同时生效。
+	tlsCfg := &tls.Config{
+		// 会话复用：TLS 1.3 走 PSK、1.2 走 session ticket，重连时省掉整轮
+		// 握手。Go 默认**不**开客户端会话缓存，所以不加这行的话，每条新
+		// 连接都要重新握手 —— 而握手正是弱网里最脆的一段（实测同一个网关
+		// 握手 0.5~5.9s，TTFB 才 0.6s）。连接池能复用当然最好，但池空之后
+		// 第一条连接必然要握，会话缓存让那一次也只花 1 个 RTT 而不是 2 个。
+		ClientSessionCache: tls.NewLRUClientSessionCache(128),
+		MinVersion:         tls.VersionTLS12,
+	}
 	c.transport = &http.Transport{
 		DialContext:           d.DialContext,
 		MaxIdleConns:          cfg.MaxIdlePerHost * 4,
@@ -333,15 +363,7 @@ func New(cfg Config) *Client {
 		// （created/reused）、idle 看门狗与连接池空闲回收在 h2 下语义不变，
 		// 已由 http2_test.go 覆盖。
 		ForceAttemptHTTP2: cfg.HTTP2,
-		TLSClientConfig: &tls.Config{
-			// 会话复用：TLS 1.3 走 PSK、1.2 走 session ticket，重连时省掉整轮
-			// 握手。Go 默认**不**开客户端会话缓存，所以不加这行的话，每条新
-			// 连接都要重新握手 —— 而握手正是弱网里最脆的一段（实测同一个网关
-			// 握手 0.5~5.9s，TTFB 才 0.6s）。连接池能复用当然最好，但池空之后
-			// 第一条连接必然要握，会话缓存让那一次也只花 1 个 RTT 而不是 2 个。
-			ClientSessionCache: tls.NewLRUClientSessionCache(128),
-			MinVersion:         tls.VersionTLS12,
-		},
+		TLSClientConfig:   tlsCfg,
 	}
 	if !cfg.HTTP2 {
 		// 空 map 是 net/http 文档里"显式禁用 HTTP/2"的写法：即使上游 ALPN
@@ -352,8 +374,28 @@ func New(cfg Config) *Client {
 	// 内置的 HTTP/2 实现：通过上面的 DialContext 先拿到 TCP（直连 / CONNECT
 	// 隧道 / SOCKS5 隧道），再由 Transport 自己握手并把 ALPN h2 的连接升级
 	// 成多路复用。代理层全程只搬字节，不参与 TLS 与 ALPN 协商。
+	//
+	// 探活（SendPingTimeout）与写超时（WriteByteTimeout）是 HTTP2Config 里
+	// 的客户端字段：空闲到点由 h2 实现自己发 PING 帧（不是 HTTP 请求，
+	// 不耗上游额度），收不到 ACK 就关掉这条连接，下一次请求自动重建；
+	// 写超时则在隧道半死、数据写不动时兜底。都只在 HTTP2 打开时配置。
+	if cfg.HTTP2 && (cfg.HTTP2Ping > 0 || cfg.HTTP2WriteTimeout > 0) {
+		c.transport.HTTP2 = &http.HTTP2Config{
+			SendPingTimeout:  cfg.HTTP2Ping,
+			PingTimeout:      cfg.HTTP2PingTimeout,
+			WriteByteTimeout: cfg.HTTP2WriteTimeout,
+		}
+	}
+	// HTTP3 生效时整条上游请求改走 QUIC（忽略 HTTP2 设置）；代理隧道过不了
+	// UDP，所以配置了上游代理时不用 h3，仍按 HTTP2 / HTTP1.1 走。
+	var rt http.RoundTripper = c.transport
+	if cfg.HTTP3 && !cfg.Proxy.Enabled {
+		h3tr, h3rt := newHTTP3Transport(cfg, tlsCfg)
+		c.h3 = h3tr
+		rt = h3rt
+	}
 	c.http = &http.Client{
-		Transport: c.transport,
+		Transport: rt,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -417,7 +459,12 @@ func msDur(d time.Duration) float64 {
 }
 
 // Close 关掉空闲连接。
-func (c *Client) Close() { c.transport.CloseIdleConnections() }
+func (c *Client) Close() {
+	c.transport.CloseIdleConnections()
+	if c.h3 != nil {
+		_ = c.h3.Close()
+	}
+}
 
 // Do 发一次请求。body 必须是完整字节（上游请求体在内存里本来就只有一份）。
 //
@@ -481,12 +528,23 @@ func (c *Client) doOnce(ctx context.Context, method, rawURL string,
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	var reused bool
+	var reused, dialStarted bool
 	var acqStart, hdrAt time.Time
 	start := time.Now()
 	trace := &httptrace.ClientTrace{
+		// HTTP/3（quic-go）并发冷启动时只有真正发起握手的那个请求会收到
+		// ConnectStart/TLSHandshakeStart，其余等在同一次握手上的请求拿到
+		// GotConn 时 Reused 仍是 false；用 dialStarted 区分：没发起拨号却
+		// 拿到连接说明连接是共享来的，按 reused 记，口径与 h2 一致。
+		// h1/h2 不走这段逻辑，仍以 GotConn.Reused 为准。
+		ConnectStart:      func(string, string) { dialStarted = true },
+		TLSHandshakeStart: func() { dialStarted = true },
 		GotConn: func(info httptrace.GotConnInfo) {
-			reused = info.Reused
+			if c.h3 != nil {
+				reused = !dialStarted
+			} else {
+				reused = info.Reused
+			}
 			acqStart = time.Now()
 		},
 		GotFirstResponseByte: func() { hdrAt = time.Now() },
@@ -504,6 +562,11 @@ func (c *Client) doOnce(ctx context.Context, method, rawURL string,
 			re.ConnMs = msDur(acqStart.Sub(start))
 		}
 		re.Stage = failureStage(err, re.GotConn, callerGone)
+		if c.h3 != nil && !re.GotConn && re.Stage == "tls" {
+			// h3 下拿不到连接的错误都出在 QUIC 握手 / UDP 建连，不存在 TCP 层
+			// 或代理握手；单独标成 quic，日志里能和 h1/h2 的 tls 阶段区分开。
+			re.Stage = "quic"
+		}
 		if !callerGone {
 			if kind, ok := IsTimeout(err); ok {
 				// 还没拿到连接就超时是建连超时（connect），拿到连接后是等响应头超时。
