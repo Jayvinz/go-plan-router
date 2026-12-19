@@ -23,15 +23,16 @@ const (
 
 	// Version 是程序版本，同时写进 .instance.json、/health 与启动横幅。
 	//
-	// 这是以 simple-llm-router 名义发的第一个正式版本，所以回到 1.0.0。
-	// Go 重写期间内部用过 6.0.0（承接 Python 版的 5.x），但那段从未对外发布；
-	// 对外只有 v0.1.0（Python 时代）与这次的 v1.0.0，版本线不该出现断层。
-	Version = "1.0.0"
+	// v1.0.0 是改名 simple-llm-router 后的第一个正式版本；v1.1.0 增加上游
+	// HTTP/2 多路复用、HTTP/3 (QUIC) 开关与 HTTP/2 探活/写超时。Go 重写期间
+	// 内部用过 6.0.0（承接 Python 版的 5.x），从未对外发布；对外版本线是
+	// v0.1.0（Python 时代）→ v1.0.0 → v1.1.0，不该出现断层。
+	Version = "1.1.0"
 	// AppName 是程序标识：写进 /health 的 app 字段，端口探查靠它识别
 	// "这是本程序的实例"（配了口令后匿名 /health 只回 ok+app）。
 	AppName = "simple-llm-router"
 	// UserAgent 是 identity=generic 时打给上游的 UA。
-	UserAgent = "simple-llm-router/1.0"
+	UserAgent = "simple-llm-router/1.1"
 )
 
 // ProxyConfig 描述上游网络代理（只影响打给上游的流量，不影响本机监听）。

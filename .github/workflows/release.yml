@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to release (e.g. v1.0.0)"
+        description: "Tag to release (e.g. v1.1.0)"
         required: true
 
 permissions:
@@ -92,8 +92,20 @@ jobs:
             单文件二进制，`CGO_ENABLED=0`，无运行时依赖。
 
             **关于版本号**：`v1.0.0` 是改名 `simple-llm-router` 后的第一个正式
-            版本。Go 重写期间内部版本串用过 6.0.0（承接 Python 版的 5.x），但
-            从未对外发布；对外只有 `v0.1.0`（Python 时代）与这次的 `v1.0.0`。
+            版本；`v1.1.0` 新增上游 HTTP/2 多路复用与 HTTP/3 (QUIC) 开关（默认
+            关闭，可分别用 `UPSTREAM_HTTP2=1` / `UPSTREAM_HTTP3=1` 或 `--http2` /
+            `--http3` 开启）。
+
+            **v1.1.0 主要更新**：
+            - 上游 HTTP/2 多路复用开关（默认关，`--http2`）：同一上游的并发请求共享
+              一条 TLS 连接；可选 `UPSTREAM_HTTP2_PING_SECONDS` /
+              `UPSTREAM_HTTP2_PING_TIMEOUT_SECONDS` / `UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS`
+              做协议层探活与写超时。经 Clash 等 HTTP CONNECT 代理时同样生效。
+            - 上游 HTTP/3 (QUIC) 开关（默认关，`--http3`，仅直连且上游为 `https://`
+              时生效）：基于 quic-go，流级丢包恢复、无 TCP 队头阻塞；配了上游代理或
+              非 https 端点会告警并忽略，无自动降级。
+            - 连接池指标修正：HTTP/3 冷启动并发突发只记 1 个 `created`，其余按
+              `reused` 记；等响应头超时从拿到连接后才开始计时，不挤占 TTFT 预算。
 
             解压后直接运行；`scripts/start.sh` / `scripts/start.bat` 会先确认
             二进制存在再启动。配置见 `README.md`，完整选项见 `docs/reference.md`。
