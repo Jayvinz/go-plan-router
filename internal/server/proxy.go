@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -147,6 +148,69 @@ func (s *Server) pickUpstreamKey(w http.ResponseWriter, caller, sid string) (acq
 	return acquireResult{Key: e.Key, Kid: e.Kid, Caller: caller, Entry: e}, true
 }
 
+// forwardTransparent 是透明转发（count_tokens、Google 的 countTokens / models /
+// embedContent 等不记账接口）的公共后半段：选 key、过熔断、发上游、把响应
+// 原样写回。鉴权、读体、解析与会话 id 由调用方先完成；不写指标库。
+func (s *Server) forwardTransparent(w http.ResponseWriter, r *http.Request,
+	caller, sid, tag, method, endpoint, breakerKey string,
+	payload []byte, proto string) {
+	acq, ok := s.pickUpstreamKey(w, caller, sid)
+	if !ok {
+		return
+	}
+	breaker := s.client.BreakerFor(breakerKey)
+	if allowed, wait := breaker.Allow(); !allowed {
+		secs := int(wait.Seconds() + 0.5)
+		if secs < 1 {
+			secs = 1
+		}
+		s.writeErr(w, 503, fmt.Sprintf("upstream temporarily unavailable, retry in %ds", secs),
+			"upstream_unavailable")
+		return
+	}
+	headers := s.upstreamHeaders(r, proto, acq.Key, sid, false)
+	resp, err := s.client.Do(r.Context(), method, endpoint, payload, headers)
+	if err != nil {
+		// 下游已经走了：不是上游的问题，不计熔断，也没有必要再写响应。
+		if callerCanceled(r, err) {
+			breaker.ReleaseProbe()
+			return
+		}
+		s.logUpstreamFailure(tag, err)
+		breaker.RecordFailure()
+		kind, isTimeout := upstream.IsTimeout(err)
+		if isTimeout {
+			s.writeErr(w, 504, fmt.Sprintf("upstream %s timeout", kind),
+				"upstream_timeout")
+		} else {
+			s.writeErr(w, 502, "upstream request failed", "upstream_error")
+		}
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, readErr := s.client.ReadAll(resp.Body, s.opts.TimeoutTTFT)
+	if readErr != nil {
+		if callerCanceled(r, readErr) {
+			breaker.ReleaseProbe()
+			return
+		}
+		s.logUpstreamFailure(tag, readErr)
+		breaker.RecordFailure()
+		s.writeErr(w, 502, "upstream response read failed", "upstream_error")
+		return
+	}
+	if resp.Status == 502 || resp.Status == 503 || resp.Status == 504 {
+		breaker.RecordFailure()
+	} else {
+		breaker.RecordSuccess()
+	}
+	ctype := resp.Header.Get("Content-Type")
+	if ctype == "" {
+		ctype = "application/json"
+	}
+	s.writeRaw(w, resp.Status, data, ctype, nil)
+}
+
 // handleCountTokens 透明转发 /v1/messages/count_tokens，不记账。
 //
 // Claude Code 每轮都会先问一次上下文长度再决定要不要压缩。它走的是 Anthropic
@@ -176,74 +240,19 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 	sig := s.reg.BuildSig(view)
 	model, _ := body["model"].(string)
 	sid, _ := s.reg.Resolve(sig, model, session.Affinity(r.Header))
-
-	acq, ok := s.pickUpstreamKey(w, caller, sid)
-	if !ok {
-		return
-	}
-	endpoint := strings.TrimRight(s.opts.Endpoints.Messages, "/") + "/count_tokens"
-	breaker := s.client.BreakerFor(endpoint)
-	if allowed, wait := breaker.Allow(); !allowed {
-		secs := int(wait.Seconds() + 0.5)
-		if secs < 1 {
-			secs = 1
-		}
-		s.writeErr(w, 503, fmt.Sprintf("upstream temporarily unavailable, retry in %ds", secs),
-			"upstream_unavailable")
-		return
-	}
 	payload := raw
 	if modified {
 		var mErr error
 		payload, mErr = marshalJSONNoEscape(body)
 		if mErr != nil {
-			breaker.ReleaseProbe()
 			s.writeErr(w, 400, "invalid json: "+mErr.Error(), "invalid_request_error")
 			return
 		}
 	}
+	endpoint := strings.TrimRight(s.opts.Endpoints.Messages, "/") + "/count_tokens"
 	// count_tokens 是 Messages 协议族的一员, 同样需要 anthropic-version。
-	headers := s.upstreamHeaders(r, usage.ProtoMessages, acq.Key, sid, false)
-	resp, err := s.client.Do(r.Context(), "POST", endpoint, payload, headers)
-	if err != nil {
-		// 下游已经走了：不是上游的问题，不计熔断，也没有必要再写响应。
-		if callerCanceled(r, err) {
-			breaker.ReleaseProbe()
-			return
-		}
-		s.logUpstreamFailure("count_tokens", err)
-		breaker.RecordFailure()
-		kind, isTimeout := upstream.IsTimeout(err)
-		if isTimeout {
-			s.writeErr(w, 504, fmt.Sprintf("upstream %s timeout", kind),
-				"upstream_timeout")
-		} else {
-			s.writeErr(w, 502, "upstream request failed", "upstream_error")
-		}
-		return
-	}
-	defer func() { _ = resp.Body.Close() }()
-	data, readErr := s.client.ReadAll(resp.Body, s.opts.TimeoutTTFT)
-	if readErr != nil {
-		if callerCanceled(r, readErr) {
-			breaker.ReleaseProbe()
-			return
-		}
-		s.logUpstreamFailure("count_tokens", readErr)
-		breaker.RecordFailure()
-		s.writeErr(w, 502, "upstream response read failed", "upstream_error")
-		return
-	}
-	if resp.Status == 502 || resp.Status == 503 || resp.Status == 504 {
-		breaker.RecordFailure()
-	} else {
-		breaker.RecordSuccess()
-	}
-	ctype := resp.Header.Get("Content-Type")
-	if ctype == "" {
-		ctype = "application/json"
-	}
-	s.writeRaw(w, resp.Status, data, ctype, nil)
+	s.forwardTransparent(w, r, caller, sid, "count_tokens", "POST", endpoint,
+		endpoint, payload, usage.ProtoMessages)
 }
 
 // protocolHeaders 是唯一允许从下游透传到上游的请求头白名单。
@@ -251,15 +260,27 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 // 为什么必须透传: Messages API 的 anthropic-version 是协议必填项, 缺了严格的
 // 上游直接 400 (实测 amr-link 就是这个行为) —— 而 Claude 系客户端每一轮都会带
 // 它。anthropic-beta / openai-beta 是功能开关, 丢了不会报错, 只会让新特性静默
-// 失效, 更难查。
+// 失效, 更难查。x-goog-api-client 是 Google SDK 的客户端标识, 仅作诊断用。
 //
-// 为什么只有这三个: Authorization / x-api-key 由服务端持有的 key 决定, 绝不能让
-// 客户端覆盖; Accept / Content-Type / Content-Length / User-Agent 由我们自己定,
-// 透传会和上游压缩、流式判定打架。
-var protocolHeaders = []string{"anthropic-version", "anthropic-beta", "openai-beta"}
+// 为什么只有这几个: Authorization / x-api-key / x-goog-api-key 由服务端持有的
+// key 决定, 绝不能让客户端覆盖; Accept / Content-Type / Content-Length /
+// User-Agent 由我们自己定, 透传会和上游压缩、流式判定打架。
+var protocolHeaders = []string{"anthropic-version", "anthropic-beta", "openai-beta", "x-goog-api-client"}
 
 // anthropicDefaultVersion 是 Messages API 的协议版本常量。
 const anthropicDefaultVersion = "2023-06-01"
+
+// isGoogleAPIHost 判断上游是不是 Google 官方 Gemini API。它把 API key 放进
+// Authorization: Bearer 会被当成 OAuth 令牌而 401，只认 x-goog-api-key / ?key=。
+func isGoogleAPIHost(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "generativelanguage.googleapis.com" ||
+		strings.HasSuffix(host, ".googleapis.com")
+}
 
 // upstreamHeaders 是打给上游的请求头。
 func (s *Server) upstreamHeaders(r *http.Request, proto, key, sid string, stream bool) map[string]string {
@@ -268,10 +289,16 @@ func (s *Server) upstreamHeaders(r *http.Request, proto, key, sid string, stream
 		accept = "text/event-stream, application/json"
 	}
 	h := map[string]string{
-		"Authorization":   "Bearer " + key,
 		"Content-Type":    "application/json",
 		"Accept":          accept,
 		"Accept-Encoding": "identity",
+	}
+	// Google 官方 API 只认 x-goog-api-key（Bearer 会被当 OAuth 令牌）；OpenCode
+	// 网关与通用中转站照旧用 Authorization: Bearer。
+	if proto == usage.ProtoGoogle && isGoogleAPIHost(s.opts.Endpoints.Google) {
+		h["x-goog-api-key"] = key
+	} else {
+		h["Authorization"] = "Bearer " + key
 	}
 	// 客户端身份：默认是 OpenCode CLI 的指纹（UA + x-opencode-client/project），
 	// 让上游按它熟悉的样子处理请求。想以本程序自己的身份出现就用
@@ -309,16 +336,23 @@ type timing struct {
 	genMs  *float64
 }
 
-// handleProxy 是三套协议共用的转发主路径。
+// handleProxy 是四套协议共用的转发主路径。
 //
-// 三套协议的差异只有一处：消息列表怎么取（chat 用 messages，responses 用
-// input[]，messages 用 Anthropic 的 content block[]）。会话识别、缓存诊断、
-// 模态统计、记账、重试全部共用。
+// 各协议的差异只有一处：消息列表怎么取（chat 用 messages，responses 用
+// input[]，messages 用 Anthropic 的 content block[]，google 用 Gemini 的
+// contents[] / interactions 的 input）。会话识别、缓存诊断、模态统计、记账、
+// 重试全部共用。
 func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto string) {
 	tStart := time.Now()
 	// 访问鉴权必须在读 body / 解析 / 算会话指纹之前：否则开了口令后，未认证
 	// 的请求仍能让代理分配内存、算哈希，甚至往库里写 conv_prefix。
-	caller, ok := s.gate(w, r)
+	var caller string
+	var ok bool
+	if proto == usage.ProtoGoogle {
+		caller, ok = s.gateGoogle(w, r)
+	} else {
+		caller, ok = s.gate(w, r)
+	}
 	if !ok {
 		return
 	}
@@ -348,6 +382,15 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 
 	stream, _ := body["stream"].(bool)
 	model, _ := body["model"].(string)
+	var googleInfo googleReqInfo
+	if proto == usage.ProtoGoogle {
+		suffix, _ := googlePathSuffix(r.URL.Path)
+		googleInfo = parseGoogleRequest(suffix, body, r.URL.Query())
+		stream = googleInfo.stream
+		if googleInfo.model != "" {
+			model = googleInfo.model
+		}
+	}
 
 	var view []any
 	switch proto {
@@ -355,6 +398,8 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 		view = session.ResponsesView(body)
 	case usage.ProtoMessages:
 		view = session.MessagesView(body)
+	case usage.ProtoGoogle:
+		view = googleView(googleInfo.suffix, body)
 	default:
 		view, _ = body["messages"].([]any)
 	}
@@ -458,7 +503,12 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 	}
 
 	endpoint := s.endpointFor(proto)
-	breaker := s.client.BreakerFor(endpoint)
+	breakerKey := endpoint
+	if proto == usage.ProtoGoogle {
+		breakerKey = strings.TrimRight(s.opts.Endpoints.Google, "/")
+		endpoint = googleUpstreamURL(s.opts.Endpoints.Google, googleInfo.suffix, r.URL.RawQuery)
+	}
+	breaker := s.client.BreakerFor(breakerKey)
 	// 熔断: 上游整体不可用时快速失败，不让每个请求都排队撞满超时。放在 key
 	// 已选定、rowid 已建之后 —— 面板能看到这条 503，也能正确归账到当时选中的
 	// key。Retry-After 让守规矩的客户端自己退避。

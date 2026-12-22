@@ -1,4 +1,4 @@
-// Package server 是 HTTP 层：三套协议原样转发 + 面板 API。
+// Package server 是 HTTP 层：四套协议原样转发 + 面板 API。
 package server
 
 import (
@@ -136,6 +136,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleGet(w, r)
 	case http.MethodPost:
 		s.handlePost(w, r)
+	case http.MethodDelete:
+		if suffix, ok := googlePathSuffix(r.URL.Path); ok {
+			if !googleSuffixSafe(suffix) {
+				s.writeErr(w, 404, "not found", "proxy_error")
+				return
+			}
+			s.handleGoogleTransparent(w, r, suffix)
+			return
+		}
+		s.writeErr(w, 405, "method not allowed", "invalid_request_error")
 	default:
 		s.writeErr(w, 405, "method not allowed", "invalid_request_error")
 	}
@@ -165,35 +175,43 @@ func bearerToken(authHeader string) string {
 //
 // 逐项比对不提前返回：key 数量是个位数，这点开销可以忽略，但能避免按字节
 // 提前返回造成的计时侧信道。
-func matchAny(keys []string, authHeader string) bool {
+func matchAnyToken(keys []string, token string) bool {
 	if len(keys) == 0 {
 		return true
 	}
-	raw := bearerToken(authHeader)
-	if raw == "" {
+	if token == "" {
 		return false
 	}
 	ok := false
 	for _, k := range keys {
-		if subtle.ConstantTimeCompare([]byte(raw), []byte(k)) == 1 {
+		if subtle.ConstantTimeCompare([]byte(token), []byte(k)) == 1 {
 			ok = true
 		}
 	}
 	return ok
 }
 
-// checkKeys 比对指定口令表，返回错误信息（空串表示放行）。
-func checkKeys(keys []string, authHeader, label string) string {
+func matchAny(keys []string, authHeader string) bool {
+	return matchAnyToken(keys, bearerToken(authHeader))
+}
+
+// checkToken 比对指定口令表，返回错误信息（空串表示放行）。
+func checkToken(keys []string, token, label string) string {
 	if len(keys) == 0 {
 		return ""
 	}
-	if bearerToken(authHeader) == "" {
+	if token == "" {
 		return label + " required: set an Authorization header to Bearer <key>"
 	}
-	if matchAny(keys, authHeader) {
+	if matchAnyToken(keys, token) {
 		return ""
 	}
 	return "invalid " + label
+}
+
+// checkKeys 比对指定口令表，返回错误信息（空串表示放行）。
+func checkKeys(keys []string, authHeader, label string) string {
+	return checkToken(keys, bearerToken(authHeader), label)
 }
 
 // checkAccess 比对下游访问口令（/v1/*）。

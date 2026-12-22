@@ -634,7 +634,8 @@ function rowText(x){
   const prompt = n(x.prompt_tokens), cached = n(x.cached_tokens);
   const rate = prompt ? cached / prompt * 100 : 0;
   const proto = x.protocol === 'responses' ? 'responses'
-              : x.protocol === 'messages' ? 'messages' : 'chat';
+              : x.protocol === 'messages' ? 'messages'
+              : x.protocol === 'google' ? 'google' : 'chat';
   const stamp = x.stamp || '';
   const out = [];
   out.push(`[CACHE] 缓存排查 ${stamp} · rid=${x.rid}`);
@@ -1096,7 +1097,7 @@ async function tick(){
         <td class="l dim">${esc(x.time)}</td>
         <td class="l">${esc(x.model)}</td>
         <td class="l dim" title="${esc(x.key_id||'')}">${esc(keyName(x.key_id))}</td>
-        <td class="l"><span class="pill ${x.stream?'s':'n'}">${x.stream?'流式':'普通'}</span>${x.protocol==='responses'?'<span class="pill mm" title="/v1/responses">resp</span>':(x.protocol==='messages'?'<span class="pill mm" title="/v1/messages">msg</span>':'')}</td>
+        <td class="l"><span class="pill ${x.stream?'s':'n'}">${x.stream?'流式':'普通'}</span>${x.protocol==='responses'?'<span class="pill mm" title="/v1/responses">resp</span>':(x.protocol==='messages'?'<span class="pill mm" title="/v1/messages">msg</span>':(x.protocol==='google'?'<span class="pill mm" title="/v1beta">gem</span>':''))}</td>
         <td class="l">${tags}</td>
         <td class="${cls}">${st}</td>
         <td class="g ${x.ttft_ms==null?'dim':''}">${x.ttft_ms==null?'—':durParts(x.ttft_ms).join('')}</td>

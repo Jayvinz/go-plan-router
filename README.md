@@ -5,9 +5,10 @@
 > **项目目的**：为整合 OpenCode Go、CommandCode Gota、OpenDesign Go 等多家套餐而生 ——
 > 用一个本地网关统一调度多个 key、网络出口与协议，把分散的套餐额度汇聚成**低成本、量大管饱的 DeepSeek token**。
 
-本地 LLM 路由层：把 OpenAI chat、OpenAI Responses、Anthropic Messages 三套协议
-**原样**路由到上游各自的原生端点 —— 不翻译协议、不改请求体，只补客户端表单填不进去
-的请求头。附一个本地看板：token、延迟、提示词缓存命中率与 miss 归因。
+本地 LLM 路由层：把 OpenAI chat、OpenAI Responses、Anthropic Messages、Google Gemini
+原生 v1beta 四套协议 **原样**路由到上游各自的原生端点 —— 不翻译协议、不改请求体，
+只补客户端表单填不进去的请求头。附一个本地看板：token、延迟、提示词缓存命中率与
+miss 归因。
 
 对任意 OpenAI / Anthropic 兼容上游成立；**OpenCode Go 有专项支持**，见下。
 
@@ -16,7 +17,8 @@
 ```
 你的客户端 ──▶ /v1/chat/completions ─┐
            ──▶ /v1/responses        ─┼──▶ 上游（OpenCode Go 或任意兼容网关）
-           ──▶ /v1/messages         ─┘
+           ──▶ /v1/messages         ─┤
+           ──▶ /v1beta/...          ─┘
                         │
                         ├─ 看板     http://127.0.0.1:45104/
                         └─ 指标库   metrics.db (SQLite, 重启不丢)
@@ -28,7 +30,7 @@
 
 | | 做什么 | 为什么值得单独说 |
 |---|---|---|
-| **三协议原样转发** | chat / responses / messages 按路径各走自己的原生端点，请求体逐字节透传 | 不做协议互译，就没有"翻译时丢字段"这类问题；上游支持什么，客户端就拿到什么 |
+| **四协议原样转发** | chat / responses / messages / Google v1beta 按路径各走自己的原生端点，请求体逐字节透传 | 不做协议互译，就没有"翻译时丢字段"这类问题；上游支持什么，客户端就拿到什么。Gemini 系模型（如 `gemini-4-argon`）只认 Google 原生协议，也能直接接 |
 | **OpenCode Go 专项支持** | auto 推断到 opencode.ai 时自动补 `x-opencode-session`，并提供四种会话键派生模式 | 这个头客户端表单填不进去；缺了它接不上，缺了稳定的键则缓存命中率归零、成本 5–25 倍 |
 | **客户端身份可切换** | 14 个内置预设（Claude Code / Codex / Cursor / Trae / Qoder / 反重力 …），`--client-identity` 一条切换 | 上游按客户端指纹决定放不放行；换身份不用改代码，也能只改版本号 |
 | **弱网优先** | 建连 / 首字 / 流内 idle 三段独立超时、按 host 熔断、流内看门狗、key 池自动换 key 重试 | 一个 600s 的"总超时"分不清"上游挂了"和"链路抖了一下"；分段之后能说清卡在哪一段 |
@@ -44,7 +46,7 @@
 
 那个表单只有三个字段 —— 接口地址、API key、模型名 —— 没有任何地方能加一个请求头。
 而 OpenCode Go 要求带 `x-opencode-session`，所以**根本接不上**。请求体从来不是问题：
-两边都是 HTTP + JSON，body 可以逐字节送过去（三套协议各自都有原生端点，不需要谁翻译
+两边都是 HTTP + JSON，body 可以逐字节送过去（四套协议各自都有原生端点，不需要谁翻译
 成谁）；缺的东西严格只存在于请求头里。
 
 这个头干两件不同的事，值得分开看：
@@ -56,7 +58,7 @@
 
 > 上表的「5–25 倍」只对 chat / responses 成立 —— 它们的上游缓存按 session 命名。
 > `messages` 按 `cache_control` 断点的内容走，换 session 不丢缓存，见
-> [三协议对照](docs/protocols.md#4-缓存归属最反直觉的一条)。
+> [四协议对照](docs/protocols.md#4-缓存归属最反直觉的一条)。
 
 所以必须有个进程夹在中间：接下一个请求、把头加上、发给上游、再把回答流式转回来。
 看板、统计、缓存诊断都长在它上面 —— 请求既然过了你自己的进程，顺手记一下就是。
@@ -144,6 +146,7 @@ cp /path/to/repo/.env.example .env      # Windows 用 copy
 [proxy] 模型地址 http://127.0.0.1:45104/v1/chat/completions
 [proxy] 响应端点 http://127.0.0.1:45104/v1/responses  -> .../openai/v1/responses
 [proxy] 消息端点 http://127.0.0.1:45104/v1/messages   -> .../anthropic/v1/messages
+[proxy] Google端点 http://127.0.0.1:45104/v1beta     -> .../google/v1beta
 [proxy] 日志     prod -> (仅控制台)
 [proxy] 缓存诊断 已开启
 ```
@@ -302,20 +305,25 @@ Cline、Continue、LiteLLM、各种编辑器的 OpenAI 接入都能用。
 | `POST /v1/responses` | 同一套转发，走 OpenAI Responses 协议 |
 | `POST /v1/messages` | 同一套转发，走 Anthropic Messages 协议 |
 | `POST /v1/messages/count_tokens` | 上下文计数，透明转发、不记账 |
+| `POST /v1beta/models/{model}:generateContent` | 同一套转发，走 Google Gemini 原生 v1beta 协议（另支持 `/google/v1beta/...` 别名） |
+| `POST /v1beta/models/{model}:streamGenerateContent?alt=sse` | Gemini 原生 SSE 流式；按路径自动识别流式 |
+| `POST /v1beta/interactions` | Gemini Interactions API，`stream: true` 时走 SSE |
+| `POST /v1beta/...`（`countTokens` / `embedContent` / `models` 等） | 透明转发、不记账 |
 | `GET /v1/models` | 拉上游模型列表并回写缓存；上游不可用或熔断时回本地缓存 |
 
 ### 只做同协议转发，不做协议互转
 
-代理在**同一协议内**转发，三套协议各走各的：
+代理在**同一协议内**转发，四套协议各走各的：
 
 | 下游入口 | 上游落点 |
 |---|---|
 | `POST /v1/chat/completions` | `.../openai/v1/chat/completions` |
 | `POST /v1/responses` | `.../openai/v1/responses` |
 | `POST /v1/messages`（含 `count_tokens`） | `.../anthropic/v1/messages` |
+| `POST /v1beta/...`（含 `/google/v1beta/...` 别名） | `.../google/v1beta/...` |
 
 请求体原样送出、响应原样送回：不把 chat 的 `messages` 改写成 `input[]`，也不把
-Anthropic 的 content block 翻成 OpenAI 形状，三条路径之间也不会互相回退。
+Anthropic 的 content block 翻成 OpenAI 形状，四条路径之间也不会互相回退。
 
 所以**换协议是客户端的事**：用 `/v1/chat/completions` 去打一个上游按 Responses 实现
 的模型，仍然会撞上游那层转换的 bug（见下一节），要绕开必须让客户端自己说 Responses
@@ -375,6 +383,53 @@ curl http://127.0.0.1:45104/v1/messages \
 `POST /v1/messages/count_tokens` 也一并转发（Claude Code 每轮都会先问一次上下文
 长度）。它不生成、不计费，所以**不进指标库** —— 否则面板会多出一堆 `prompt=0`
 的行，把速度和命中率的统计口径搅乱。
+
+### Google Gemini 原生 v1beta 端点
+
+Gemini 系模型（例如 `gemini-4-argon`）在上游只支持 Google 原生协议，走
+chat / responses / messages 都会被 `400 ModelProtocolUnsupported` 拒绝。
+`POST /v1beta/...` 把请求原样转给上游的 `.../google/v1beta/...`：
+
+| 下游 | 上游落点 |
+|---|---|
+| `POST /v1beta/models/{model}:generateContent` | `.../google/v1beta/models/{model}:generateContent` |
+| `POST /v1beta/models/{model}:streamGenerateContent?alt=sse` | 同路径，SSE 原样转发 |
+| `POST /v1beta/interactions`（`stream: true` 走 SSE） | `.../google/v1beta/interactions` |
+| `POST /v1beta/...` 的其余方法（`countTokens` / `embedContent` 等） | 同路径，透明转发、不记账 |
+
+`/google/v1beta/...` 是与上游同形的别名，两个前缀等价。查询串原样保留
+（`alt=sse` 不会丢），只有客户端用来鉴权的 `key` 参数会被剥掉，不会发往上游。
+
+**客户端配置**（`@ai-sdk/google` 等原生 Gemini SDK）：把 `baseURL` 指到本代理的
+`/v1beta`，`apiKey` 填代理访问口令。SDK 默认用 `x-goog-api-key` 传 key，本代理
+在 Google 入口同时认 `x-goog-api-key`、`Authorization: Bearer` 与 `?key=` 三种写法，
+但都只在本机比对，上游永远使用服务端 key 池里的 key。
+
+上游鉴权默认用 `Authorization: Bearer <池里的 key>`；若上游主机是 Google 官方 API
+（`*.googleapis.com`，例如 `UPSTREAM_BASE_URL=https://generativelanguage.googleapis.com/v1beta`），
+自动改发 `x-goog-api-key` —— 官方 API 把 Bearer 当 OAuth 令牌，API key 放进去会 401。
+
+```ts
+import { createGoogleGenerativeAI } from '@ai-sdk/google'
+const google = createGoogleGenerativeAI({
+  baseURL: 'http://127.0.0.1:45104/v1beta',
+  apiKey: process.env.PROXY_ACCESS_KEY, // 本代理的访问口令，不是上游 key
+})
+```
+
+```bash
+curl http://127.0.0.1:45104/v1beta/models/gemini-4-argon:generateContent \
+  -H "Content-Type: application/json" \
+  -H "x-goog-api-key: public" \
+  -d '{"contents":[{"role":"user","parts":[{"text":"Say hi"}]}]}'
+```
+
+记账按 Gemini 的 `usageMetadata` 口径：`promptTokenCount` 为输入（其中
+`cachedContentTokenCount` 是缓存命中），输出 = `candidatesTokenCount +
+thoughtsTokenCount`，`thoughtsTokenCount` 同时记入 `reasoning_tokens`；
+费用来自 `usageMetadata.cost` 与 `usageMetadata.opencode.*`。Interactions API
+用 `usage.total_input_tokens / total_output_tokens / total_thought_tokens /
+total_cached_tokens` 映射到同一组字段。
 
 ---
 
@@ -449,12 +504,13 @@ OPENCODE_KEY_MODE=balance
 
 ### 其它上游提供商
 
-不只有 OpenCode 能接。代理转发三套端点：OpenAI Chat Completions
-（`/v1/chat/completions`）、OpenAI Responses（`/v1/responses`）和 Anthropic
-Messages（`/v1/messages`）；请求体原样转发，不做协议互转。指向提供这些端点的
-上游即可。两种写法可以混用：给一个 base 让程序拼出四个端点；某个协议要另指
-时给它写完整 URL，**显式 URL 优先于拼接结果**。新配置用通用名 `UPSTREAM_*`；
-老的 `OPENCODE_*` 变量继续有效，**两者都填时通用名优先**。
+不只有 OpenCode 能接。代理转发四套端点：OpenAI Chat Completions
+（`/v1/chat/completions`）、OpenAI Responses（`/v1/responses`）、Anthropic
+Messages（`/v1/messages`）和 Google Gemini 原生 v1beta（`/v1beta/...`）；
+请求体原样转发，不做协议互转。指向提供这些端点的上游即可。两种写法可以混用：
+给一个 base 让程序拼出五个端点；某个协议要另指时给它写完整 URL，**显式 URL
+优先于拼接结果**。新配置用通用名 `UPSTREAM_*`；老的 `OPENCODE_*` 变量继续有效，
+**两者都填时通用名优先**。
 
 ```bash
 UPSTREAM_BASE_URL=https://api.example.com/v1
@@ -469,14 +525,15 @@ UPSTREAM_PROVIDER=auto          # auto / opencode / generic，默认 auto
 | chat | `<base>/chat/completions` | `<base>/openai/v1/chat/completions` |
 | responses | `<base>/responses` | `<base>/openai/v1/responses` |
 | messages | `<base>/messages` | `<base>/anthropic/v1/messages` |
+| google | `<base>`（base 写到 `/v1beta`；`/v1` 会换成 `/v1beta`） | `<base>/google/v1beta` |
 | models | `<base>/models` | `<base>/v1/models` |
 
 默认 base 是 `https://opencode.ai/inference/go`，拼出来与升级前逐字一致。
 `auto` 按 host 和路径推断 provider：host 是 `opencode.ai` 或路径含
 `/inference/go`（尾斜杠可有可无）就用 OpenCode 模板，否则用通用模板。
 `UPSTREAM_CHAT_URL` / `UPSTREAM_RESPONSES_URL` / `UPSTREAM_MESSAGES_URL` /
-`UPSTREAM_MODELS_URL` 可分别写完整 URL 覆盖拼出来的地址 —— 只覆盖写了的那一个，
-其余仍从 base 推导。
+`UPSTREAM_GOOGLE_URL` / `UPSTREAM_MODELS_URL` 可分别覆盖拼出来的地址（Google 写
+v1beta 根地址，如 `.../google/v1beta`）—— 只覆盖写了的那一个，其余仍从 base 推导。
 
 > `UPSTREAM_URL` 是上一版的名字，仍作为**完整 chat 地址**的兼容别名保留；
 > `OPENCODE_UPSTREAM` 也照旧按完整地址处理，路径不会被改写。
@@ -495,6 +552,7 @@ UPSTREAM_PROVIDER=auto          # auto / opencode / generic，默认 auto
 | chat 完整 URL | `UPSTREAM_CHAT_URL` | `UPSTREAM_URL`（旧别名）/ `OPENCODE_UPSTREAM` |
 | 模型目录 | `UPSTREAM_MODELS_URL` | `OPENCODE_UPSTREAM_MODELS` |
 | Responses / Messages | `UPSTREAM_RESPONSES_URL` / `UPSTREAM_MESSAGES_URL` | `OPENCODE_UPSTREAM_RESPONSES` / `OPENCODE_UPSTREAM_MESSAGES` |
+| Google v1beta 根地址 | `UPSTREAM_GOOGLE_URL` | `OPENCODE_UPSTREAM_GOOGLE` |
 | Key | `UPSTREAM_API_KEY` / `UPSTREAM_API_KEYS` | `OPENCODE_API_KEY` / `OPENCODE_API_KEYS` |
 | Key 轮换模式 | `UPSTREAM_KEY_MODE` | `OPENCODE_KEY_MODE` |
 
@@ -595,8 +653,8 @@ UPSTREAM_PROXY_ENABLED=1                    # 设 0 临时关掉，不必删地�
 
 - **[参考手册](docs/reference.md)** —— 前缀缓存的原理与日志怎么看、完整命令行
   与环境变量、多实例、key 池规则、安全说明、性能数据、已知限制、测试体系
-- **[三协议对照](docs/protocols.md)** —— chat / responses / messages 的落点、
-  用量字段映射、缓存归属与上游限制，一页看完（含实测数字）
+- **[四协议对照](docs/protocols.md)** —— chat / responses / messages / Google v1beta
+  的落点、用量字段映射、缓存归属与上游限制，一页看完（含实测数字）
 - **`simple-llm-router analyze-cache --hours 24`** —— 从指标库出缓存 miss 归因：
   按原因分类，指出白读了多少 token
 - **`simple-llm-router mock`** —— 假上游，不花额度做开发与压测

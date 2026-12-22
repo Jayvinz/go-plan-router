@@ -485,6 +485,7 @@ func printBanner(log *logx.Logger, opts *config.Options, keys *keypool.Pool,
 		fmt.Sprintf("[proxy] 模型地址 %s/v1/chat/completions", base),
 		fmt.Sprintf("[proxy] 响应端点 %s/v1/responses  -> %s", base, opts.Endpoints.Responses),
 		fmt.Sprintf("[proxy] 消息端点 %s/v1/messages   -> %s", base, opts.Endpoints.Messages),
+		fmt.Sprintf("[proxy] Google端点 %s/v1beta     -> %s", base, opts.Endpoints.Google),
 	)
 	logDesc := "(仅控制台)"
 	if opts.LogFile != "" {
