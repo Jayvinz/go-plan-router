@@ -131,7 +131,7 @@ cp /path/to/repo/.env.example .env      # Windows 用 copy
 [proxy] 已配置 1 个上游 key
 [proxy] 下游访问鉴权: 未开启 (仅本机可访问)
 [proxy] 模型目录已同步 12 个
-[proxy] 监听     http://127.0.0.1:45104   (v1.1.0 / sqlite)
+[proxy] 监听     http://127.0.0.1:45104   (v1.2.0 / sqlite)
 [proxy] 实例     opencode-proxy · /home/me/svc/opencode-proxy
 [proxy] 面板     http://127.0.0.1:45104/
 [proxy] 数据库   /home/me/svc/opencode-proxy/metrics.db

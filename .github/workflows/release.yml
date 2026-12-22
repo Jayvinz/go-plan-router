@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to release (e.g. v1.1.0)"
+        description: "Tag to release (e.g. v1.2.0)"
         required: true
 
 permissions:
@@ -92,9 +92,22 @@ jobs:
             单文件二进制，`CGO_ENABLED=0`，无运行时依赖。
 
             **关于版本号**：`v1.0.0` 是改名 `simple-llm-router` 后的第一个正式
-            版本；`v1.1.0` 新增上游 HTTP/2 多路复用与 HTTP/3 (QUIC) 开关（默认
-            关闭，可分别用 `UPSTREAM_HTTP2=1` / `UPSTREAM_HTTP3=1` 或 `--http2` /
-            `--http3` 开启）。
+            版本；`v1.1.0` 新增上游 HTTP/2 多路复用与 HTTP/3 (QUIC) 开关；`v1.2.0`
+            新增 Google Gemini 原生 v1beta 接口原样转发。
+
+            **v1.2.0 主要更新**：
+            - 新增 Google Gemini 原生 v1beta 协议原样转发：下游 `/v1beta/...`
+              （及 `/google/v1beta/...` 别名）→ 上游 `.../google/v1beta/...`，覆盖
+              `generateContent`、`streamGenerateContent?alt=sse` 与 `interactions`；
+              `countTokens` / `models` 等透明转发、不记账。`gemini-4-argon` 等只认
+              Google 原生协议的模型可直接调用。
+            - Google 入口鉴权同时接受 `Authorization: Bearer` / `x-goog-api-key` /
+              `?key=`（仅本机比对，上游统一用服务端 key 池）；上游主机为
+              `*.googleapis.com` 时自动改发 `x-goog-api-key`。查询串保留 `alt=sse`，
+              仅剥离客户端鉴权 `key` 参数（畸形查询串也不回退泄露）。
+            - 记账解析 `usageMetadata` 与 interactions `usage`，面板请求明细加 `gem`
+              标记；配置新增 `UPSTREAM_GOOGLE_URL`（兼容 `OPENCODE_UPSTREAM_GOOGLE`），
+              通用 base 的 `/v1` 自动映射到 `/v1beta`。
 
             **v1.1.0 主要更新**：
             - 上游 HTTP/2 多路复用开关（默认关，`--http2`）：同一上游的并发请求共享

@@ -140,7 +140,7 @@ same way.
 
 ```
 [proxy] 已配置 1 个上游 key
-[proxy] 监听     http://127.0.0.1:45104   (v1.1.0 / sqlite)
+[proxy] 监听     http://127.0.0.1:45104   (v1.2.0 / sqlite)
 [proxy] 实例     opencode-proxy · /home/me/svc/opencode-proxy
 [proxy] 数据库   /home/me/svc/opencode-proxy/metrics.db
 [proxy] 提供商   opencode  会话头=发送
