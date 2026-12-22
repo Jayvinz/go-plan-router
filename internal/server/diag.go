@@ -25,10 +25,14 @@ func hitTxt(v float64) string {
 //
 // 每行都带 verdict 标签，直接回答"这轮为什么没命中"：
 //
-//	[CACHE] ok      sid=.. hit=  92% prompt=1394 cached=1280 | cached 增长
-//	[CACHE] MISS!   sid=.. hit=   0% prompt=2399 cached=0    | 缓存从有到无
-//	[CACHE] back    sid=.. hit=  58% prompt=66183 cached=38272 | 会话回退
+//	[CACHE] ok      rid=.. sid=.. hit=  92% prompt=1394 cached=1280 | cached 增长
+//	[CACHE] MISS!   rid=.. sid=.. hit=   0% prompt=2399 cached=0    | 缓存从有到无
+//	[CACHE] back    rid=.. sid=.. hit=  58% prompt=66183 cached=38272 | 会话回退
 //	                ^ 历史变短, 但前缀是完整的 —— 不是故障, 也不算 MISS
+//
+// 行里带 rid 是因为结论行是在请求**结束时**才写的，而面板"复制排查信息"里
+// 的时间是请求**开始**时刻；按分钟 grep 会漏掉跨过整分边界的长请求，按 rid
+// 才能精确命中这一行。
 //
 // timing 只在 debug 模式下输出（由 _emit 的级别过滤挡掉）。
 func (s *Server) logDiag(d *cachediag.Result, u usage.Usage, ttft *float64,
@@ -77,8 +81,8 @@ func (s *Server) logDiag(d *cachediag.Result, u usage.Usage, ttft *float64,
 	// 命中率与面板同一套规则: 最多 2 位小数、去掉末位 0。原来固定 1 位,
 	// 99.98% 会被印成 100.0%, 与面板上的 99.98% 对不上 —— 同一个请求两个
 	// 地方给出两个数, 排查时会先怀疑统计坏了。
-	line := fmt.Sprintf("[CACHE] %-5s sid=%s hit=%5s%% prompt=%-6d cached=%-6d msgs=%d(%s) ",
-		tag, truncate(d.SID, 16), hitTxt(d.Hit*100), d.Prompt, d.Cached, d.Msgs, prevMsgs)
+	line := fmt.Sprintf("[CACHE] %-5s rid=%s sid=%s hit=%5s%% prompt=%-6d cached=%-6d msgs=%d(%s) ",
+		tag, rid, truncate(d.SID, 16), hitTxt(d.Hit*100), d.Prompt, d.Cached, d.Msgs, prevMsgs)
 	if d.DivergeAt != nil {
 		line += fmt.Sprintf("分叉@%d %s ", *d.DivergeAt, d.DivergeText)
 	} else if d.DivergeReason != "" {
@@ -106,19 +110,19 @@ func (s *Server) logDiag(d *cachediag.Result, u usage.Usage, ttft *float64,
 		if lost < 0 {
 			lost = 0
 		}
-		s.log.Emit(fmt.Sprintf("[CACHE] !!!! sid=%s 前缀部分失效 -> 重算 %d token "+
-			"(命中 %d, prompt=%d 上轮=%s)", truncate(d.SID, 16), lost, d.Cached,
+		s.log.Emit(fmt.Sprintf("[CACHE] !!!! rid=%s sid=%s 前缀部分失效 -> 重算 %d token "+
+			"(命中 %d, prompt=%d 上轮=%s)", rid, truncate(d.SID, 16), lost, d.Cached,
 			d.Prompt, prevC), logx.LevelWarn)
 	} else {
-		s.log.Emit(fmt.Sprintf("[CACHE] !!!! sid=%s 前缀失效 -> 本轮全额计费 "+
-			"(prompt=%d cached=%d 上轮=%s)", truncate(d.SID, 16), d.Prompt,
+		s.log.Emit(fmt.Sprintf("[CACHE] !!!! rid=%s sid=%s 前缀失效 -> 本轮全额计费 "+
+			"(prompt=%d cached=%d 上轮=%s)", rid, truncate(d.SID, 16), d.Prompt,
 			d.Cached, prevC), logx.LevelWarn)
 	}
 	if d.DivergeText != "" && d.DivergeAt != nil {
-		s.log.Emit(fmt.Sprintf("[CACHE] !!!! 分叉位置: 第 %d 条消息 %s",
-			*d.DivergeAt, d.DivergeText), logx.LevelWarn)
+		s.log.Emit(fmt.Sprintf("[CACHE] !!!! rid=%s 分叉位置: 第 %d 条消息 %s",
+			rid, *d.DivergeAt, d.DivergeText), logx.LevelWarn)
 		if *d.DivergeAt == 0 {
-			s.log.Emit("[CACHE] !!!! 首条即分叉: 整条前缀作废, 这是最坏情况",
+			s.log.Emit(fmt.Sprintf("[CACHE] !!!! rid=%s 首条即分叉: 整条前缀作废, 这是最坏情况", rid),
 				logx.LevelWarn)
 		}
 	}

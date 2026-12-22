@@ -615,12 +615,12 @@ curl http://127.0.0.1:45104/api/callers?hours=24
 ### 看懂日志
 
 ```
-[CACHE] ok    sid=ses_872fed9467bc hit= 98.7% prompt=41373 cached=40832 msgs=4(2)  | cached 增长 -> 前缀正常复用
-[CACHE] idle  sid=ses_d26edaaa4700 hit=  0.7% prompt=255662 cached=1664 msgs=485(-) | 空闲 45.0 分钟后上游缓存过期 (上轮命中 249216, 本轮 1664)
-[CACHE] back  sid=ses_d26edaaa4700 hit= 57.8% prompt=66183 cached=38272 msgs=3(359) | 会话回退 (历史 359->3 条)
-[CACHE] MISS! sid=ses_91c60860bc02 hit=  0.0% prompt=1476  cached=0     msgs=2(2)
+[CACHE] ok    rid=a1b2c3d4e5 sid=ses_872fed9467bc hit= 98.7% prompt=41373 cached=40832 msgs=4(2)  | cached 增长 -> 前缀正常复用
+[CACHE] idle  rid=0f1e2d3c4b sid=ses_d26edaaa4700 hit=  0.7% prompt=255662 cached=1664 msgs=485(-) | 空闲 45.0 分钟后上游缓存过期 (上轮命中 249216, 本轮 1664)
+[CACHE] back  rid=9a8b7c6d5e sid=ses_d26edaaa4700 hit= 57.8% prompt=66183 cached=38272 msgs=3(359) | 会话回退 (历史 359->3 条)
+[CACHE] MISS! rid=1234567890 sid=ses_91c60860bc02 hit=  0.0% prompt=1476  cached=0     msgs=2(2)
               分叉@0 role=system '当前时间 20:15:33 …' [sid已变] | 缓存从有到无 -> 前缀被破坏
-[CACHE] !!!! 首条即分叉: 整条前缀作废, 这是最坏情况
+[CACHE] !!!! rid=1234567890 首条即分叉: 整条前缀作废, 这是最坏情况
 ```
 
 | 标记 | 含义 |
