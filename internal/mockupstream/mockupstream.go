@@ -1,9 +1,9 @@
 // Package mockupstream 是一个"假上游"，用来在不花额度的前提下跑开发与测试。
 //
-// 它实现三套协议的原生端点（chat / responses / messages）、流式与非流式、
-// 用量与缓存命中字段，以及几种故障注入（首字慢、吐字慢、固定状态码、
-// 按 key 淘汰）。集成测试拿它当上游，`simple-llm-router mock` 拿它当手动
-// 调试目标。
+// 它实现四套协议的原生端点（chat / responses / messages / Google v1beta）、
+// 流式与非流式、用量与缓存命中字段，以及几种故障注入（首字慢、吐字慢、
+// 固定状态码、按 key 淘汰）。集成测试拿它当上游，`simple-llm-router mock`
+// 拿它当手动调试目标。
 package mockupstream
 
 import (
@@ -63,11 +63,12 @@ type Config struct {
 
 // Call 是收到的一次请求（给测试断言用）。
 type Call struct {
-	Path    string
-	Model   string
-	Stream  bool
-	Auth    string
-	Session string
+	Path     string
+	RawQuery string
+	Model    string
+	Stream   bool
+	Auth     string
+	Session  string
 	// AnthropicVersion / AnthropicBeta 用来断言协议头有没有被透传。
 	AnthropicVersion string
 	AnthropicBeta    string
@@ -156,6 +157,15 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal(raw, &body)
 	model, _ := body["model"].(string)
 	stream, _ := body["stream"].(bool)
+	googlePath := strings.Contains(path, "v1beta")
+	if googlePath {
+		if m := googleModelFromPath(path); m != "" {
+			model = m
+		}
+		if strings.Contains(path, ":streamGenerateContent") {
+			stream = true
+		}
+	}
 	auth := r.Header.Get("Authorization")
 	sid := r.Header.Get("x-opencode-session")
 	anthropicVersion := r.Header.Get("anthropic-version")
@@ -164,7 +174,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	headers := headerSnapshot(r)
 
 	s.mu.Lock()
-	s.calls = append(s.calls, Call{Path: path, Model: model, Stream: stream,
+	s.calls = append(s.calls, Call{Path: path, RawQuery: r.URL.RawQuery,
+		Model: model, Stream: stream,
 		Auth: auth, Session: sid, AnthropicVersion: anthropicVersion,
 		AnthropicBeta: anthropicBeta, Headers: headers, Body: body,
 		RawBody: append([]byte(nil), raw...)})
@@ -196,11 +207,18 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 
 	prompt := s.cfg.PromptTokens
 	if prompt == 0 {
-		prompt = 1 + len(asList(body["messages"]))*3 + len(asList(body["input"]))
+		prompt = 1 + len(asList(body["messages"]))*3 + len(asList(body["input"])) +
+			len(asList(body["contents"]))*3
 	}
 	switch {
 	case strings.Contains(path, "count_tokens"):
 		writeJSON(w, 200, map[string]any{"input_tokens": prompt})
+	case googlePath && strings.Contains(path, ":countTokens"):
+		writeJSON(w, 200, map[string]any{"totalTokens": prompt})
+	case googlePath && strings.Contains(path, "/interactions"):
+		s.googleInteractions(w, model, stream, prompt)
+	case googlePath:
+		s.googleGenerate(w, model, stream, prompt)
 	case strings.Contains(path, "responses"):
 		s.responses(w, model, stream, prompt)
 	case strings.Contains(path, "messages"):
@@ -425,6 +443,116 @@ func (s *Server) messages(w http.ResponseWriter, model string, stream bool, prom
 		"type": "message_delta", "delta": map[string]any{"stop_reason": "end_turn"},
 		"usage": u})
 	writeSSE(w, "message_stop", map[string]any{"type": "message_stop"})
+	flusher.Flush()
+}
+
+// googleModelFromPath 从 /v1beta/models/{model}:method 里取模型名。
+func googleModelFromPath(path string) string {
+	const marker = "/models/"
+	i := strings.Index(path, marker)
+	if i < 0 {
+		return ""
+	}
+	rest := path[i+len(marker):]
+	if j := strings.LastIndex(rest, ":"); j >= 0 {
+		rest = rest[:j]
+	}
+	return rest
+}
+
+// googleUsageBlock 复刻上游 usageMetadata 的形状（camelCase + opencode 费用块）。
+func (s *Server) googleUsageBlock(prompt int) map[string]any {
+	oc := map[string]any{"list_cost": 0.0042, "allowance": 0.0021,
+		"billing_source": "go"}
+	return map[string]any{
+		"promptTokenCount":        prompt,
+		"cachedContentTokenCount": s.cachedFor(prompt),
+		"candidatesTokenCount":    s.cfg.OutputTokens,
+		"thoughtsTokenCount":      0,
+		"totalTokenCount":         prompt + s.cfg.OutputTokens,
+		"cost":                    0,
+		"opencode":                oc,
+	}
+}
+
+func (s *Server) googleGenerate(w http.ResponseWriter, model string, stream bool, prompt int) {
+	if !stream {
+		writeJSON(w, 200, map[string]any{
+			"modelVersion": model,
+			"candidates": []any{map[string]any{
+				"content": map[string]any{"role": "model", "parts": []any{
+					map[string]any{"text": "hello from mock"}}},
+				"finishReason": "STOP",
+			}},
+			"usageMetadata": s.googleUsageBlock(prompt),
+		})
+		return
+	}
+	flusher := startSSE(w)
+	for _, c := range []string{"hello", " from", " mock"} {
+		writeSSE(w, "", map[string]any{
+			"modelVersion": model,
+			"candidates": []any{map[string]any{
+				"content": map[string]any{"role": "model", "parts": []any{
+					map[string]any{"text": c}}},
+			}},
+		})
+		flusher.Flush()
+		if s.cfg.ChunkDelay > 0 {
+			time.Sleep(s.cfg.ChunkDelay)
+		}
+	}
+	writeSSE(w, "", map[string]any{
+		"modelVersion": model,
+		"candidates": []any{map[string]any{
+			"content":      map[string]any{"role": "model", "parts": []any{}},
+			"finishReason": "STOP",
+		}},
+		"usageMetadata": s.googleUsageBlock(prompt),
+	})
+	flusher.Flush()
+}
+
+func (s *Server) googleInteractions(w http.ResponseWriter, model string, stream bool, prompt int) {
+	usage := map[string]any{
+		"total_tokens":          prompt + s.cfg.OutputTokens,
+		"total_input_tokens":    prompt,
+		"total_cached_tokens":   s.cachedFor(prompt),
+		"total_output_tokens":   s.cfg.OutputTokens,
+		"total_thought_tokens":  0,
+		"total_tool_use_tokens": 0,
+		"cost":                  0,
+		"opencode": map[string]any{"list_cost": 0.0042, "allowance": 0.0021,
+			"billing_source": "go"},
+	}
+	if !stream {
+		writeJSON(w, 200, map[string]any{
+			"id": "int-mock", "object": "interaction", "status": "completed",
+			"model":   model,
+			"outputs": []any{map[string]any{"type": "text", "text": "hello from mock"}},
+			"usage":   usage,
+		})
+		return
+	}
+	flusher := startSSE(w)
+	writeSSE(w, "interaction.created", map[string]any{
+		"event_type": "interaction.created",
+		"interaction": map[string]any{"id": "int-mock", "status": "in_progress",
+			"object": "interaction", "model": model}})
+	flusher.Flush()
+	for _, c := range []string{"hello", " from", " mock"} {
+		writeSSE(w, "step.delta", map[string]any{
+			"event_type": "step.delta", "index": 0,
+			"delta": map[string]any{"type": "text", "text": c}})
+		flusher.Flush()
+		if s.cfg.ChunkDelay > 0 {
+			time.Sleep(s.cfg.ChunkDelay)
+		}
+	}
+	writeSSE(w, "interaction.completed", map[string]any{
+		"event_type": "interaction.completed",
+		"interaction": map[string]any{"id": "int-mock", "status": "completed",
+			"object": "interaction", "model": model, "usage": usage}})
 	flusher.Flush()
 }
 

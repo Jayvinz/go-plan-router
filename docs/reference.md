@@ -10,7 +10,7 @@
 
 ## Contents
 
-- [三协议对照与实测](protocols.md) —— chat / responses / messages 的差异
+- [四协议对照与实测](protocols.md) —— chat / responses / messages / Google v1beta 的差异
 - [请求头是怎么加上的](#请求头是怎么加上的)
 - [上游 API Key](#上游-api-key)
 - [部署与访问控制](#部署与访问控制)
@@ -31,7 +31,7 @@
 
 ## 特别之处
 
-三协议透传和看板属于通用能力，不在这里重复。下面四件是这个项目真正花力气的
+四协议透传和看板属于通用能力，不在这里重复。下面四件是这个项目真正花力气的
 地方，也是它和"随便一个反向代理"的区别：
 
 | 能力 | 一句话 | 细节 |
@@ -65,6 +65,10 @@ if opts.SendSessionHeader {
     h["x-opencode-session"] = sid
 }
 ```
+
+（Google 原生协议直连 Google 官方 API（`*.googleapis.com`）时，鉴权头是
+`x-goog-api-key: <key>` 而不是 `Authorization: Bearer` —— 官方 API 把 Bearer 当
+OAuth 令牌，API key 放进去会 401；OpenCode 网关与通用中转站仍是 Bearer。）
 
 三件事让它成立：
 
@@ -483,17 +487,18 @@ PROXY_ADMIN_KEYS=$(openssl rand -hex 32) simple-llm-router --access-key <给客�
 | 路径 | 是否鉴权 |
 |---|---|
 | `/v1/chat/completions` | 是 |
-| `/v1/responses` | 是（同一道闸，三套协议不分开授权） |
+| `/v1/responses` | 是（同一道闸，四套协议不分开授权） |
 | `/v1/messages` | 是 |
 | `/v1/messages/count_tokens` | 是 |
+| `/v1beta/...`（含 `/google/v1beta/...` 别名） | 是（Google 入口额外接受 `x-goog-api-key` 与 `?key=`） |
 | `/v1/models` | 是 —— 否则缓存的模型目录会泄露 |
 | `/api/*`（面板数据） | 是 —— 只认管理口令 `PROXY_ADMIN_KEYS`（未设时沿用下游口令） |
 | `/`（面板页面） | 否 —— 只是静态 HTML，且浏览器得先加载页面才有机会弹口令框 |
 | `/health` | 否 —— 存活探针匿名只回 `{"ok":true,"app":"simple-llm-router"}`；带管理口令才回路径/PID/连接池等详情（`app` 是端口冲突时识别本程序实例的公共标识） |
 
-三条生成端点（`chat/completions`、`responses`、`messages`）各自只转发到**同协议**的
-上游端点，代理不做协议互转；`count_tokens` 跟随 messages 的落点。客户端要换协议，
-是客户端自己换 —— 理由见 README 的「只做同协议转发」一节。
+四条生成端点（`chat/completions`、`responses`、`messages`、`/v1beta/...`）各自只转发到
+**同协议**的上游端点，代理不做协议互转；`count_tokens` 跟随 messages 的落点。客户端要
+换协议，是客户端自己换 —— 理由见 README 的「只做同协议转发」一节。
 
 首次打开面板时把口令放在 hash 里：`http://127.0.0.1:45104/#key=<管理口令>` ——
 hash 不会随请求发给服务器，也不进反代/CF 访问日志；它会存进 `localStorage`
@@ -505,11 +510,11 @@ hash 不会随请求发给服务器，也不进反代/CF 访问日志；它会�
 - **请求体上限** `PROXY_MAX_REQUEST_MB`（默认 64，`--max-request-mb`），超限
   直接回 `413 request body too large`；反代层也应配同样的 body 上限。请求体
   读取另有 120 秒截止时间，慢速发送 body 不会长期占住连接。
-- **跨站简单请求防护**：所有 POST 入口（`/v1/*`、`count_tokens`、`/api/*`）
+- **跨站简单请求防护**：所有 POST 入口（`/v1/*`、`/v1beta/*`、`count_tokens`、`/api/*`）
   要求 `Content-Type: application/json`（否则 `415`），并拒绝 `Origin` 与本次
   请求 Host 不同源的请求（`403`）。任意网页无法再用 `text/plain` 的 no-cors
   简单请求借道消耗额度或触发上游同步；不带 `Origin` 的 curl / SDK 不受影响。
-- **先鉴权后解析**：配置访问口令时，`/v1/*` 与 `count_tokens` 在读取请求体、
+- **先鉴权后解析**：配置访问口令时，`/v1/*`、`/v1beta/*` 与 `count_tokens` 在读取请求体、
   解析 JSON、计算会话指纹之前就先回 401，未认证请求不会产生内存/哈希/写库开销。
 - **错误收敛**：502/503/504 给客户端只回简短结论（如 `upstream request
   failed`、`upstream ttft timeout`），上游域名/内网地址/底层错误只写日志与库。
@@ -894,8 +899,8 @@ hey -n 200 -c 20 -m POST -T application/json \
 
 ## 已知限制
 
-- **协议格式只做同协议转发。** 代理支持三套端点：OpenAI Chat Completions、
-  OpenAI Responses、Anthropic Messages。`UPSTREAM_BASE_URL` 和各个 `*_URL`
+- **协议格式只做同协议转发。** 代理支持四套端点：OpenAI Chat Completions、
+  OpenAI Responses、Anthropic Messages、Google Gemini 原生 v1beta。`UPSTREAM_BASE_URL` 和各个 `*_URL`
   可以指向任何提供相应端点的上游，但请求体不改写、协议不互转；`x-opencode-session`
   默认按 `auto` 决定发不发，
   见[上游提供商与网络代理](#上游提供商与网络代理)。模型目录与费用口径仍按
@@ -928,11 +933,12 @@ hey -n 200 -c 20 -m POST -T application/json \
 | 模型目录 | `UPSTREAM_MODELS_URL` | `OPENCODE_UPSTREAM_MODELS` |
 | Responses 端点 | `UPSTREAM_RESPONSES_URL` | `OPENCODE_UPSTREAM_RESPONSES` |
 | Messages 端点 | `UPSTREAM_MESSAGES_URL` | `OPENCODE_UPSTREAM_MESSAGES` |
+| Google v1beta 根地址 | `UPSTREAM_GOOGLE_URL` | `OPENCODE_UPSTREAM_GOOGLE` |
 | 单个 key | `UPSTREAM_API_KEY` | `OPENCODE_API_KEY` |
 | 多 key | `UPSTREAM_API_KEYS` | `OPENCODE_API_KEYS` |
 | 轮换模式 | `UPSTREAM_KEY_MODE` | `OPENCODE_KEY_MODE` |
 
-只需给一个 `UPSTREAM_BASE_URL`，四个端点在程序里按 provider 模板拼出来。
+只需给一个 `UPSTREAM_BASE_URL`，五个端点在程序里按 provider 模板拼出来。
 也可以给某个协议写完整 URL，显式值优先；两种写法可混用，只覆盖写了的那个。
 版本段（如 `/v1`）要写进 base：
 
@@ -941,14 +947,15 @@ hey -n 200 -c 20 -m POST -T application/json \
 | chat | `<base>/chat/completions` | `<base>/openai/v1/chat/completions` |
 | responses | `<base>/responses` | `<base>/openai/v1/responses` |
 | messages | `<base>/messages` | `<base>/anthropic/v1/messages` |
+| google | `<base>`（base 写到 `/v1beta`；`/v1` 会换成 `/v1beta`） | `<base>/google/v1beta` |
 | models | `<base>/models` | `<base>/v1/models` |
 
 默认 base 是 `https://opencode.ai/inference/go`，拼出的四个地址与升级前逐字
 一致。`auto` 按 host（`opencode.ai`）或路径（`/inference/go`，尾斜杠可有可无）选模板，
 命令行 `--upstream-provider` 会同时改会话头策略和拼接模板。
 某个端点在别的主机上时，用 `UPSTREAM_CHAT_URL` / `UPSTREAM_RESPONSES_URL` /
-`UPSTREAM_MESSAGES_URL` / `UPSTREAM_MODELS_URL` 写完整 URL 单独覆盖（没有
-messages 端点就别配 messages 客户端）。只写 `UPSTREAM_CHAT_URL` 而不给 base
+`UPSTREAM_MESSAGES_URL` / `UPSTREAM_GOOGLE_URL` / `UPSTREAM_MODELS_URL` 覆盖
+（Google 写 v1beta 根地址，如 `.../google/v1beta`；没有对应端点就别配那个协议的客户端）。只写 `UPSTREAM_CHAT_URL` 而不给 base
 也可以，其余端点按老规则从它推导。优先级：**显式 `*_URL` > base 拼接**；
 同一协议的通用名 > 老名。
 
@@ -1173,7 +1180,7 @@ ALPN 协商出 `h2`，同一上游的并发请求**共享一条 TLS 连接**（�
 
 ### 上游熔断
 
-按上游 `host:port` 各维护一个熔断器：三协议落在同一台网关时共用一个；模型
+按上游 `host:port` 各维护一个熔断器：各协议落在同一台网关时共用一个（Google 按 v1beta 根地址共用一个，不按模型拆）；模型
 目录端点也算在内 —— 与 chat 同 `host:port` 就复用它那个，指到别的机器才有
 自己的熔断器。
 
@@ -1301,6 +1308,7 @@ Go 的 `flag` 包同时接受 `-port` 和 `--port`，两种写法都对。
 | `UPSTREAM_CHAT_URL` | 显式 chat 完整地址，优先于 base 拼接 |
 | `UPSTREAM_MODELS_URL` | 单独覆盖模型目录地址 |
 | `UPSTREAM_RESPONSES_URL`、`UPSTREAM_MESSAGES_URL` | 通用 Responses / Messages 落点 |
+| `UPSTREAM_GOOGLE_URL` | Google v1beta 根地址（模型与方法拼在其后） |
 | `UPSTREAM_PROVIDER` | `auto` / `opencode` / `generic`，默认 `auto` |
 | `UPSTREAM_SEND_SESSION_HEADER` | `auto` / `1` / `0`，默认 `auto` |
 | `UPSTREAM_PROXY` | 上游代理 URL，`http://` 或 `socks5://` |
@@ -1329,7 +1337,7 @@ Go 的 `flag` 包同时接受 `-port` 和 `--port`，两种写法都对。
 
 ### 不花额度做测试
 
-自带一个假上游：三套协议的原生端点、流式与非流式、可注入延迟与故障。
+自带一个假上游：四套协议的原生端点、流式与非流式、可注入延迟与故障。
 
 ```bash
 # 起假上游（缓存命中 900、输出 7 个 token）
@@ -1364,12 +1372,12 @@ gofmt -l .                    # 应为空
 |---|---|
 | `internal/config` | 端点推导（base 拼接 / 显式覆盖 / 老变量兼容）、provider 推断、会话头开关、`.env` 解析（`export`、引号、值里的 `#`）、口令切分、代理 URL 解析、超时下限 |
 | `internal/keypool` | 串行顺序、rendezvous 粘性与"少一个 key 时最小迁移"、淘汰状态机（402/429/401/5xx）、指数退避不溢出、状态持久化、明文不泄露 |
-| `internal/session` | 指纹稳定性与区分度、易变文本归一化、前缀模式追加复用 / 改写换键、conv 模式纯函数定键、**重启后靠摘要认回会话**、三套协议投影成 chat 形状（含工具回环）、压缩摘要识别 |
+| `internal/session` | 指纹稳定性与区分度、易变文本归一化、前缀模式追加复用 / 改写换键、conv 模式纯函数定键、**重启后靠摘要认回会话**、四套协议投影成 chat 形状（含工具回环）、压缩摘要识别 |
 | `internal/cachediag` | 首轮 / 追加 / 分叉定位 / 会话回退 / 客户端压缩 / 空闲过期五种结论，以及"短空隙命中归零必须报警而不是归因于 TTL" |
-| `internal/usage` | 三套协议 usage 字段映射（Anthropic 的 `input+read+creation`）、流内首字判定（`response.created` 不算首字）、尾部 usage 扫描、错误体提取、请求体形状 |
+| `internal/usage` | 四套协议 usage 字段映射（Anthropic 的 `input+read+creation`、Gemini 的 `usageMetadata` / interactions）、流内首字判定（`response.created` 不算首字）、尾部 usage 扫描、错误体提取、请求体形状 |
 | `internal/store` | begin/finish 记账、`in_flight` 收尾、首轮只标一次、两个速度口径、分页与筛选、CSV 带 BOM、key 状态整表覆盖、前缀摘要读写、`mark_stale` |
 | `internal/upstream` | **SOCKS5 与 HTTP CONNECT 握手**（含认证、失败码）、直连回退、流内 idle 超时、熔断生命周期（closed→open→half_open→closed）、连接复用指标 |
-| `internal/server` | 三协议转发、流式逐块透传、`stream_options.include_usage` 注入、count_tokens 不记账、鉴权矩阵（口令绝不发往上游）、换 key 重试与归属改写、熔断快速失败、idle 超时记 504、**客户端断开记 499**、模型目录回退缓存、`X-Total-Count` |
+| `internal/server` | 四协议转发、流式逐块透传、`stream_options.include_usage` 注入、count_tokens 不记账、Google v1beta（`x-goog-api-key` / `?key=` 鉴权、`alt=sse`、interactions、路径穿越拦截、透明端点鉴权、上游鉴权头按主机切换）、鉴权矩阵（口令绝不发往上游）、换 key 重试与归属改写、熔断快速失败、idle 超时记 504、**客户端断开记 499**、模型目录回退缓存、`X-Total-Count` |
 | `e2e` | 构建真实二进制：**两个目录两个端口并行跑、各自独立的库、同目录第二个实例被拒、`--auto-port` 顺延** |
 
 端到端测试会自己 `go build` 一份二进制、用随机端口起进程、轮询 `/health`

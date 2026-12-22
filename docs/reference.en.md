@@ -12,7 +12,7 @@ The short version — install it, connect a client, read the dashboard — is in
 
 ## Contents
 
-- [The three protocols, side by side](protocols.en.md) — chat / responses / messages differences
+- [The four protocols, side by side](protocols.en.md) — chat / responses / messages / Google v1beta differences
 - [How the header is attached](#how-the-header-is-attached)
 - [Upstream API keys](#upstream-api-keys)
 - [Deployment: port, bind, access](#deployment-port-bind-access)
@@ -68,6 +68,11 @@ if opts.SendSessionHeader {
     h["x-opencode-session"] = sid
 }
 ```
+
+(For the Google native protocol against Google's own API (`*.googleapis.com`) the
+auth header is `x-goog-api-key: <key>` rather than `Authorization: Bearer` —
+Google treats Bearer as an OAuth token and returns 401 for an API key; the
+OpenCode gateway and generic relays still get Bearer.)
 
 Three things make that work:
 
@@ -490,17 +495,18 @@ Which surfaces are protected:
 | Path | Gated |
 |---|---|
 | `/v1/chat/completions` | yes |
-| `/v1/responses` | yes — one gate, all three protocols |
+| `/v1/responses` | yes — one gate, all four protocols |
 | `/v1/messages` | yes |
 | `/v1/messages/count_tokens` | yes |
+| `/v1beta/...` (and `/google/v1beta/...` alias) | yes (the Google entry also accepts `x-goog-api-key` and `?key=`) |
 | `/v1/models` | yes — otherwise the cached model list leaks |
 | `/api/*` (dashboard data) | yes — admin key `PROXY_ADMIN_KEYS` only (falls back to downstream key if unset) |
 | `/` (dashboard page) | no — static HTML, and the browser needs to load it before it can prompt for a password |
 | `/health` | no — anonymous probes get only `{"ok":true,"app":"simple-llm-router"}`; paths/PID/pool details require the admin key (`app` is the public identifier used to recognise another instance during port conflicts) |
 
-The three generation endpoints (`chat/completions`, `responses`, `messages`)
-each forward only to their **own** protocol upstream; the proxy never translates
-between protocols, and `count_tokens` follows the messages target. Switching
+The four generation endpoints (`chat/completions`, `responses`, `messages`,
+`/v1beta/...`) each forward only to their **own** protocol upstream; the proxy
+never translates between protocols, and `count_tokens` follows the messages target. Switching
 protocol is the client's job — see "Same-protocol forwarding only" in the README.
 
 Open the dashboard once with the key in the fragment:
@@ -516,13 +522,13 @@ Other public-hardening defaults:
   the reverse proxy as well. Body reads also carry a 120 s deadline so a slow
   upload cannot pin a connection indefinitely.
 - **Cross-site simple-request guard**: every POST entry point (`/v1/*`,
-  `count_tokens`, `/api/*`) requires `Content-Type: application/json` (otherwise
+  `count_tokens`, `/v1beta/*`, `/api/*`) requires `Content-Type: application/json` (otherwise
   `415`) and rejects requests whose `Origin` does not match the request Host
   (`403`). A random web page can no longer spend quota or trigger an upstream
   sync with a `text/plain` no-cors POST; curl / SDK clients that send no
   `Origin` are unaffected.
 - **Auth before parsing**: with an access password configured, `/v1/*` and
-  `count_tokens` return 401 before reading the body, parsing JSON or computing
+  `count_tokens` and `/v1beta/*` return 401 before reading the body, parsing JSON or computing
   session signatures — unauthenticated requests cause no memory/CPU/database work.
 - **Error sanitisation**: 502/503/504 responses only carry a short reason
   (`upstream request failed`, `upstream ttft timeout`, ...); upstream hostnames,
@@ -988,11 +994,12 @@ old names and behaviour is exactly as before the upgrade.
 | Model catalog | `UPSTREAM_MODELS_URL` | `OPENCODE_UPSTREAM_MODELS` |
 | Responses endpoint | `UPSTREAM_RESPONSES_URL` | `OPENCODE_UPSTREAM_RESPONSES` |
 | Messages endpoint | `UPSTREAM_MESSAGES_URL` | `OPENCODE_UPSTREAM_MESSAGES` |
+| Google v1beta root | `UPSTREAM_GOOGLE_URL` | `OPENCODE_UPSTREAM_GOOGLE` |
 | Single key | `UPSTREAM_API_KEY` | `OPENCODE_API_KEY` |
 | Multiple keys | `UPSTREAM_API_KEYS` | `OPENCODE_API_KEYS` |
 | Rotation mode | `UPSTREAM_KEY_MODE` | `OPENCODE_KEY_MODE` |
 
-One `UPSTREAM_BASE_URL` is enough: the program composes all four endpoints from
+One `UPSTREAM_BASE_URL` is enough: the program composes all five endpoints from
 a provider-specific template. A full URL for one protocol wins over composition;
 the two styles can be mixed and only the written protocol is overridden. Include
 the version segment (such as `/v1`) in the base:
@@ -1002,15 +1009,17 @@ the version segment (such as `/v1`) in the base:
 | chat | `<base>/chat/completions` | `<base>/openai/v1/chat/completions` |
 | responses | `<base>/responses` | `<base>/openai/v1/responses` |
 | messages | `<base>/messages` | `<base>/anthropic/v1/messages` |
+| google | `<base>` (write base up to `/v1beta`; `/v1` becomes `/v1beta`) | `<base>/google/v1beta` |
 | models | `<base>/models` | `<base>/v1/models` |
 
 The default base is `https://opencode.ai/inference/go`, which composes exactly
 the previous URLs. `auto` picks the OpenCode template for host `opencode.ai` or
 a path containing `/inference/go` (trailing slash optional); `--upstream-provider` overrides both the
 template and the session-header policy. Use `UPSTREAM_CHAT_URL`,
-`UPSTREAM_RESPONSES_URL`, `UPSTREAM_MESSAGES_URL` or `UPSTREAM_MODELS_URL` when
-an endpoint lives on a different host (and don't point Messages clients at it
-if none exists). `UPSTREAM_CHAT_URL` also works without a base, in which case the
+`UPSTREAM_RESPONSES_URL`, `UPSTREAM_MESSAGES_URL`, `UPSTREAM_GOOGLE_URL` (the
+v1beta root such as `.../google/v1beta`) or `UPSTREAM_MODELS_URL` when an endpoint
+lives on a different host (and don't point that protocol's clients at it if none
+exists). `UPSTREAM_CHAT_URL` also works without a base, in which case the
 siblings follow the legacy derivation. Priority: **explicit `*_URL` > base
 composition**; for one protocol, a generic name beats a legacy one.
 
@@ -1288,7 +1297,7 @@ them).
 
 ### Upstream circuit breaker
 
-One breaker per upstream `host:port`: the three protocols share one when they
+One breaker per upstream `host:port`: the protocols share one when they
 land on the same gateway, and the model catalog endpoint joins in too — same
 `host:port` as chat means the same breaker, a different host gets its own.
 
@@ -1453,7 +1462,7 @@ one.
 
 ### Test without spending quota
 
-Ships a fake upstream: native endpoints for all three protocols, streaming and
+Ships a fake upstream: native endpoints for all four protocols, streaming and
 non-streaming, with injectable delays and failures.
 
 ```bash
@@ -1489,12 +1498,12 @@ gofmt -l .                    # must print nothing
 |---|---|
 | `internal/config` | endpoint derivation (base templates / explicit overrides / legacy variables), provider inference, session-header switch, `.env` parsing (`export`, quotes, `#` inside values), token splitting, proxy URL parsing, timeout floors |
 | `internal/keypool` | serial order, rendezvous stickiness and minimal disruption when a key disappears, eviction state machine (`402`/`429`/`401`/5xx), backoff that cannot overflow, state persistence, no plaintext leakage |
-| `internal/session` | signature stability and discrimination, volatile-text normalization, prefix mode reusing a session on append and switching on rewrite, conv mode as a pure function of the header, **recovering a session after a restart from stored digests**, projecting all three protocols into chat shape (tool loops included), compaction detection |
+| `internal/session` | signature stability and discrimination, volatile-text normalization, prefix mode reusing a session on append and switching on rewrite, conv mode as a pure function of the header, **recovering a session after a restart from stored digests**, projecting all four protocols into chat shape (tool loops included), compaction detection |
 | `internal/cachediag` | the five verdicts — first turn, append, divergence point, rewind, client compaction, idle expiry — plus "a short gap with hits collapsing must alert rather than blame the TTL" |
-| `internal/usage` | usage mapping for all three protocols (Anthropic's `input+read+creation`), first-content detection (`response.created` is not first content), tail usage scan, error extraction, request shape |
+| `internal/usage` | usage mapping for all four protocols (Anthropic's `input+read+creation`, Gemini's `usageMetadata` / interactions), first-content detection (`response.created` is not first content), tail usage scan, error extraction, request shape |
 | `internal/store` | begin/finish accounting, `in_flight` cleanup, first-turn labelled once, both throughput figures, pagination and filters, CSV with BOM, whole-table key-state writes, prefix digest round-trip, `mark_stale` |
 | `internal/upstream` | **SOCKS5 and HTTP CONNECT handshakes** (auth included, plus rejection paths), direct fallback, stream idle timeout, breaker lifecycle (closed→open→half_open→closed), connection-reuse metrics |
-| `internal/server` | all three protocols, chunk-by-chunk streaming, `stream_options.include_usage` injection, count_tokens never recorded, the auth matrix (a token is never sent upstream), key retry with reassigned ownership, breaker fast-fail, idle timeout as `504`, **client disconnect as `499`**, catalogue fallback, `X-Total-Count` |
+| `internal/server` | all four protocols, chunk-by-chunk streaming, `stream_options.include_usage` injection, count_tokens never recorded, Google v1beta (`x-goog-api-key` / `?key=` auth, `alt=sse`, interactions, path-traversal guard, transparent-endpoint auth, upstream auth header by host), the auth matrix (a token is never sent upstream), key retry with reassigned ownership, breaker fast-fail, idle timeout as `504`, **client disconnect as `499`**, catalogue fallback, `X-Total-Count` |
 | `e2e` | builds the real binary: **two directories, two ports, two independent databases, refusing a second instance in one directory, `--auto-port` walking upward** |
 
 The end-to-end test builds its own binary, starts processes on random ports,

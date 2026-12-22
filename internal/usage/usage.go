@@ -1,13 +1,16 @@
-// Package usage 解析三套协议的用量字段，以及流式响应里的“首字”判定。
+// Package usage 解析四套协议的用量字段，以及流式响应里的“首字”判定。
 //
-// 三套协议的 usage 字段名完全不同，但语义一一对应：
+// 四套协议的 usage 字段名完全不同，但语义一一对应：
 //
 //	chat       prompt_tokens / completion_tokens / *_tokens_details
 //	responses  input_tokens  / output_tokens     / *_tokens_details
 //	messages   input_tokens  / output_tokens     / cache_read_input_tokens
+//	google     usageMetadata(promptTokenCount / candidatesTokenCount / ...)
+//	           interactions 的 usage(total_input_tokens / total_output_tokens / ...)
 //
-// 费用块方面 chat 与 responses 同名（usage.cost + usage.opencode.*），
-// 只有 token 那三处要换。
+// 费用块方面 chat / responses / messages 同名（usage.cost + usage.opencode.*），
+// Google 原生协议在 usageMetadata.cost / usageMetadata.opencode（interactions 在
+// usage 里），字段形状一致，只是外层容器不同。
 package usage
 
 import (
@@ -22,6 +25,7 @@ const (
 	ProtoChat      = "chat"
 	ProtoResponses = "responses"
 	ProtoMessages  = "messages"
+	ProtoGoogle    = "google"
 )
 
 // Usage 是统一后的用量。
@@ -70,6 +74,13 @@ func numPtr(v any) *float64 {
 	return nil
 }
 
+func stringOf(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
 func mapOf(v any) map[string]any {
 	if m, ok := v.(map[string]any); ok {
 		return m
@@ -87,6 +98,23 @@ func intOf(m map[string]any, key string) int {
 	return 0
 }
 
+// intOfAny 依次尝试多个字段名，返回第一个存在的数值。Google 原生协议里
+// generateContent 用 camelCase、interactions 用 snake_case，字段名不同但
+// 语义相同，靠这里归一。
+func intOfAny(m map[string]any, keys ...string) int {
+	if m == nil {
+		return 0
+	}
+	for _, key := range keys {
+		if v, ok := m[key]; ok && v != nil {
+			if f, ok := num(v); ok {
+				return int(f)
+			}
+		}
+	}
+	return 0
+}
+
 // FromObject 从完整的响应对象里取 usage 与费用。
 //
 // 费用字段口径（上游 /docs/console/api/inference#cost）：
@@ -99,7 +127,18 @@ func intOf(m map[string]any, key string) int {
 // 注意：部分模型不带 opencode 块（如 deepseek-v4-pro），此时费用留空而非记 0，
 // 以便和“确实免费”区分开。
 func FromObject(d map[string]any, proto string) Usage {
-	u := mapOf(d["usage"])
+	var u map[string]any
+	if proto == ProtoGoogle {
+		// Gemini generateContent 把用量与费用放在 usageMetadata；interactions
+		// 放在 usage。两者字段名一套 camelCase、一套 snake_case，统一在这里
+		// 映射到同一组内部字段。
+		u = mapOf(d["usageMetadata"])
+		if u == nil {
+			u = mapOf(d["usage"])
+		}
+	} else {
+		u = mapOf(d["usage"])
+	}
 	if u == nil {
 		return Usage{}
 	}
@@ -125,6 +164,24 @@ func FromObject(d map[string]any, proto string) Usage {
 		sum := intOf(u, "input_tokens") + intOf(u, "cache_read_input_tokens") +
 			intOf(u, "cache_creation_input_tokens")
 		ptok, otok = float64(sum), u["output_tokens"]
+	case ProtoGoogle:
+		// Gemini 的 candidatesTokenCount / total_output_tokens 只算可见输出，
+		// 思考 token 另算（totalTokenCount 才包含它）。与 OpenAI 的
+		// output_tokens 含 reasoning 的口径对齐：输出 = 候选 + 思考，
+		// reasoning 单列思考数。cachedContentTokenCount 已包含在 prompt 里，
+		// 与 chat 的 prompt_tokens 口径一致。
+		cand := intOfAny(u, "candidatesTokenCount", "total_output_tokens", "output_tokens")
+		thought := intOfAny(u, "thoughtsTokenCount", "total_thought_tokens", "reasoning_tokens")
+		return Usage{
+			PromptTokens:    intOfAny(u, "promptTokenCount", "total_input_tokens", "input_tokens"),
+			CachedTokens:    intOfAny(u, "cachedContentTokenCount", "total_cached_tokens", "cached_tokens"),
+			OutputTokens:    cand + thought,
+			ReasoningTokens: thought,
+			CostUSD:         numPtr(u["cost"]),
+			ListCostUSD:     numPtr(mapOf(u["opencode"])["list_cost"]),
+			AllowanceUSD:    numPtr(mapOf(u["opencode"])["allowance"]),
+			BillingSource:   stringOf(mapOf(u["opencode"])["billing_source"]),
+		}
 	default:
 		pdet = mapOf(u["prompt_tokens_details"])
 		cdet = mapOf(u["completion_tokens_details"])
@@ -213,6 +270,8 @@ func SSEHasContent(line []byte, proto string) bool {
 			return it == "message" || it == "function_call"
 		}
 		return false
+	case ProtoGoogle:
+		return googleSSEHasContent(d)
 	}
 	for _, ch := range listOf(d["choices"]) {
 		dl := mapOf(mapOf(ch)["delta"])
@@ -273,6 +332,8 @@ func SSEIsTerminal(line []byte, proto string) bool {
 		t, _ := d["type"].(string)
 		return t == "response.completed" || t == "response.failed" ||
 			t == "response.incomplete"
+	case ProtoGoogle:
+		return googleSSEIsTerminal(d)
 	}
 	for _, ch := range listOf(d["choices"]) {
 		if fr, ok := mapOf(ch)["finish_reason"].(string); ok && fr != "" {
@@ -280,6 +341,87 @@ func SSEIsTerminal(line []byte, proto string) bool {
 		}
 	}
 	return false
+}
+
+// googleSSEHasContent 判断 Google 原生协议的一帧是否已有可见输出。
+//
+// generateContent 看 candidates[].content.parts[]：text 非空、functionCall
+// 或 inlineData 都算首字；thought 文本也算（与 messages 的 thinking_delta
+// 口径一致）。interactions 看 step.delta 事件的 delta：text 非空、思考摘要
+// 的 content.text、图片与函数调用参数都算首字；thought_signature 这类只有
+// 密文的帧不算。
+func googleSSEHasContent(d map[string]any) bool {
+	ev := stringOf(d["event_type"])
+	if ev == "" {
+		ev = stringOf(d["type"])
+	}
+	if ev != "" {
+		if ev != "step.delta" {
+			return false
+		}
+		delta := mapOf(d["delta"])
+		if delta == nil {
+			return false
+		}
+		dt := stringOf(delta["type"])
+		if s := stringOf(delta["text"]); s != "" && dt != "thought_signature" {
+			return true
+		}
+		// thought_summary 的文本在 delta.content.text 里。
+		if c := mapOf(delta["content"]); c != nil && stringOf(c["text"]) != "" {
+			return true
+		}
+		// 图片增量：{"type":"image","mime_type":...,"data":...}。
+		if dt == "image" {
+			return true
+		}
+		if strings.Contains(dt, "function") || strings.Contains(dt, "tool") ||
+			delta["arguments"] != nil || delta["function_call"] != nil {
+			return true
+		}
+		return false
+	}
+	for _, craw := range listOf(d["candidates"]) {
+		content := mapOf(mapOf(craw)["content"])
+		for _, praw := range listOf(content["parts"]) {
+			part := mapOf(praw)
+			if part == nil {
+				continue
+			}
+			if s := stringOf(part["text"]); s != "" {
+				return true
+			}
+			if part["functionCall"] != nil || part["function_call"] != nil ||
+				part["inlineData"] != nil || part["inline_data"] != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// googleSSEIsTerminal 判断 Google 原生协议的终止帧。
+//
+// generateContent 看候选的 finishReason；interactions 看 interaction.* 终态
+// 事件。有些实现把 usageMetadata 单独放在一个没有 candidates 的收尾块里，
+// 也按终止帧处理。
+func googleSSEIsTerminal(d map[string]any) bool {
+	ev := stringOf(d["event_type"])
+	if ev == "" {
+		ev = stringOf(d["type"])
+	}
+	switch ev {
+	case "interaction.completed", "interaction.failed", "interaction.incomplete",
+		"interaction.cancelled":
+		return true
+	}
+	cands := listOf(d["candidates"])
+	for _, craw := range cands {
+		if fr := stringOf(mapOf(craw)["finishReason"]); fr != "" {
+			return true
+		}
+	}
+	return len(cands) == 0 && len(mapOf(d["usageMetadata"])) > 0
 }
 
 func listOf(v any) []any {
@@ -329,6 +471,21 @@ func ScanUsage(tail []byte, proto string) Usage {
 			}
 			if len(u) > 0 {
 				return FromObject(map[string]any{"usage": u}, proto)
+			}
+			continue
+		case ProtoGoogle:
+			// generateContent 流式在最后一个数据块的 usageMetadata；interactions
+			// 在 interaction.completed 事件的 interaction.usage（或顶层 usage）。
+			if len(mapOf(d["usageMetadata"])) > 0 {
+				return FromObject(d, proto)
+			}
+			if inter := mapOf(d["interaction"]); len(inter) > 0 {
+				if u := mapOf(inter["usage"]); len(u) > 0 {
+					return FromObject(map[string]any{"usage": u}, proto)
+				}
+			}
+			if u := mapOf(d["usage"]); len(u) > 0 {
+				return FromObject(d, proto)
 			}
 			continue
 		}

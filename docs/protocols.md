@@ -1,10 +1,10 @@
-# 三协议对照与实测
+# 四协议对照与实测
 
 [English](protocols.en.md) · **简体中文**
 
-一个页面说清 `chat/completions`、`responses`、`messages` 三条路径的差异，以及哪些
-行为是**实测**出来的、哪些是上游的限制。所有数字都来自真实上游（非 mock），测量时间
-2026-12-12，上游 `opencode.ai/inference/go`。
+一个页面说清 `chat/completions`、`responses`、`messages` 与 Google Gemini 原生
+`v1beta` 四条路径的差异，以及哪些行为是**实测**出来的、哪些是上游的限制。所有数字
+都来自真实上游（非 mock），测量时间 2026-12-12，上游 `opencode.ai/inference/go`。
 
 ---
 
@@ -16,16 +16,22 @@
 | `POST /v1/responses` | `.../openai/v1/responses` | `responses` |
 | `POST /v1/messages` | `.../anthropic/v1/messages` | `messages` |
 | `POST /v1/messages/count_tokens` | `.../anthropic/v1/messages/count_tokens` | 不记账 |
+| `POST /v1beta/models/{model}:generateContent` | `.../google/v1beta/models/{model}:generateContent` | `google` |
+| `POST /v1beta/models/{model}:streamGenerateContent?alt=sse` | 同路径（SSE） | `google` |
+| `POST /v1beta/interactions` | `.../google/v1beta/interactions` | `google` |
+| `POST /v1beta/...` 其余方法（`countTokens` 等） | 同路径 | 不记账 |
 
-只做**同协议**转发，不互转。落点由 `UPSTREAM_BASE_URL` 按 provider 模板拼接，
-可用 `UPSTREAM_CHAT_URL` / `UPSTREAM_RESPONSES_URL` / `UPSTREAM_MESSAGES_URL` /
-`UPSTREAM_MODELS_URL` 分别写完整 URL 覆盖（显式值优先；老的 `UPSTREAM_URL` /
-`OPENCODE_UPSTREAM*` 仍兼容）；同主机共用一个连接池，
-代理由 `UPSTREAM_PROXY` 统一控制。
+只做**同协议**转发，不互转。`/google/v1beta/...` 是与上游同形的别名。落点由
+`UPSTREAM_BASE_URL` 按 provider 模板拼接，可用 `UPSTREAM_CHAT_URL` /
+`UPSTREAM_RESPONSES_URL` / `UPSTREAM_MESSAGES_URL` / `UPSTREAM_GOOGLE_URL`（Google
+写 v1beta 根地址）/ `UPSTREAM_MODELS_URL` 分别覆盖（显式值优先；老的
+`UPSTREAM_URL` / `OPENCODE_UPSTREAM*` 仍兼容）；同主机共用一个连接池，
+代理由 `UPSTREAM_PROXY` 统一控制。Google 入口的查询串原样保留（`alt=sse` 不丢），
+只有客户端用来鉴权的 `key` 参数会被剥掉。
 
 ## 2. 请求体改了什么
 
-除下面两处，请求体逐字节透传（`internal/server/server_test.go` 里的协议用例断言整包相等）：
+除下面两处，请求体逐字节透传（`internal/server/server_test.go` 里的协议用例断言整包相等；Google 请求体同样逐字节透传）：
 
 - `session` / `session_id` 字段会被当作会话覆盖消费掉并剥离（本代理的扩展）
 - `stream_options.include_usage` **只**往 chat 注入；另两条协议塞进去会被上游拒
@@ -35,21 +41,29 @@
 
 响应侧一律原样回传，包括 SSE 的 `event:` 名与分帧。
 
-所有 POST 入口（三套生成协议、`count_tokens`、`/api/*`）还要求
+所有 POST 入口（四套生成协议、`count_tokens`、`/api/*`）还要求
 `Content-Type: application/json`，且若带 `Origin` 必须与请求 `Host` 同源
 （否则 `415` / `403`）——防止任意网页用 `text/plain` 简单请求跨站消耗额度。
 
-### 2.1 请求头：只透传三个
+### 2.1 请求头：只透传四个
 
-上游请求头由代理自己拼（`Authorization` 用池里的 key，`Accept` 按是否流式，
+上游请求头由代理自己拼（`Authorization` 用池里的 key —— Google 协议直连
+`*.googleapis.com` 时改用 `x-goog-api-key`，`Accept` 按是否流式，
 `Accept-Encoding: identity` 为了不让压缩打乱 SSE 分帧）。除此之外**只**从下游
-透传这三个：
+透传这四个：
 
 | 头 | 为什么必须透传 |
 |---|---|
 | `anthropic-version` | Messages API 的协议必填项。丢了，严格的上游直接 400 —— 实测 `amr-link` 就是这个行为，整条 `/v1/messages` 会完全不可用 |
 | `anthropic-beta` | 功能开关。丢了不报错，只是新特性静默失效，更难查 |
 | `openai-beta` | 同上，Responses API 的 beta 特性 |
+| `x-goog-api-client` | Google SDK 的客户端标识，仅作诊断用 |
+
+Google 入口的访问口令还接受 `x-goog-api-key` 头与 `?key=` 查询参数（`@ai-sdk/google`
+与 curl 的默认写法）；它们只在本机比对，不会透传到上游。上游鉴权用服务端 key 池里
+的 key：OpenCode 网关与通用中转站走 `Authorization: Bearer`；上游主机是 Google 官方
+API（`*.googleapis.com`）时改发 `x-goog-api-key` —— 官方 API 会把 Bearer 当成 OAuth
+令牌，API key 放进去直接 401。
 
 客户端没带 `anthropic-version` 时，`/v1/messages` 与 `/v1/messages/count_tokens`
 会补上协议默认值 `2023-06-01`（这个头的取值本就是固定常量，补它不改变语义，
@@ -61,13 +75,13 @@
 
 ## 3. 用量与费用字段
 
-| 内部字段 | chat | responses | messages (Anthropic) |
-|---|---|---|---|
-| `prompt_tokens` | `prompt_tokens` | `input_tokens` | `input + cache_read + cache_creation` |
-| `cached_tokens` | `prompt_tokens_details.cached_tokens` | `input_tokens_details.cached_tokens` | `cache_read_input_tokens` |
-| `output_tokens` | `completion_tokens` | `output_tokens` | `output_tokens` |
-| `reasoning_tokens` | `completion_tokens_details.reasoning_tokens` | `output_tokens_details.reasoning_tokens` | `output_tokens_details.thinking_tokens` |
-| 费用 | `cost` / `opencode.{list_cost,allowance,billing_source}` | 同左 | 同左 |
+| 内部字段 | chat | responses | messages (Anthropic) | google (Gemini) |
+|---|---|---|---|---|
+| `prompt_tokens` | `prompt_tokens` | `input_tokens` | `input + cache_read + cache_creation` | `promptTokenCount` / `total_input_tokens` |
+| `cached_tokens` | `prompt_tokens_details.cached_tokens` | `input_tokens_details.cached_tokens` | `cache_read_input_tokens` | `cachedContentTokenCount` / `total_cached_tokens` |
+| `output_tokens` | `completion_tokens` | `output_tokens` | `output_tokens` | `candidatesTokenCount + thoughtsTokenCount` / `total_output_tokens + total_thought_tokens` |
+| `reasoning_tokens` | `completion_tokens_details.reasoning_tokens` | `output_tokens_details.reasoning_tokens` | `output_tokens_details.thinking_tokens` | `thoughtsTokenCount` / `total_thought_tokens` |
+| 费用 | `cost` / `opencode.{list_cost,allowance,billing_source}` | 同左 | 同左 | `usageMetadata.cost` / `usageMetadata.opencode.*`（interactions 在 `usage` 里） |
 
 **Anthropic 的坑**：`input_tokens` 只是**没命中缓存的剩余部分**。实测一条命中缓存的
 请求 `input=13 / cache_read=5411`，直接把 `input_tokens` 当输入会算出 **41623%**
@@ -75,7 +89,8 @@
 
 流式用量位置也不同：chat 在带 `usage` 的数据帧，responses 在 `response.completed`
 的 `response.usage`，messages 在 `message_delta.usage`（`message_start.message.usage`
-只有 token，没有费用块）。
+只有 token，没有费用块），Google generateContent 在最后一个数据块的 `usageMetadata`，
+interactions 在 `interaction.completed` 事件的 `interaction.usage`。
 
 ## 4. 缓存归属（最反直觉的一条）
 
@@ -100,7 +115,7 @@
 
 ## 5. 会话识别（sid 怎么来的）
 
-三套协议的 `input[]` / `content[]` 都被投影成 chat 形状的消息列表，再走同一套前缀
+四套协议的 `input[]` / `content[]` / Gemini `contents[]` 都被投影成 chat 形状的消息列表，再走同一套前缀
 指纹：
 
 - `reasoning`（responses）与 `thinking` / `redacted_thinking`（messages）**跳过** ——
@@ -155,7 +170,7 @@ sid = "ses_" + sha256("conv:" + X-Conversation-ID)[:32]
 | 思考不能关 | messages / responses 传 `reasoning_effort: "none"` → 400 `Thinking cannot be disabled` |
 | 输出下限 | `max_output_tokens` < 16 → 400 `must be >= 16` |
 | 地区限制 | `beam-contributor`、`jev-1.14`、`muse-ember-1.1-free`、`muse-spark-1.2/1.3` → 403 `RegionError` |
-| 协议限制 | `gemini-decision-1`、`gpt-6-luna-decision` → 400 `ModelProtocolUnsupported` |
+| 协议限制 | `gemini-decision-1`、`gpt-6-luna-decision` → 400 `ModelProtocolUnsupported`；`gemini-4-argon` 只支持 Google 原生 v1beta（`generateContent` / `interactions`），打 chat / responses / messages 同样 400 |
 | chat 翻译会坏工具结果 | Responses 实现的模型（`subq-savant` 系列）在 chat 二阶必 400 `input/N/output: must be string...`，必须走 `/v1/responses` |
 
 ## 7. 怎么自己复现

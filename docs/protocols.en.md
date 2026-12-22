@@ -1,11 +1,11 @@
-# The three protocols, side by side
+# The four protocols, side by side
 
 [简体中文](protocols.md) · **English**
 
-One page for the differences between `chat/completions`, `responses` and
-`messages`, plus which behaviours are **measured** and which are upstream
-limits. Every number below comes from the real upstream (not a mock), measured
-on 2026-12-12 against `opencode.ai/inference/go`.
+One page for the differences between `chat/completions`, `responses`, `messages`
+and Google Gemini native `v1beta`, plus which behaviours are **measured** and
+which are upstream limits. Every number below comes from the real upstream (not a
+mock), measured on 2026-12-12 against `opencode.ai/inference/go`.
 
 ---
 
@@ -17,13 +17,21 @@ on 2026-12-12 against `opencode.ai/inference/go`.
 | `POST /v1/responses` | `.../openai/v1/responses` | `responses` |
 | `POST /v1/messages` | `.../anthropic/v1/messages` | `messages` |
 | `POST /v1/messages/count_tokens` | `.../anthropic/v1/messages/count_tokens` | not recorded |
+| `POST /v1beta/models/{model}:generateContent` | `.../google/v1beta/models/{model}:generateContent` | `google` |
+| `POST /v1beta/models/{model}:streamGenerateContent?alt=sse` | same path (SSE) | `google` |
+| `POST /v1beta/interactions` | `.../google/v1beta/interactions` | `google` |
+| other `POST /v1beta/...` methods (`countTokens`, ...) | same path | not recorded |
 
-Forwarding is **same-protocol only**; nothing is translated. Targets are
-composed from `UPSTREAM_BASE_URL` using the provider's template and can be
-overridden per protocol with `UPSTREAM_CHAT_URL` / `UPSTREAM_RESPONSES_URL` /
-`UPSTREAM_MESSAGES_URL` / `UPSTREAM_MODELS_URL` (explicit URLs win; the older
-`UPSTREAM_URL` / `OPENCODE_UPSTREAM*` names still work). The same host shares one connection pool, and `UPSTREAM_PROXY`
-controls proxying for all of them.
+Forwarding is **same-protocol only**; nothing is translated. `/google/v1beta/...` is
+an alias mirroring the upstream shape. Targets are composed from
+`UPSTREAM_BASE_URL` using the provider's template and can be overridden per
+protocol with `UPSTREAM_CHAT_URL` / `UPSTREAM_RESPONSES_URL` /
+`UPSTREAM_MESSAGES_URL` / `UPSTREAM_GOOGLE_URL` (the v1beta root) /
+`UPSTREAM_MODELS_URL` (explicit URLs win; the older `UPSTREAM_URL` /
+`OPENCODE_UPSTREAM*` names still work). The same host shares one connection pool,
+and `UPSTREAM_PROXY` controls proxying for all of them. Google query parameters
+are preserved (`alt=sse` is never dropped); only the client's auth `key` parameter
+is stripped.
 
 ## 2. What happens to the request body
 
@@ -42,24 +50,34 @@ float64.
 
 Responses come back untouched, including SSE `event:` names and framing.
 
-Every POST entry point (the three generation protocols, `count_tokens`,
+Every POST entry point (the four generation protocols, `count_tokens`,
 `/api/*`) also requires `Content-Type: application/json`, and if `Origin` is
 present it must match the request's `Host` (otherwise `415` / `403`) — this
 stops a random page from spending quota cross-site with a `text/plain` simple
 request.
 
-### 2.1 Request headers: only three pass through
+### 2.1 Request headers: only four pass through
 
 The upstream headers are assembled by the proxy (`Authorization` uses the key from
-the pool, `Accept` depends on streaming, `Accept-Encoding: identity` keeps
-compression from disturbing SSE framing). Beyond that, **only** these three are
-forwarded from the client:
+the pool — for the Google protocol against `*.googleapis.com` it is sent as
+`x-goog-api-key` instead; `Accept` depends on streaming, `Accept-Encoding:
+identity` keeps compression from disturbing SSE framing). Beyond that, **only**
+these four are forwarded from the client:
 
 | Header | Why it must pass through |
 |---|---|
 | `anthropic-version` | Required by the Messages API. Without it, a strict upstream returns 400 — measured on `amr-link`, which made `/v1/messages` completely unusable |
 | `anthropic-beta` | Feature flags. Dropping it raises no error, it just silently disables new features — harder to diagnose |
 | `openai-beta` | Same, for Responses API beta features |
+| `x-goog-api-client` | Google SDK client identifier, diagnostic only |
+
+On the Google entry the access key is also accepted via the `x-goog-api-key`
+header or the `?key=` query parameter (the defaults of `@ai-sdk/google` and curl);
+they are compared locally and never forwarded. Upstream auth uses the key from the
+server-side pool: the OpenCode gateway and generic relays get
+`Authorization: Bearer`; when the upstream host is Google's own API
+(`*.googleapis.com`) the key is sent as `x-goog-api-key` instead — Google treats
+Bearer as an OAuth token and returns 401 for an API key.
 
 If the client omits `anthropic-version`, `/v1/messages` and
 `/v1/messages/count_tokens` fill in the protocol default `2023-06-01` (the value
@@ -73,13 +91,13 @@ belong to the server, and `Content-Type` / `Content-Length` / `User-Agent` /
 
 ## 3. Usage and cost fields
 
-| Internal field | chat | responses | messages (Anthropic) |
-|---|---|---|---|
-| `prompt_tokens` | `prompt_tokens` | `input_tokens` | `input + cache_read + cache_creation` |
-| `cached_tokens` | `prompt_tokens_details.cached_tokens` | `input_tokens_details.cached_tokens` | `cache_read_input_tokens` |
-| `output_tokens` | `completion_tokens` | `output_tokens` | `output_tokens` |
-| `reasoning_tokens` | `completion_tokens_details.reasoning_tokens` | `output_tokens_details.reasoning_tokens` | `output_tokens_details.thinking_tokens` |
-| Cost | `cost` / `opencode.{list_cost,allowance,billing_source}` | same | same |
+| Internal field | chat | responses | messages (Anthropic) | google (Gemini) |
+|---|---|---|---|---|
+| `prompt_tokens` | `prompt_tokens` | `input_tokens` | `input + cache_read + cache_creation` | `promptTokenCount` / `total_input_tokens` |
+| `cached_tokens` | `prompt_tokens_details.cached_tokens` | `input_tokens_details.cached_tokens` | `cache_read_input_tokens` | `cachedContentTokenCount` / `total_cached_tokens` |
+| `output_tokens` | `completion_tokens` | `output_tokens` | `output_tokens` | `candidatesTokenCount + thoughtsTokenCount` / `total_output_tokens + total_thought_tokens` |
+| `reasoning_tokens` | `completion_tokens_details.reasoning_tokens` | `output_tokens_details.reasoning_tokens` | `output_tokens_details.thinking_tokens` | `thoughtsTokenCount` / `total_thought_tokens` |
+| Cost | `cost` / `opencode.{list_cost,allowance,billing_source}` | same | same | `usageMetadata.cost` / `usageMetadata.opencode.*` (or under `usage` for interactions) |
 
 **The Anthropic trap**: `input_tokens` is only the *uncached remainder*. One
 measured cached request reports `input=13 / cache_read=5411`; treating
@@ -89,7 +107,8 @@ gives 5424 / 5411 = 99.8%.
 Streaming usage also lives in different places: chat in a data frame carrying
 `usage`, responses in `response.completed` → `response.usage`, messages in
 `message_delta.usage` (`message_start.message.usage` has tokens but no cost
-block).
+block), Google generateContent in the last chunk's `usageMetadata`, interactions
+in the `interaction.completed` event's `interaction.usage`.
 
 ## 4. Where the cache actually lives (the least intuitive part)
 
@@ -117,7 +136,7 @@ Consequences:
 
 ## 5. How a session id is derived
 
-`input[]` (responses) and `content[]` (messages) are projected into chat-shaped
+`input[]` (responses), `content[]` (messages) and Gemini `contents[]` are projected into chat-shaped
 messages, then run through one prefix fingerprint:
 
 - `reasoning` (responses) and `thinking` / `redacted_thinking` (messages) are
@@ -186,7 +205,7 @@ Three boundaries, all of them important:
 | Thinking cannot be disabled | `reasoning_effort: "none"` → 400 `Thinking cannot be disabled` |
 | Output floor | `max_output_tokens` < 16 → 400 `must be >= 16` |
 | Region | `beam-contributor`, `jev-1.14`, `muse-ember-1.1-free`, `muse-spark-1.2/1.3` → 403 `RegionError` |
-| Protocol | `gemini-decision-1`, `gpt-6-luna-decision` → 400 `ModelProtocolUnsupported` |
+| Protocol | `gemini-decision-1`, `gpt-6-luna-decision` → 400 `ModelProtocolUnsupported`; `gemini-4-argon` only speaks Google native v1beta (`generateContent` / `interactions`) and returns 400 on chat / responses / messages |
 | chat translation breaks tool results | Responses-implemented models (`subq-savant` family) fail the second chat turn with `input/N/output: must be string...`; use `/v1/responses` |
 
 ## 7. Reproducing this

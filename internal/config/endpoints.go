@@ -5,12 +5,14 @@ import (
 	"strings"
 )
 
-// 默认上游。OpenCode Go 网关的三套协议不在同一层：
-// chat/responses 在 openai/v1 下，messages 在 anthropic/v1 下，模型目录在 v1 下。
+// 默认上游。OpenCode Go 网关的四套协议不在同一层：
+// chat/responses 在 openai/v1 下，messages 在 anthropic/v1 下，
+// Google 原生协议在 google/v1beta 下，模型目录在 v1 下。
 const (
-	DefaultBase  = "https://opencode.ai/inference/go"
-	DefaultChat  = "https://opencode.ai/inference/go/openai/v1/chat/completions"
-	DefaultModel = "https://opencode.ai/inference/go/v1/models"
+	DefaultBase   = "https://opencode.ai/inference/go"
+	DefaultChat   = "https://opencode.ai/inference/go/openai/v1/chat/completions"
+	DefaultGoogle = "https://opencode.ai/inference/go/google/v1beta"
+	DefaultModel  = "https://opencode.ai/inference/go/v1/models"
 )
 
 // Provider 决定路径拼接模板，以及要不要发 x-opencode-session。
@@ -21,11 +23,15 @@ const (
 	ProviderGeneric  Provider = "generic"
 )
 
-// Endpoints 是四个落点。四套地址各自独立，不做协议互转。
+// Endpoints 是五个落点。各套地址各自独立，不做协议互转。
+//
+// Google 存的是 v1beta 根地址（不是完整叶子）：模型与方法在路径里动态拼接，
+// 例如 <Google>/models/{model}:generateContent、<Google>/interactions。
 type Endpoints struct {
 	Chat      string
 	Responses string
 	Messages  string
+	Google    string
 	Models    string
 }
 
@@ -34,12 +40,14 @@ var endpointTemplates = map[Provider]map[string]string{
 		"chat":      "/openai/v1/chat/completions",
 		"responses": "/openai/v1/responses",
 		"messages":  "/anthropic/v1/messages",
+		"google":    "/google/v1beta",
 		"models":    "/v1/models",
 	},
 	ProviderGeneric: {
 		"chat":      "/chat/completions",
 		"responses": "/responses",
 		"messages":  "/messages",
+		"google":    "/v1beta",
 		"models":    "/models",
 	},
 }
@@ -55,7 +63,7 @@ func NormalizeBase(raw string) (string, bool) {
 	}
 	path := strings.TrimRight(u.Path, "/")
 	changed := false
-	for _, suffix := range []string{"/openai/v1/chat/completions", "/chat/completions", "/completions"} {
+	for _, suffix := range []string{"/openai/v1/chat/completions", "/chat/completions", "/completions", "/google/v1beta"} {
 		if strings.HasSuffix(path, suffix) {
 			path = path[:len(path)-len(suffix)]
 			changed = true
@@ -76,17 +84,30 @@ func NormalizeBase(raw string) (string, bool) {
 	return out.String(), changed
 }
 
-// EndpointsFromBase 按 provider 模板从 base 拼出四个端点。
+// EndpointsFromBase 按 provider 模板从 base 拼出五个端点。
 func EndpointsFromBase(base string, p Provider) Endpoints {
 	tpl, ok := endpointTemplates[p]
 	if !ok {
 		tpl = endpointTemplates[ProviderGeneric]
 	}
 	root := strings.TrimRight(base, "/")
+	google := root + tpl["google"]
+	if p == ProviderGeneric || !ok {
+		// 通用 base 通常已经写到版本段（如 /v1 或 /v1beta）：把 /v1 换成
+		// /v1beta，已经是 /v1beta 就原样用，否则补上 /v1beta。
+		if strings.HasSuffix(root, "/v1beta") {
+			google = root
+		} else if strings.HasSuffix(root, "/v1") {
+			google = strings.TrimSuffix(root, "/v1") + "/v1beta"
+		} else {
+			google = root + "/v1beta"
+		}
+	}
 	return Endpoints{
 		Chat:      root + tpl["chat"],
 		Responses: root + tpl["responses"],
 		Messages:  root + tpl["messages"],
+		Google:    google,
 		Models:    root + tpl["models"],
 	}
 }
@@ -164,6 +185,58 @@ func MessagesURL(raw string) string {
 	out := *u
 	out.Path = path
 	out.RawPath = ""
+	return out.String()
+}
+
+// GoogleURL 从 chat 端点推出 Google 原生 v1beta 的根地址。
+//
+// OpenCode 的形状是 <prefix>/openai/v1/chat/completions，对应
+// <prefix>/google/v1beta；通用服务商则是 <prefix>/v1/chat/completions ->
+// <prefix>/v1beta。只换叶子会得到 .../openai/v1beta，上游 404。
+func GoogleURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	path := strings.TrimRight(u.Path, "/")
+	cut := 0
+	for _, suffix := range []string{"/chat/completions", "/completions"} {
+		if strings.HasSuffix(path, suffix) {
+			cut = len(suffix)
+			break
+		}
+	}
+	if cut > 0 {
+		path = path[:len(path)-cut]
+	}
+	segs := strings.Split(path, "/")
+	swapped := false
+	for i := len(segs) - 1; i >= 0; i-- {
+		if segs[i] == "openai" {
+			segs[i] = "google"
+			swapped = true
+			break
+		}
+	}
+	path = strings.TrimRight(strings.Join(segs, "/"), "/")
+	switch {
+	case swapped && strings.HasSuffix(path, "/v1"):
+		path = strings.TrimSuffix(path, "/v1") + "/v1beta"
+	case swapped:
+		if !strings.HasSuffix(path, "/v1beta") {
+			path += "/v1beta"
+		}
+	case strings.HasSuffix(path, "/v1"):
+		path = strings.TrimSuffix(path, "/v1") + "/v1beta"
+	case strings.HasSuffix(path, "/v1beta"):
+	default:
+		path += "/v1beta"
+	}
+	out := *u
+	out.Path = path
+	out.RawPath = ""
+	out.RawQuery = ""
+	out.Fragment = ""
 	return out.String()
 }
 

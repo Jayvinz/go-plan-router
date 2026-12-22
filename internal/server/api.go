@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Jayvinz/simple-llm-router/internal/config"
+	"github.com/Jayvinz/simple-llm-router/internal/usage"
 )
 
 // floatQuery 读一个浮点查询参数，坏了就用默认值。
@@ -52,6 +53,17 @@ func (s *Server) instanceInfo() map[string]any {
 
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
+
+	// Google 原生 v1beta 的 GET（models 列表、interactions 查询等）透明转发。
+	// 放在 /api/* 之前：这些路径不属于面板，只认下游访问口令。
+	if suffix, ok := googlePathSuffix(path); ok {
+		if !googleSuffixSafe(suffix) {
+			s.writeErr(w, 404, "not found", "proxy_error")
+			return
+		}
+		s.handleGoogleTransparent(w, r, suffix)
+		return
+	}
 
 	// /api/* 受面板管理鉴权保护（PROXY_ADMIN_KEYS；未设时沿用下游口令）。
 	// / 和 /index.html 放行 —— 那只是静态页面，不含数据；如果连页面都 401，
@@ -319,6 +331,18 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if suffix, ok := googlePathSuffix(path); ok {
+		if !googleSuffixSafe(suffix) {
+			s.writeErr(w, 404, "not found", "proxy_error")
+			return
+		}
+		if googleIsGeneration(suffix) {
+			s.handleProxy(w, r, usage.ProtoGoogle)
+		} else {
+			s.handleGoogleTransparent(w, r, suffix)
+		}
+		return
+	}
 	if countTokensEndpoints[path] {
 		s.handleCountTokens(w, r)
 		return

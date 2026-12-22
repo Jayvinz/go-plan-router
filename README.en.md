@@ -6,10 +6,11 @@
 > and similar plans together behind one local gateway — pooling keys, network egress
 > and protocols so separate plan quotas add up to **plenty of low-cost DeepSeek tokens**.
 
-A local LLM router: OpenAI chat, OpenAI Responses and Anthropic Messages are routed
-**verbatim** to their own native upstream endpoints — no protocol translation, no
-body rewriting, only the headers a client form has no field for. Ships a local
-dashboard for tokens, latency and prompt-cache hit rate with miss attribution.
+A local LLM router: OpenAI chat, OpenAI Responses, Anthropic Messages and Google
+Gemini native v1beta are routed **verbatim** to their own native upstream
+endpoints — no protocol translation, no body rewriting, only the headers a client
+form has no field for. Ships a local dashboard for tokens, latency and prompt-cache
+hit rate with miss attribution.
 
 Works against any OpenAI / Anthropic compatible upstream. **OpenCode Go gets
 dedicated support** — see below.
@@ -19,7 +20,8 @@ dedicated support** — see below.
 ```
 your client ──▶ /v1/chat/completions ─┐
             ──▶ /v1/responses        ─┼──▶ upstream (OpenCode Go or any compatible gateway)
-            ──▶ /v1/messages         ─┘
+            ──▶ /v1/messages         ─┤
+            ──▶ /v1beta/...          ─┘
                         │
                         ├─ dashboard  http://127.0.0.1:45104/
                         └─ metrics    metrics.db (SQLite, survives restarts)
@@ -31,7 +33,7 @@ your client ──▶ /v1/chat/completions ─┐
 
 | | What it does | Why it deserves its own line |
 |---|---|---|
-| **Three protocols, forwarded verbatim** | chat / responses / messages each hit their own native endpoint; bodies go through byte for byte | no translator means no field gets lost in translation; whatever the upstream supports is what the client gets |
+| **Four protocols, forwarded verbatim** | chat / responses / messages / Google v1beta each hit their own native endpoint; bodies go through byte for byte | no translator means no field gets lost in translation; whatever the upstream supports is what the client gets. Gemini models that only speak the native API (such as `gemini-4-argon`) work too |
 | **Dedicated OpenCode Go support** | auto-detects opencode.ai and adds `x-opencode-session`, with four session-key derivation modes | client forms have no field for that header; without it you cannot connect, and without a stable key the prompt cache hit rate drops to zero and cost goes up 5–25× |
 | **Switchable client identity** | 14 built-in presets (Claude Code / Codex / Cursor / Trae / Qoder / Antigravity …), one flag to switch | upstreams gate on the client fingerprint; changing it needs no code change, and a version bump is a single flag |
 | **Built for weak networks** | separate connect / first-byte / inter-chunk idle timeouts, per-host circuit breaker, in-stream watchdog, key-pool retry | one 600 s ceiling cannot tell "upstream is dead" from "the link hiccuped"; three stages name the one that stalled |
@@ -214,13 +216,14 @@ cd ~/svc/opencode-proxy-test && ./simple-llm-router --name test --port 45204
 
 ## What the proxy does and does not do
 
-Three protocols, each forwarded within itself:
+Four protocols, each forwarded within itself:
 
 | Downstream | Upstream |
 |---|---|
 | `POST /v1/chat/completions` | `.../openai/v1/chat/completions` |
 | `POST /v1/responses` | `.../openai/v1/responses` |
 | `POST /v1/messages` (+ `count_tokens`) | `.../anthropic/v1/messages` |
+| `POST /v1beta/...` (or `/google/v1beta/...`) | `.../google/v1beta/...` |
 
 Request bodies go out verbatim and responses come back verbatim: no rewriting
 `messages` into `input[]`, no translating Anthropic content blocks, and no
@@ -228,6 +231,51 @@ falling back from one protocol to another. A self-written conversion layer would
 become a new bug source, and once stacked on top of the upstream's own translation
 you can no longer tell which layer broke it. One less layer, one less thing to
 debug.
+
+### Google Gemini native v1beta
+
+Gemini models such as `gemini-4-argon` are served by the upstream only through the
+Google native protocol; calling them via chat / responses / messages returns
+`400 ModelProtocolUnsupported`. `POST /v1beta/...` forwards verbatim to
+`.../google/v1beta/...`:
+
+| Downstream | Upstream |
+|---|---|
+| `POST /v1beta/models/{model}:generateContent` | `.../google/v1beta/models/{model}:generateContent` |
+| `POST /v1beta/models/{model}:streamGenerateContent?alt=sse` | same path, SSE forwarded verbatim |
+| `POST /v1beta/interactions` (`stream: true` uses SSE) | `.../google/v1beta/interactions` |
+| other `POST /v1beta/...` methods (`countTokens`, `embedContent`, ...) | same path, transparent, not recorded |
+
+`/google/v1beta/...` is an alias mirroring the upstream shape. Query parameters are
+preserved (`alt=sse` is never dropped); only the client's auth `key` query
+parameter is stripped before forwarding.
+
+For native Gemini SDKs (`@ai-sdk/google`), set `baseURL` to the proxy's `/v1beta`
+and `apiKey` to the proxy access key. The SDK sends the key as `x-goog-api-key`;
+the Google entry accepts `x-goog-api-key`, `Authorization: Bearer` and `?key=`,
+all compared locally, and always uses the server-side key pool upstream.
+
+Upstream auth defaults to `Authorization: Bearer <pool key>`; when the upstream
+host is Google's own API (`*.googleapis.com`, e.g.
+`UPSTREAM_BASE_URL=https://generativelanguage.googleapis.com/v1beta`), the key is
+sent as `x-goog-api-key` instead — Google treats Bearer as an OAuth token and
+returns 401 for an API key.
+
+```ts
+import { createGoogleGenerativeAI } from '@ai-sdk/google'
+const google = createGoogleGenerativeAI({
+  baseURL: 'http://127.0.0.1:45104/v1beta',
+  apiKey: process.env.PROXY_ACCESS_KEY, // proxy access key, not the upstream key
+})
+```
+
+Accounting follows Gemini's `usageMetadata`: `promptTokenCount` is input
+(`cachedContentTokenCount` is the cache hit), output is `candidatesTokenCount +
+thoughtsTokenCount`, and `thoughtsTokenCount` is also recorded as
+`reasoning_tokens`; cost comes from `usageMetadata.cost` and
+`usageMetadata.opencode.*`. The Interactions API maps `usage.total_input_tokens /
+total_output_tokens / total_thought_tokens / total_cached_tokens` to the same
+fields.
 
 ### API
 
@@ -241,8 +289,9 @@ debug.
 | `GET /api/breakdown?hours=24` | per-model aggregate |
 | `GET /api/callers?hours=24` | per-caller accounting |
 | `GET /api/export.csv?hours=24&key=` | CSV export |
-| `POST /v1/chat/completions` · `/v1/responses` · `/v1/messages` | the three proxy entries |
+| `POST /v1/chat/completions` · `/v1/responses` · `/v1/messages` · `/v1beta/...` | the proxy entries (four protocols) |
 | `POST /v1/messages/count_tokens` | forwarded transparently, never recorded |
+| `POST /v1beta/models/{model}:generateContent` · `:streamGenerateContent` · `/v1beta/interactions` | Google Gemini native v1beta (`/google/v1beta/...` alias) |
 | `GET /v1/models` | upstream catalogue with local fallback when upstream is down |
 
 ### Dashboard
@@ -355,11 +404,13 @@ Endpoint templates (`/v1` belongs in the base):
 | chat | `<base>/chat/completions` | `<base>/openai/v1/chat/completions` |
 | responses | `<base>/responses` | `<base>/openai/v1/responses` |
 | messages | `<base>/messages` | `<base>/anthropic/v1/messages` |
+| google | `<base>` (write base up to `/v1beta`; `/v1` becomes `/v1beta`) | `<base>/google/v1beta` |
 | models | `<base>/models` | `<base>/v1/models` |
 
 `auto` infers the provider from the host (`opencode.ai`) or path
-(`/inference/go`). Explicit `*_URL` variables override the derived endpoints one
-by one. Old `OPENCODE_*` names still work; generic names win when both are set.
+(`/inference/go`). Explicit `*_URL` variables (including `UPSTREAM_GOOGLE_URL`,
+the v1beta root such as `.../google/v1beta`) override the derived endpoints one by
+one. Old `OPENCODE_*` names still work; generic names win when both are set.
 
 The `x-opencode-session` header is sent only when the provider is OpenCode —
 strict upstreams reject unknown headers with a 400. Override with

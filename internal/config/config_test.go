@@ -24,7 +24,8 @@ func clearEnv(t *testing.T) {
 		"UPSTREAM_BASE_URL", "UPSTREAM_CHAT_URL", "UPSTREAM_URL",
 		"OPENCODE_UPSTREAM", "UPSTREAM_RESPONSES_URL",
 		"OPENCODE_UPSTREAM_RESPONSES", "UPSTREAM_MESSAGES_URL",
-		"OPENCODE_UPSTREAM_MESSAGES", "UPSTREAM_MODELS_URL",
+		"OPENCODE_UPSTREAM_MESSAGES", "UPSTREAM_GOOGLE_URL",
+		"OPENCODE_UPSTREAM_GOOGLE", "UPSTREAM_MODELS_URL",
 		"OPENCODE_UPSTREAM_MODELS", "UPSTREAM_PROXY",
 		"UPSTREAM_PROXY_ENABLED", "UPSTREAM_TIMEOUT_CONNECT",
 		"UPSTREAM_TIMEOUT_TTFT", "UPSTREAM_TIMEOUT_IDLE",
@@ -60,6 +61,7 @@ func TestDefaultEndpointsMatchOpenCodeTemplate(t *testing.T) {
 		Chat:      "https://opencode.ai/inference/go/openai/v1/chat/completions",
 		Responses: "https://opencode.ai/inference/go/openai/v1/responses",
 		Messages:  "https://opencode.ai/inference/go/anthropic/v1/messages",
+		Google:    "https://opencode.ai/inference/go/google/v1beta",
 		Models:    "https://opencode.ai/inference/go/v1/models",
 	}
 	if o.Endpoints != want {

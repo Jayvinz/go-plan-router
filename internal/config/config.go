@@ -628,6 +628,7 @@ func (o *Options) resolveUpstream(fs *flag.FlagSet) {
 		"chat":      EnvFirst("UPSTREAM_CHAT_URL"),
 		"responses": EnvFirst("UPSTREAM_RESPONSES_URL", "OPENCODE_UPSTREAM_RESPONSES"),
 		"messages":  EnvFirst("UPSTREAM_MESSAGES_URL", "OPENCODE_UPSTREAM_MESSAGES"),
+		"google":    EnvFirst("UPSTREAM_GOOGLE_URL", "OPENCODE_UPSTREAM_GOOGLE"),
 		"models":    EnvFirst("UPSTREAM_MODELS_URL", "OPENCODE_UPSTREAM_MODELS"),
 	}
 	legacyChat := EnvFirst("UPSTREAM_URL", "OPENCODE_UPSTREAM")
@@ -652,18 +653,22 @@ func (o *Options) resolveUpstream(fs *flag.FlagSet) {
 			Chat:      firstNonEmpty(overrides["chat"], eps.Chat),
 			Responses: firstNonEmpty(overrides["responses"], eps.Responses),
 			Messages:  firstNonEmpty(overrides["messages"], eps.Messages),
+			Google:    firstNonEmpty(overrides["google"], eps.Google),
 			Models:    firstNonEmpty(overrides["models"], eps.Models),
 		}
 	} else {
 		chat := firstNonEmpty(overrides["chat"], legacyChat, DefaultChat)
 		models := ModelsURL(chat)
+		google := GoogleURL(chat)
 		if chat == DefaultChat {
 			models = DefaultModel
+			google = DefaultGoogle
 		}
 		o.Endpoints = Endpoints{
 			Chat:      chat,
 			Responses: SiblingURL(chat, "responses"),
 			Messages:  MessagesURL(chat),
+			Google:    google,
 			Models:    models,
 		}
 		if overrides["models"] != "" {
@@ -674,6 +679,9 @@ func (o *Options) resolveUpstream(fs *flag.FlagSet) {
 		}
 		if overrides["messages"] != "" {
 			o.Endpoints.Messages = overrides["messages"]
+		}
+		if overrides["google"] != "" {
+			o.Endpoints.Google = overrides["google"]
 		}
 		if overrides["chat"] != "" {
 			o.Endpoints.Chat = overrides["chat"]
