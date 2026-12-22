@@ -615,7 +615,9 @@ const ARROW = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 9.4V2.6M2
 // 用途: 把一条请求的关键信息整理成一段能直接粘给 agent 的文字, 让它去查
 // 这次为什么没命中缓存。所以内容按"agent 缺什么"来选, 不是把整行照搬:
 //   · 会话 sid + 日志里实际打出来的 16 位前缀 -> 能在 cache.log 里定位到结论行
-//   · 时间用 %m-%d %H:%M:%S, 与日志行的时间列逐字一致 (见 requests() 的 stamp)
+//   · 时间用 %m-%d %H:%M:%S, 是请求**开始**时刻 (见 requests() 的 stamp);
+//     而 [CACHE] 结论行在请求**结束**时才写 —— 长请求会跨整分边界, 按时间
+//     分钟 grep 会漏, 所以日志提示直接按 rid 精确 grep (CACHE 行带 rid=)
 //   · prompt / cached / 命中率 -> 与日志行的数字对得上
 //   · 成本、耗时 -> 判断这次值不值得追
 const ICON_COPY = '<svg viewBox="0 0 12 12" aria-hidden="true"><rect x="2.2" y="2.2" width="5.6" height="5.6" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M4.6 9.5h4.2a1.2 1.2 0 0 0 1.2-1.2V4.6" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>';
@@ -676,11 +678,14 @@ function rowText(x){
   // label 和 kid 可能相同 (没配置 label 时), 那就别印两遍。
   const kn = keyName(x.key_id);
   out.push(`Key   ${kn}${x.key_id && x.key_id !== kn ? ` (${x.key_id})` : ''}`);
-  // 日志行印的是 sid[:16], 所以给的是能直接 grep 的前缀; 再叠一层分钟级
-  // 过滤是因为同一个会话会连着几十轮, 光 sid 会匹配出一堆。
-  out.push(x.sid
-    ? `日志  grep "sid=${x.sid.slice(0, 16)}" cache.log | grep "${stamp.slice(0, 11)}"`
-    : `日志  该请求无 sid, 按时间 grep "${stamp.slice(0, 11)}" cache.log`);
+  // [CACHE] 行直接带 rid=, 按 rid grep 就能精确命中这一轮, 不受"结论行写在
+  // 结束时刻、stamp 是开始时刻"的分钟错位影响。没有 rid 的老数据才退回按
+  // sid/时间 grep。
+  out.push(x.rid
+    ? `日志  grep "rid=${x.rid}" cache.log`
+    : (x.sid
+      ? `日志  grep "sid=${x.sid.slice(0, 16)}" cache.log | grep "${stamp.slice(0, 11)}"`
+      : `日志  按时间 grep "${stamp.slice(0, 11)}" cache.log`));
   if(x.error) out.push(`错误  ${x.error}`);
   return out.join('\n');
 }

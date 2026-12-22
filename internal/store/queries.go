@@ -581,9 +581,11 @@ func (s *Store) Requests(limit int, model, status, keyID string, hours float64, 
 		if ts, ok := d["ts"].(float64); ok {
 			t := time.Unix(0, int64(ts*1e9))
 			d["time"] = t.Format("15:04:05")
-			// 面板的"复制排查信息"按钮要把时间粘进 cache.log 里 grep，而日志行
-			// 的时间列是 01-02 15:04:05（不带年份）。这里直接按同一格式下发，
-			// 免得前端用浏览器时区去拼 —— 面板可能从别的时区的机器上打开。
+			// 面板的"复制排查信息"按钮用这个时间对照日志；日志行的时间列是
+			// 01-02 15:04:05（不带年份），所以这里按同一格式下发，免得前端用
+			// 浏览器时区去拼 —— 面板可能从别的时区的机器上打开。
+			// 注意这是请求开始时刻，日志里的 [CACHE] 结论行在结束时才写；
+			// 按 rid grep 更稳（结论行带 rid=）。
 			d["stamp"] = t.Format("01-02 15:04:05")
 		}
 		prompt := asInt(d["prompt_tokens"])

@@ -642,12 +642,12 @@ What it does instead:
 ### Reading the log
 
 ```
-[CACHE] ok    sid=ses_872fed9467bc hit= 98.7% prompt=41373 cached=40832 msgs=4(2)  | cached grew -> prefix reused
-[CACHE] idle  sid=ses_d26edaaa4700 hit=  0.7% prompt=255662 cached=1664 msgs=485(-) | idle 45.0 min -> upstream cache expired (prev hit 249216, now 1664)
-[CACHE] back  sid=ses_d26edaaa4700 hit= 57.8% prompt=66183 cached=38272 msgs=3(359) | conversation rewound (359->3)
-[CACHE] MISS! sid=ses_91c60860bc02 hit=  0.0% prompt=1476  cached=0     msgs=2(2)
+[CACHE] ok    rid=a1b2c3d4e5 sid=ses_872fed9467bc hit= 98.7% prompt=41373 cached=40832 msgs=4(2)  | cached grew -> prefix reused
+[CACHE] idle  rid=0f1e2d3c4b sid=ses_d26edaaa4700 hit=  0.7% prompt=255662 cached=1664 msgs=485(-) | idle 45.0 min -> upstream cache expired (prev hit 249216, now 1664)
+[CACHE] back  rid=9a8b7c6d5e sid=ses_d26edaaa4700 hit= 57.8% prompt=66183 cached=38272 msgs=3(359) | conversation rewound (359->3)
+[CACHE] MISS! rid=1234567890 sid=ses_91c60860bc02 hit=  0.0% prompt=1476  cached=0     msgs=2(2)
                diverged@0 role=system 'Current time 20:15:33 ...' [sid changed] | cache went from N to 0 -> prefix broken
-[CACHE] !!!! first message diverged: the entire prefix is void, this is the worst case
+[CACHE] !!!! rid=1234567890 first message diverged: the entire prefix is void, this is the worst case
 ```
 
 | Tag | Meaning |
