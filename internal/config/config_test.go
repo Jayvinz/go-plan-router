@@ -409,7 +409,7 @@ func TestHTTP2TuningOptions(t *testing.T) {
 }
 
 // TestHTTP2LargeBodyOption 守住大请求分流阈值：默认 3.5MB；env / flag 覆盖；
-// 0 与负数表示关闭体积分流（含图片仍走独立 h1）；过大值钳到 1024MB。
+// 0 与负数表示关闭体积分流（所有请求都留在 h2）；过大值钳到 1024MB。
 func TestHTTP2LargeBodyOption(t *testing.T) {
 	clearEnv(t)
 	o := parseOK(t, "--dir", t.TempDir())

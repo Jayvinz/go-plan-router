@@ -536,9 +536,6 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 	if acq.Entry != nil && s.keys != nil {
 		maxAttempts = s.keys.MaxAttemptsForRequest()
 	}
-	// HTTP/2 开启时，请求体达到阈值（含图片的请求同样按整体体积计算）的
-	// 请求由上游客户端自动改走独立 HTTP/1.1 连接。
-	reqCtx := r.Context()
 	tried := map[string]bool{}
 	var resp *upstream.Response
 	var lastErr error
@@ -548,7 +545,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 		if acq.Entry != nil {
 			tried[acq.Entry.Kid] = true
 		}
-		resp, lastErr = s.client.Do(reqCtx, "POST", endpoint, payload,
+		resp, lastErr = s.client.Do(r.Context(), "POST", endpoint, payload,
 			s.upstreamHeaders(r, proto, acq.Key, sid, stream))
 		if lastErr != nil {
 			// 下游在等上游响应头期间取消（客户端中断 / 超时断开）。这是客户端
