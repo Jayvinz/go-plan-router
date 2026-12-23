@@ -57,7 +57,7 @@ func headingsOf(path string) map[string]bool {
 
 func TestDocLinksResolve(t *testing.T) {
 	root := ".."
-	files := []string{"README.md", "README.en.md"}
+	files := []string{"README.md", "README.zh-CN.md"}
 	entries, err := os.ReadDir(filepath.Join(root, "docs"))
 	if err != nil {
 		t.Fatal(err)
@@ -106,8 +106,8 @@ func TestDocLinksResolve(t *testing.T) {
 // TestLocalAnchorsResolve 校验"同一文件内部的 #锚点"。
 func TestLocalAnchorsResolve(t *testing.T) {
 	root := ".."
-	for _, f := range []string{"README.md", "README.en.md", "docs/reference.md",
-		"docs/reference.en.md", "docs/protocols.md", "docs/protocols.en.md"} {
+	for _, f := range []string{"README.md", "README.zh-CN.md", "docs/reference.md",
+		"docs/reference.zh-CN.md", "docs/protocols.md", "docs/protocols.zh-CN.md"} {
 		raw, err := os.ReadFile(filepath.Join(root, f))
 		if err != nil {
 			continue

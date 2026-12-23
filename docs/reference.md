@@ -1,64 +1,67 @@
-# 参考手册
+# Reference
 
-[English](reference.en.md) · **简体中文**
+**English** · [简体中文](reference.zh-CN.md)
 
-这些内容从 [README](../README.md) 里搬出来，以免首页太长：上游 key 池与
-部署的完整规则、前缀缓存的原理和日志怎么看、故障排查的详细说明、性能数据、
-安全说明、完整命令行参数，以及测试体系是怎么搭的。
+Details moved out of the [README](../README.md) to keep it readable: the full
+key-pool and deployment rules, how the prefix cache works and how to read its
+log, the long troubleshooting notes, performance numbers, security notes, the
+complete CLI, and how the test suite is built.
 
-只想跑起来、接上客户端、看懂看板的话，看 [README](../README.md) 就够了。
+The short version — install it, connect a client, read the dashboard — is in the
+[README](../README.md).
 
 ## Contents
 
-- [四协议对照与实测](protocols.md) —— chat / responses / messages / Google v1beta 的差异
-- [请求头是怎么加上的](#请求头是怎么加上的)
-- [上游 API Key](#上游-api-key)
-- [部署与访问控制](#部署与访问控制)
-  - [多实例：一个目录一个实例](#多实例一个目录一个实例)
-  - [自动选端口](#自动选端口)
-- [提示词缓存](#提示词缓存)
-- [日志与报告](#日志与报告)
-- [故障排查](#故障排查)
-- [性能](#性能)
-- [安全说明](#安全说明)
-- [已知限制](#已知限制)
-- [特别之处](#特别之处)
-- [命令行与环境变量](#命令行与环境变量)
-- [开发与测试](#开发与测试)
-- [参与贡献](#参与贡献)
+- [The four protocols, side by side](protocols.md) — chat / responses / messages / Google v1beta differences
+- [How the header is attached](#how-the-header-is-attached)
+- [Upstream API keys](#upstream-api-keys)
+- [Deployment: port, bind, access](#deployment-port-bind-access)
+- [Prompt caching](#prompt-caching)
+- [Logs and reports](#logs-and-reports)
+- [Troubleshooting](#troubleshooting)
+- [Performance](#performance)
+- [Security](#security)
+- [Limitations](#limitations)
+- [Where the effort went](#where-the-effort-went)
+- [CLI and environment](#cli-and-environment)
+- [Development and testing](#development-and-testing)
+- [Contributing](#contributing)
 
 ---
 
-## 特别之处
+## Where the effort went
 
-四协议透传和看板属于通用能力，不在这里重复。下面四件是这个项目真正花力气的
-地方，也是它和"随便一个反向代理"的区别：
+Three-protocol passthrough and the dashboard are table stakes and are not
+repeated here. These four are where the work actually went, and what separates
+this from "any reverse proxy":
 
-| 能力 | 一句话 | 细节 |
+| Capability | In one line | Details |
 |---|---|---|
-| **OpenCode/Command 专项支持自定义 session 头** | `x-opencode-session` / `CommandCode-Session-Id` 四种派生模式，重启后仍认得出同一个会话 | [请求头是怎么加上的](#请求头是怎么加上的) |
-| **弱网优先** | 建连 / 首字 / 流内 idle 三段独立超时，按 host 熔断，流内看门狗 | [超时按阶段拆开](#超时按阶段拆开) |
-| **连接复用** | keep-alive 池 + TLS 会话票据，重连不必完整握手 | [连接保活与连接池](#连接保活与连接池) |
-| **上游代理** | HTTP CONNECT / SOCKS5（含认证），直连抖动时换稳定出口 | [代理怎么走](#代理怎么走) |
+| **Dedicated OpenCode/Command session-header support** | four derivation modes for `x-opencode-session` / `CommandCode-Session-Id`; the same session is still recognised after a restart | [How the header is attached](#how-the-header-is-attached) |
+| **Weak-network first** | separate connect / first-byte / inter-chunk idle timeouts, per-host breaker, in-stream watchdog | [Timeouts split by stage](#timeouts-are-split-by-phase) |
+| **Connection reuse** | keep-alive pool plus TLS session tickets, so a reconnect skips the full handshake | [Connection keepalive and the pool](#connection-keepalive-and-the-pool) |
+| **Upstream proxy** | HTTP CONNECT / SOCKS5 (with auth) when a direct path jitters | [How the proxy is used](#how-the-proxy-is-applied) |
 
-四件都不是"配置一下就有的"：会话键要能在重启后重新认出同一段前缀，超时要能
-说清卡在哪一段，连接复用要保证"重试不会重复计费"，代理要能把 TLS 握手也带进
-隧道。细节都在后面的小节里。
+None of these come for free from a config switch: the session key must survive a
+restart, the timeouts must name the stage that stalled, reuse must not
+double-bill a retry, and the proxy has to carry the TLS handshake inside the
+tunnel too.
 
 ---
 
-## 请求头是怎么加上的
+## How the header is attached
 
-每个出站请求头都从零拼，会话 id 也在本地算出来：
+Every outgoing header is assembled from scratch, and the session id is derived
+locally:
 
 ```go
 h := map[string]string{
     "Authorization":   "Bearer " + key,
     "Content-Type":    "application/json",
-    "Accept":          accept,          // 流式: "text/event-stream, application/json"
+    "Accept":          accept,          // stream: "text/event-stream, application/json"
     "Accept-Encoding": "identity",
 }
-for k, v := range opts.ClientHeaders {  // 默认: OpenCode CLI 的指纹（UA + 两个 x-opencode-*）
+for k, v := range opts.ClientHeaders {  // default: the OpenCode CLI fingerprint
     h[k] = v
 }
 if opts.SendSessionHeader {
@@ -66,328 +69,320 @@ if opts.SendSessionHeader {
 }
 ```
 
-（Google 原生协议直连 Google 官方 API（`*.googleapis.com`）时，鉴权头是
-`x-goog-api-key: <key>` 而不是 `Authorization: Bearer` —— 官方 API 把 Bearer 当
-OAuth 令牌，API key 放进去会 401；OpenCode 网关与通用中转站仍是 Bearer。）
+(For the Google native protocol against Google's own API (`*.googleapis.com`) the
+auth header is `x-goog-api-key: <key>` rather than `Authorization: Bearer` —
+Google treats Bearer as an OAuth token and returns 401 for an API key; the
+OpenCode gateway and generic relays still get Bearer.)
 
-三件事让它成立：
+Three things make that work:
 
-1. **id 是推出来的，不是随手编的。** 对 messages 做前缀链指纹，一段对话得出一个
-   id，并且跨轮次、跨模型切换保持不变。这里最容易做错：每个请求塞一个新
-   随机 id，日志上看着毫无问题，命中率照样是 0 —— 那等于告诉上游「每一轮都是
-   新对话」。
-2. **重试换 key 时也照带。** 一个 key 失效、同一个请求交给下一个 key 时，头会连同
-   同一个 `sid` 重新拼一遍 —— 换 key 不该看起来像换了段对话，否则正好把要保住的
-   前缀扔掉。
-3. **整套头是替换，不是合并。** 进来的请求头一个都不透传。把客户端的
-   `Accept-Encoding: gzip` 合并进去，`identity` 就悄悄失效了（delta 变成一阵一阵
-   地到）；把它的 `Authorization` 合并进去，等于把访问口令发到上游线上。进来的
-   请求只被读四样：`Authorization`（鉴权）、`Content-Type` 与 `Origin`（跨站
-   防护）、`Content-Length`（校验并读取 body）。
+1. **The id is derived, not invented.** A prefix-chain fingerprint over the
+   message list produces one id per conversation, held stable across turns and
+   across model switches. This is the part that is easy to get wrong: a fresh
+   `uuid4()` per request looks perfectly reasonable in a log and still hits 0%,
+   because it tells the upstream that every turn is a new conversation.
+2. **It is set on the retry path too.** When a dead key hands the same request to
+   the next one, the headers are rebuilt with the same `sid` — a key rotation
+   must not look like a new conversation, or it would throw away the prefix it
+   was supposed to preserve.
+3. **The header set replaces, never merges.** Nothing from the incoming request
+   is copied through. Merging the client's `Accept-Encoding: gzip` would silently
+   undo `identity` (deltas arrive in blocks instead of as they are written);
+   merging its `Authorization` would put the access password on the wire to the
+   upstream. The incoming request is read for four things only: `Authorization`
+   for the gate, `Content-Type` and `Origin` for the cross-site guard,
+   `Content-Length` to validate and read the body.
 
-其余几个头也是写死而不是转发的 —— `Accept` 明确声明 SSE，免得上游回一个先得整体
-读出来的缓冲 JSON；`User-Agent` 固定下来，这样不管用哪个 SDK，上游看到的都是同一个
-客户端身份。
+The remaining headers are fixed rather than forwarded — `Accept` states SSE
+explicitly so the upstream does not answer with a buffered JSON body that has to
+be drained first, and `User-Agent` is pinned so the upstream sees one stable
+client identity no matter which SDK is in use.
 
 
-### 客户端身份：默认装成 OpenCode
+### Client identity: OpenCode by default
 
-上游是按"客户端指纹"决定要不要服务的，所以出站身份不是小事。默认发出去的是
-OpenCode CLI 的形状 —— 这是唯一被 opencode.ai 无条件接受的客户端，也是这个代理
-存在的理由。
+Upstreams decide whether to serve you by looking at the client fingerprint, so the
+outgoing identity is not a detail. By default it is the OpenCode CLI shape — the
+one client opencode.ai accepts unconditionally, and the reason this proxy exists.
 
-`--client-identity` 换成别家（`PROXY_CLIENT_IDENTITY` 等效）：
+`--client-identity` switches it (`PROXY_CLIENT_IDENTITY` is equivalent):
 
-| 预设 | User-Agent | 附带指纹头 | 依据 |
+| Preset | User-Agent | Extra fingerprint headers | Basis |
 |---|---|---|---|
-| `opencode`（默认） | `opencode/latest/2.1.4/cli` | `x-opencode-client: cli`、`x-opencode-project: global` | 抓包实测 |
-| `claude-code` | `claude-cli/2.1.327 (external, cli)` | `x-app: cli`、`anthropic-dangerous-direct-browser-access: true` | 抓包 / 公开逆向 |
-| `codex` | `codex_cli_rs/0.177.4` | `originator: codex_cli_rs`、`version: 0.177.4`、`openai-beta: responses=experimental` | 官方常量 + 抓包 |
-| `cursor` | `Cursor/1.0.3` | — | 社区实测可用 |
-| `cline` | `Cline/3.0.74` | — | 社区实测可用 |
-| `roo-code` | `Roo-Code/3.0.0` | — | 社区实测可用 |
-| `kilo-code` | `kilo-code/7.8.27` | — | 社区实测可用 |
-| `pi` | `pi/1.5.2 (darwin; node; arm64)` | — | 社区实测可用 |
-| `omp` | `omp/18.22.2` | — | 社区实测可用 |
-| `trae` | `Trae/1.0.0` | — | 客户端 token 已确认，版本号为占位 |
-| `qoder` | `Qoder/1.0.0` | — | 同上 |
-| `codebuddy` | `CodeBuddy/1.0.0` | — | 同上 |
-| `workbuddy` | `WorkBuddy/1.0.0` | — | 同上 |
-| `antigravity` | `Antigravity/1.0.0` | — | 同上（别名 `agy`） |
+| `opencode` (default) | `opencode/latest/2.1.4/cli` | `x-opencode-client: cli`, `x-opencode-project: global` | captured from the wire |
+| `claude-code` | `claude-cli/2.1.327 (external, cli)` | `x-app: cli`, `anthropic-dangerous-direct-browser-access: true` | capture / public RE notes |
+| `codex` | `codex_cli_rs/0.177.4` | `originator: codex_cli_rs`, `version: 0.177.4`, `openai-beta: responses=experimental` | official constants + capture |
+| `cursor` | `Cursor/1.0.3` | — | community-verified token |
+| `cline` | `Cline/3.0.74` | — | community-verified token |
+| `roo-code` | `Roo-Code/3.0.0` | — | community-verified token |
+| `kilo-code` | `kilo-code/7.8.27` | — | community-verified token |
+| `pi` | `pi/1.5.2 (darwin; node; arm64)` | — | community-verified token |
+| `omp` | `omp/18.22.2` | — | community-verified token |
+| `trae` | `Trae/1.0.0` | — | token confirmed, version is a placeholder |
+| `qoder` | `Qoder/1.0.0` | — | same |
+| `codebuddy` | `CodeBuddy/1.0.0` | — | same |
+| `workbuddy` | `WorkBuddy/1.0.0` | — | same |
+| `antigravity` | `Antigravity/1.0.0` | — | same (alias `agy`) |
 
-另有三个非预设值：`generic`（只报本程序自己的 UA）、`custom`（完全由你写）、
-`auto`（`provider=opencode` 时用 opencode，否则 generic）。别名 `cc` / `claude`
-→ `claude-code`，`roo` → `roo-code`，`agy` → `antigravity`。
+Three values are not presets: `generic` (report this program's own UA), `custom`
+(only what you configure) and `auto` (`opencode` when `provider=opencode`,
+otherwise `generic`). Aliases: `cc` / `claude` → `claude-code`, `roo` → `roo-code`,
+`agy` → `antigravity`.
 
-只换版本号是最常见的用法 —— 预设的指纹头保留，UA 换掉：
+Bumping a version is the common case — the preset's fingerprint headers stay, only
+the UA changes:
 
 ```bash
-# 本机 claude 升级了, 只改版本
+# local claude was upgraded, change the version only
 --client-identity claude-code --client-ua "claude-cli/2.2.0 (external, cli)"
 
-# 在预设之上再加自己的标识（也可能被上游当未知头, 视网关而定）
+# add your own marker on top of a preset (the gateway may reject unknown headers)
 --client-identity trae --client-header "x-org: acme"
 ```
 
-**两条硬规则**，写代码时就挡住了：
+**Two hard rules**, enforced in code:
 
-- `Authorization` / `x-api-key` / `api-key` 不能出现在身份头里。上游 key 永远由
-  服务端 key 池决定 —— 否则等于把口令交给客户端，并绕过 key 淘汰。
-- `Host` / `Content-Length` / `Transfer-Encoding` / `Accept-Encoding` / `Content-Type`
-  也不能改。它们由连接与请求体决定，写死只会 400 或让 SSE 被压缩。
+- `Authorization` / `x-api-key` / `api-key` cannot be part of the identity. The
+  upstream key always comes from the server-side pool — otherwise a client could
+  hand over a password and bypass key eviction.
+- `Host` / `Content-Length` / `Transfer-Encoding` / `Accept-Encoding` /
+  `Content-Type` cannot be changed either. The connection and the body decide them;
+  hardcoding them only produces 400s or a compressed SSE stream.
 
-**该不该装** 值得自己判断：伪装会把配额、风控、限流算在一个你并不拥有的客户端
-名下。只对你确实有权访问的上游这么干；上游明确要求"用自己的 UA 标识"时（例如
-OpenCode Go 的文档就这么写），用 `--client-identity generic` 更合适。
+**Whether to impersonate at all** is your call: it puts quota, risk scoring and
+rate limits on a client you do not own. Do it only against upstreams you are
+entitled to use. Where the upstream explicitly asks clients to identify themselves
+(OpenCode Go's own docs say so), `--client-identity generic` is the honest choice.
 
-### 代价
+### What it costs
 
-它不是透明透传，也不该被说成透明透传。客户端本来可能想带的头 —— trace id、组织
-id、某个自定义的 `OpenAI-Beta` 开关 —— 都过不了这一跳。真需要送到上游，就得加进
-上面那个字典。
+This is not a transparent pass-through, and it should not be described as one. A
+header a client might legitimately want to send — a trace id, an organisation id,
+a custom `OpenAI-Beta` flag — does not survive the hop. If you need one to reach
+the upstream, it has to be added to the dict above.
 
 ---
 
-## 上游 API Key
+## Upstream API keys
 
-### 单个 key
+### One key
 
 ```bash
 OPENCODE_API_KEY=oc_sk_xxxx
 ```
 
-### 多个 key
+### Several keys
 
-一个 key 够用，直到它在中途被用完。代理可以同时持有多个 key，按两种策略轮换
-（`--key-mode` / `OPENCODE_KEY_MODE`）：
+One key is fine until it runs out mid-day. The proxy can hold several and
+rotate them, with either of two policies (`--key-mode` / `OPENCODE_KEY_MODE`):
 
-| 模式 | 行为 | 适合 |
+| Mode | Behaviour | Use when |
 |---|---|---|
-| `serial`（默认） | 永远先用配置里的第一个，用尽才换下一个 | 每个号有月度额度，想一个一个烧完 |
-| `balance` | 按**会话 id** 哈希固定到某个 key（rendezvous 哈希） | 想用多个号叠吞吐，又不想伤缓存 |
+| `serial` (default) | always use the first available key in config order; move to the next only when one is exhausted | each key has a monthly allowance you want to burn down one at a time |
+| `balance` | hash the **session id** onto a key (rendezvous hashing) | you want throughput from several accounts without hurting the cache |
 
-`balance` 故意**不是**轮询。上游是**前缀缓存**，一个会话中途换 key 等于换掉
-整段前缀，那一轮费用会涨 5–25 倍。rendezvous 哈希让会话固定在一个 key 上；
-某个 key 掉线时，只有原本落在它上面的会话会迁移，其他会话原地不动。
+`balance` is deliberately **not** round-robin. Upstream caching is a *prefix*
+cache, so a conversation that switches keys mid-way loses the entire prefix and
+pays 5–25× more for that turn. Rendezvous hashing pins a session to one key, and
+when a key drops out only the sessions that were on it move; every other
+conversation stays where it was.
 
-#### 权重（余额不同的号）
-
-余额不一样时，让它们按比例分摊，而不是 1:1 平分。写法是在 key 后面加 `|权重`
-（相对值，余额百分比也能直接写，只看比例；省略等于 1）：
-
-```bash
-OPENCODE_API_KEYS=main=oc_sk_aaaa|40, backup=oc_sk_bbbb|100
-OPENCODE_KEY_MODE=balance
-```
-
-算法是**加权 rendezvous**（weighted HRW）：`score = ln(h) / w`，其中
-`h = hash(kid|sid) / 2^64 ∈ (0,1)`，取最高分的 key。h 均匀分布时，key i 胜出的
-概率正好是 `w_i / Σw`，所以 40:100 对应 28.6% / 71.4% 的会话。两个性质值得记：
-- **权重变化只迁移该迁移的会话**：把权重从 1:1 改成 4:1 时，留在原 key 的会话
-  仍然是同一个 key，不会整片重排（取模会，那等于把缓存全部作废一轮）。
-- **权重都为 1 时选出的 key 与老版本逐位一致**（ln 单调，排序不变），升级不改行为。
-
-`|0` 是**停用**语法：该 key 初态即 `已停用`，不参与选 key（serial / balance 都
-适用），期望占比为 0；面板上手动「启用」后按权重 1 重新参与分流。混合写法要
-留意：没写权重的项等于 1，在 40/100 旁边加一个不带权重的 key 只分到约 0.7%
-流量 —— 要给它显式权重，或写 `|0` 停用。
-
-权重写错（非数字 / 负数 / 超过 1000）不会静默忽略：启动横幅会打出告警，该项按
-等权处理，key 本身保留（不会把 `|abc` 拼进 key 导致每次 401）。`serial` 模式不
-看权重数字，但 `|0` 停用仍然生效。
-
-面板的 Key 表新增「权重」列，显示相对权重 + 期望占比，悬停给出**实际**占比
-（按请求数估），配错或某个 key 一直在冷却都能马上看出来。
-
-在 `.env` 里配置（逗号分隔，`label=key` 里的 label 可省，数量不限）：
+Configure in `.env` (comma separated, `label=key` optional, no limit on count):
 
 ```bash
 OPENCODE_API_KEYS=main=oc_sk_aaaa, backup=oc_sk_bbbb, spare=oc_sk_cccc
 OPENCODE_KEY_MODE=serial
 ```
 
-`.env` 是一行一个变量的，所以整串必须写在同一行 —— 折行会把第二行当成另一个变量，
-那几个 key 会被静默丢掉。真正的换行只在变量由 shell 或 CI 直接设置时才生效
-（`_split_key_specs` 同时按逗号和换行切分，正是为了这种场景）。
+`.env` is parsed one line per variable, so the whole list has to stay on a single
+line — wrapping it turns the second line into an unrelated variable and those
+keys are dropped without a warning. A literal newline is accepted only when the
+variable is set from a shell or CI (`_split_key_specs` splits on commas *and*
+newlines for that reason).
 
-label 就是面板上显示的名字，只能是 1–32 个字母、数字、`_`、`.` 或 `-`。key 本身
-可能带 `=`（base64 补齐），所以 `label=key` 的切分很保守 —— 只有「前缀像标签、
-后半段足够长、且后半段不以 `=` 开头」时才当分隔符；其余情况整串都是 key，
-`oc_sk_abc==` 不会被切坏。
+The label is what the dashboard shows; it must be 1–32 characters of letters,
+digits, `_`, `.` or `-`. Keys can themselves contain `=` (base64 padding), so the
+`label=key` split is conservative — it only triggers when the prefix looks like a
+label, what follows is long enough to be a key, and does not itself start with
+`=`. Otherwise the whole string is the key.
 
-也可以在命令行上给，可重复：
+Or on the command line, repeatable:
 
 ```bash
 simple-llm-router --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
-                  --api-keys spare=oc_sk_cccc
+                 --api-keys spare=oc_sk_cccc
 ```
 
-原有的 `OPENCODE_API_KEY` 仍然有效，会被当成「只有一个 key 的池」，老配置不受
-影响。
+`OPENCODE_API_KEY` still works and is treated as a one-key pool, so existing
+setups are unaffected.
 
-### 淘汰由上游判决，不靠猜
+### Eviction is decided by the upstream, not guessed
 
-| 上游返回 | 状态 | 处理 |
+| Upstream says | State | What happens |
 |---|---|---|
-| `402`，或错误体里提到 quota / balance / credit 的 `429` | `exhausted` 额度耗尽 | 长冷却：15 分钟起，逐次翻倍到 6 小时 |
-| 不含上述字样的 `429` | `cooling` 限流冷却 | 短冷却：20 秒起，逐次翻倍到 10 分钟 |
-| `401`，或不含额度字样的 `403` | `invalid` 无效 | 冷却 6 小时 |
-| 其他（`5xx`、超时、断连） | 不变 | 是上游出问题了，不是 key 的问题 |
+| `402`, or `429` whose body mentions quota / balance / credit | `exhausted` | long cooldown: 15 min, doubling to 6 h |
+| `429` without those words | `cooling` | short cooldown: 20 s, doubling to 10 min |
+| `401`, or `403` without quota wording | `invalid` | 6 h cooldown |
+| anything else (`5xx`, timeouts, disconnects) | unchanged | the upstream is having a bad day, not the key |
 
-冷却到期的 key 不会立刻被当成健康：它会进入**待验证**，只放行一次试探请求，
-成功才转回 `active`，再失败就换更长的冷却。状态会持久化进 `metrics.db`，
-重启不会把一个已被上游拒绝的 key 重新复活。
+An expired cooldown is not instantly "healthy": the key becomes *pending*, gets
+one trial request, and returns to `active` only if that request succeeds. A
+second failure earns a longer cooldown. State is persisted in `metrics.db`, so
+restarting the proxy does not resurrect a key the upstream already rejected.
 
-请求撞到失效的 key 时，会在**同一次请求内**换下一个 key 重试。这里安全的原因
-是 `401/402/403/429` 都发生在生成之前，上游没有产出 token，不会二次计费。
-换 key 的次数上限是 `min(3, 池子大小)`，全挂的池子快速失败，而不是把上游打满。
-配了三个以上 key 时，单次请求最多只走其中三个，其余的由后续请求用到。
+A request that lands on a dead key is retried on the next one **within the same
+request**. That is safe here because `401/402/403/429` all happen before the
+upstream generates anything — no tokens are billed twice. Attempts are capped at
+`min(3, pool size)`, so a fully dead pool fails fast instead of hammering the
+upstream. With more than three keys configured, one request walks at most three
+of them; the rest are reached by later requests.
 
-### 上游 key 不从客户端来
+### The key never comes from the client
 
-这条规则没有例外：`X-Upstream-Key` 这类头一律忽略，`Authorization` 在任何
-模式下都不是上游 key。出站的每一个头都是从零拼的（见
-[请求头是怎么加上的](#请求头是怎么加上的)），所以不存在任何路径能让客户端的值变成
-上游 key。
+This rule is absolute: `X-Upstream-Key` and similar headers are ignored
+outright, and `Authorization` is not an upstream key in any mode. Every outgoing
+header is built from scratch — see
+[How the header is attached](#how-the-header-is-attached) — so there is no path
+by which a client value could become one.
 
-为什么这么死板 —— 一旦允许客户端带 key，`Authorization` 在不同配置下就有了
-两种含义，失败方式都很难看：访问口令被转发到上游（泄露），或者多 key 池悄悄
-没被用上。一个含义比那点灵活性值钱。
+Why so strict — once a client can bring its own key, `Authorization` means two
+different things depending on configuration. The failure modes are ugly: the
+access password gets forwarded upstream (leaking it), or the key pool silently
+goes unused. One meaning is worth more than the flexibility.
 
-顺序固定：
+Rules, in order:
 
-1. 每个请求都由服务端池里的 key 服务。
-2. 池子空着就返回 `503` 并说明原因。这是服务端没配置，不是客户端的问题，
-   状态码也如实体现这一点。
-3. 如果开了访问鉴权，先要过口令这一关；错误或缺失返回 `401`。
+1. Every request is served by a key from the server pool.
+2. If the pool is empty the request gets `503` with a clear message. That is a
+   server misconfiguration, not a client problem, and the status code says so.
+3. If access gating is on, a valid password is required first; wrong or missing
+   gets `401`.
 
-**这里从不校验 key 的格式。** 上游可能是别的服务商，key 长什么样由
-**那个服务**决定，在这里判断只会产生假阴性。key 不对就是上游返回 `401`，
-代理如实透传，你看到的是上游的原话。
+**The key format is never validated.** The upstream may be a different vendor,
+and the key format is defined by *that* service. A
+bad key reveals itself as the upstream's own `401`, passed through verbatim.
 
-> **升级提示**：以前在客户端里填过上游 `oc_sk_...`（或发过 `X-Upstream-Key`）
-> 的，那些值现在会被忽略而不是被使用。请把 key 挪到 `.env`。池子空着时返回
-> `503`，不会再有「看起来正常但请求全挂」的中间状态。
+> **Upgrading:** if clients were configured with their own `oc_sk_...` key (or
+> an `X-Upstream-Key` header), those values are now ignored rather than used.
+> Move the key into `.env`. An empty pool answers `503` instead of quietly
+> looking healthy.
 
-### 面板上
+### In the dashboard
 
-新的 **上游 Key** 表列出每个 key 的掩码、状态、冷却倒计时、请求/token/额度
-用量、最近使用时间与最近错误，并带启用/停用按钮。请求明细多了一列 `Key`，
-工具栏的筛选（以及 CSV 导出）可以只看某个 key。
+A **Upstream Key** table shows each key's masked form, state, cooldown
+countdown, request / token / allowance totals, last used time and last error,
+with enable/disable buttons. The request table gains a `Key` column, and the
+toolbar filter narrows records — and the CSV export — to a single key.
 
-**速度有两个口径，并列成列**：`解码 t/s` = 输出 ÷ 生成耗时，
-`端到端 t/s` = 输出 ÷ 总耗时。前者是模型吐字能力，跨上游可比；后者含首字等待，
-是用户真正感到的那个数。实测首字能占一半墙钟时间，两者差近一倍，所以谁都不能省
-—— 只留解码会被当成虚高，只留端到端则分不清“慢在首字”还是“慢在吐字”。
+Each row of the request table also ends with a **copy button**. One click puts
+that request's essentials on the clipboard — timestamp, session id, prompt and
+cached tokens, hit rate, cost, latency, error text, plus a `grep` command that
+lands on the matching line in `cache.log` — ready to paste into an agent when
+you want to know why that turn missed the cache. Copying prefers the async
+clipboard API and falls back to the legacy one when the dashboard is served
+over plain `http://` on a LAN address, so no HTTPS and no extra permission is
+required.
 
-生成耗时的口径是**首条有内容的 SSE 行 → 末条有内容的 SSE 行**，既不含首字等待，
-也不含结尾 `finish_reason` / `[DONE]` 的收尾、尾帧合并的 200ms 宽限、以及写回
-下游时被慢客户端拖住的时间 —— 这三样都不是“模型在吐字”。
+**The request table is paginated**: 50 rows per page by default, with
+prev/next buttons and a "page x / y · N total" label next to the heading. All
+four toolbar filters — time range, model, status, key — apply to both the rows
+and the total (`hours` / `offset` on `/api/requests`; the total rides in the
+`X-Total-Count` header, so the body stays an array and older scripts keep
+working).
 
-**整段一次性下发时不报解码速度**：短回复常被上游攒到最后一次性下发（实测
-`deepseek-v4.1-flash-eco` 54 token / 23ms 会算出 2354 t/s，而同模型长回复稳定在
-180~200 t/s）。只有一个内容帧、或者算出的速度超过 **500 t/s**（每 token 2ms，
-任何真实模型单流都做不到），就判定分母只是“下发时长”，`speed_tps` 不落库、
-面板显示 `—`（悬停提示“上游未逐步下发”），`端到端 t/s` 照常给出。
-摘要、逐模型、逐 key 三处聚合与逐请求明细共用同一个 500 阈值。
+This is not cosmetic: earlier versions pinned `limit=200` and ignored the time
+range entirely, so once traffic grew, older requests fell out of the window.
+One model's 19 records once sat entirely beyond the most recent 200 rows and
+the dashboard looked as if that model had never been called.
 
-非流式请求没有可观测的首字时刻（拿到就是完整结果），写入时 `ttft = gen = 总耗时`，
-于是这两列数值相同 —— 那不是算错，是这种请求只有端到端一个可解释的量。
+### The Agent column: splitting a misleading bill
 
-请求明细每行末尾还有一个**复制按钮**：点一下把这条请求的关键信息（时间、
-会话 sid、prompt/cached、命中率、成本、耗时、错误，以及一条能直接在
-`cache.log` 里定位到那一行的 `grep` 命令）复制成一段文本，直接粘给 agent
-就能开始查「这一轮为什么没命中缓存」。复制优先用浏览器的异步剪贴板接口；
-从局域网 `http://192.168.x.x` 打开面板时浏览器不给 `navigator.clipboard`，
-面板会自动回退到旧接口 —— 不需要 HTTPS，也不需要额外授权。
+The `Agent` column comes from the client's `X-Agent-Type` and tells you **who
+sent this turn**. The four shapes differ by an order of magnitude, and averaged
+together they only produce "the hit rate is unstable":
 
-**深色 / 浅色主题**：所有颜色都是 CSS 变量，右上角按钮只改 `<html data-theme>`，
-选择记在 `localStorage`；默认跟随系统 `prefers-color-scheme`，也可以用
-`?theme=light|dark` 固定（分享链接、截图时有用）。页头 `h1` 只写一次产品名，
-实例名放进浏览器标签标题 —— 同一台机器开多个面板时，标签页比页内的小字更容易分辨。
-
-**请求明细分页**：默认每页 50 条，标题右侧有上一页/下一页，并显示
-「第 x / y 页 · 共 N 条」。工具栏的时间范围、模型、状态、Key 四个筛选
-都会同时作用于明细和总数（`/api/requests` 的 `hours` / `offset` 参数，
-总数走 `X-Total-Count` 响应头 —— 返回体仍然是数组，老脚本不受影响）。
-
-这一条不是可选的锦上添花：早期版本固定 `limit=200` 且忽略时间范围，
-记录一多，早期请求就被挤出窗口。曾经有一个模型的 19 条记录全部落在最近
-200 条之外，面板上看起来像「这个模型从来没被请求过」。
-
-### Agent 列：把一张混在一起的账单拆开
-
-请求明细的 `Agent` 列来自客户端的 `X-Agent-Type`，用来区分**这一轮是谁发的**。
-四种形态的缓存行为差一个数量级，混在一起看只会得出「命中率不稳定」这种结论：
-
-| 标签 | 含义 | 典型代价 |
+| Tag | Meaning | Typical cost |
 |---|---|---|
-| `main` | 主会话，正常追加 | 稳态 98–99% 命中 |
-| `subagent` | 子代理，自带 2 条消息 | 首轮 ~25k 冷启动，约 $0.002 |
-| `team` | 团队成员，首轮灌整份共享 transcript | 340k+ 冷启动，约 $0.03 |
-| `compacting` | 压缩调用，读全文再摘要 | 388k，约 $0.04 |
+| `main` | main conversation, normal append | steady 98–99% cached |
+| `subagent` | subagent, starts with 2 messages | ~25k cold, about $0.002 |
+| `team` | teammate, first turn replays the shared transcript | 340k+ cold, about $0.03 |
+| `compacting` | compaction, reads the full history to summarise it | 388k, about $0.04 |
 
-同一列还会并排显示三个**看起来像 miss、其实不是**的标记：
+Three more badges sit in the same column, and all mean **"looks like a miss,
+isn't one"**:
 
-- **`首`** —— 该会话的第一条请求。上游缓存按 session 命名，新会话没有可复用的
-  前缀，`cached=0` 是物理必然，不是缓存被破坏。
-- **`回退`** —— 本轮历史比同会话上一轮**短**（会话回退 / 历史被截断）。`cached`
-  的绝对值必然下降，但前缀是完整的，所以这一轮仍然命中，不该记成 miss。
-- **`压缩`** —— 客户端在这个会话里**原地压缩**了上下文：把几十万 token 的历史
-  换成一条 `<system-reminder data-role="compact-summary">` 摘要，插在 system
-  prompt 之后，但会话 id 没变。于是同一个缓存命名空间里的前缀被改写，上游只剩
-  压缩点之前的部分（通常是那一大块系统提示）还能命中。实测两次都是命中 33,536
-  token、总 prompt 约 223k——命中率 15%，但这不是缓存坏了，也没有任何键能救。
+- **`首` (first)** — this is the conversation's first request. Upstream cache is
+  namespaced per session, so a new conversation has no prefix to reuse and
+  `cached=0` is physics, not damage.
+- **`回退` (rollback)** — this turn's history is *shorter* than the previous turn
+  of the same conversation. The absolute `cached` count necessarily drops, but
+  the prefix is intact, so the turn still hits and must not be counted as a miss.
+- **`压缩` (in-place compaction)** — the client rewrote its own context in the
+  same conversation: tens of thousands of tokens replaced by one
+  `<system-reminder data-role="compact-summary">` block inserted after the system
+  prompt, with the session id unchanged. The prefix inside one cache namespace is
+  therefore edited, and upstream can only serve the part before the cut (usually
+  that big system prompt). Measured twice: 33,536 cached of ~223k prompt, i.e.
+  15% — the cache is not broken, and no key can fix it.
 
-三个标记的判据都来自服务端而非浏览器：`首` 由指标库里该 sid 是否已有记录决定
-（重启不会把老会话重新标成首轮），`回退` 与 `压缩` 由缓存诊断的前缀比对决定
-（压缩看的是分叉点那条消息里有没有 `compact-summary` 标记）。CSV 导出同样带
-`Agent` / `首轮` / `回退` / `压缩` / `空闲min` 五列，复制出来的文本里则是一行
-`来源`。
+All three flags are decided on the server, not in the browser: `首` comes from
+whether the metrics database already has a row for that sid (so a restart does
+not relabel live conversations as new), while `回退` and `压缩` come from the
+cache diagnostic's prefix comparison (compaction is recognised by the
+`compact-summary` marker on the diverging message). The CSV export carries
+`Agent` / first / rollback / compacted / idle-minutes columns, and the copied
+text carries a single `来源` (source) line.
 
-还有第四个标记 **`闲 45m`（空闲过期）**：这一轮是隔了几十分钟才回来的，内容和键
-都没变，是上游把缓存块丢了。判定要求三条同时成立：与上一轮相隔 **≥ 30 分钟**、
-前缀一条都没被改写、命中相比上一轮掉了九成以上。只有判定真的成立时才会把
-`idle_min` 写进请求行；重启后正常命中的续轮即使隔了 30 分钟以上，也不会被
-面板、CSV 或 `analyze-cache` 标成"缓存已过期"。间隔的出处有两种：
+A fourth badge, **`闲 45m` (idle)**, marks a turn that came back after a long
+pause — content and key unchanged, the upstream simply dropped the blocks. Three
+things must hold: the gap is **at least 30 minutes**, not a single message in the
+prefix changed, and the hit count collapsed by more than 90%. `idle_min` is only
+written to the request row when that verdict actually holds; a normal cache hit
+after a restart is no longer labelled "expired" on the dashboard, in the CSV or
+by `analyze-cache`. The gap comes from one of two places:
 
-- **内存基线还在**（进程没重启）：`_last_meta` 里记着上一轮的比对时刻，直接相减；
-- **内存基线丢了**（重启 / LRU 淘汰）：回查指标库里该会话的上一轮。没有这次回查，
-  它只会被写成 `首`——一个已经跑了 485 轮的活会话被报成"全新"——而真正的原因
-  （上游 TTL 到期，见[提示词缓存](#提示词缓存)）就彻底看不见了。
+- **the in-memory baseline is alive** (no restart): `_last_meta` remembers when
+  the previous turn was compared, so it is a plain subtraction;
+- **the baseline is gone** (restart or LRU eviction): the previous turn is looked
+  up in the metrics database.
 
-两条路径都不能省。少了后一条，重启后的第一条永远报"首轮"；少了前一条，进程一直
-不重启的话，长会话每搁一小时回来一次就被记成 `cached 下降 → 前缀部分失效`，
-把正常的 TTL 到期当 bug 查。
+Both paths are needed. Without the second, the first turn after a restart is
+always labelled `首` — a live conversation with 485 turns reported as brand new.
+Without the first, a long session that idles for an hour on an un-restarted
+process is filed as `cached 下降 → 前缀部分失效`, i.e. a normal TTL expiry gets
+investigated as a bug.
 
 ---
 
 ---
 
-## 部署与访问控制
+## Deployment: port, bind, access
 
-### 端口与监听地址
+### Port and bind address
 
-两者都可以配置，命令行 > 环境变量 > 默认值：
+Both are configurable. Precedence is command line > environment > default:
 
 ```bash
-simple-llm-router --port 45104 --host 127.0.0.1     # 命令行
-PORT=45104 HOST=127.0.0.1 simple-llm-router         # 环境变量（.env 里也行）
+simple-llm-router --port 45104 --host 127.0.0.1     # flags
+PORT=45104 HOST=127.0.0.1 simple-llm-router         # environment (or .env)
 ```
 
-| `--host` | 谁能访问 | 说明 |
+| `--host` | Who can reach it | When to use |
 |---|---|---|
-| `127.0.0.1`（默认） | 只有本机 | 最安全。单机自用就用它 |
-| `0.0.0.0` | 所有网卡，局域网可访问 | 想让手机、另一台机器用就绑这个 |
-| `192.168.5.13` | 只那一块网卡 | 多网卡时精确指定 |
+| `127.0.0.1` (default) | this machine only | safest; single-machine use |
+| `0.0.0.0` | every interface, LAN included | sharing with a phone or another box |
+| `192.168.5.13` | that one NIC | pinning a specific adapter |
 
-默认端口是 **45104**，刻意选的冷门值。`8000`、`8080`、`8787`、`3000` 是各种
-开发工具的常驻默认端口，撞上之后报的只是 "address already in use"，很难联想
-到是别的软件占着。45104 也避开了 49152+ 的临时端口段（那里由系统随机分配，
-更容易被抢）。端口被占用时换一个即可，不用改代码，见
-[端口被占用时](#端口被占用时)。
+The default port is **45104**, chosen to be obscure on purpose. `8000`, `8080`,
+`8787` and `3000` are permanent default-port tenants on most developer machines,
+and colliding with one produces nothing but "address already in use" — with no
+hint that some unrelated tool is holding it. 45104 also avoids the 49152+
+ephemeral range, which the OS hands out at random and is therefore more likely to
+be taken. If it is occupied, pass a different `--port`; no code change needed.
+[What happens then](#the-port-is-already-taken).
 
-绑到非回环地址时，启动横幅会直接打出**本机的局域网地址**，抄给客户端就能用：
+When bound to a non-loopback address the banner prints the actual LAN address,
+so you can copy it straight into a client:
 
 ```
 [proxy] 监听     http://192.168.5.13:45104   (v1.4.0 / sqlite)
@@ -395,138 +390,160 @@ PORT=45104 HOST=127.0.0.1 simple-llm-router         # 环境变量（.env 里也
 [proxy] 实例     work · /home/me/simple-llm-router
 ```
 
-### 多实例：一个目录一个实例
+### Multiple instances: one directory each
 
-同一个二进制可以在不同的目录里同时跑很多份，各自一份 `.env`、一份
-`metrics.db`、一个端口，互不干扰。这是"多套上游 / 多套账号并存"和"测试环境
-别污染生产数据"的最低成本做法。
+The same binary can run many times from different directories, each with its own
+`.env`, its own `metrics.db` and its own port. That is how you keep a production
+account and a staging account (or two upstreams) on one machine without any of
+them seeing each other's data.
 
-身份的边界是**目录**，不是进程，也不是端口：
+The unit of identity is the **directory**, not the process and not the port:
 
-| 东西 | 位置 | 为什么 |
+| Thing | Location | Why |
 |---|---|---|
-| `.env` | `<dir>/.env` | 每个实例可以接不同的上游、用不同的 key |
-| 指标库 | `<dir>/metrics.db` | 请求明细与会话摘要都在这里，混在一起就分不清是谁的账 |
-| 实例登记 | `<dir>/.instance.json` | 记录 pid / 端口 / 启动时间，用来发现"同目录已有实例" |
-| 日志 | `--log-file` 指定的路径 | 建议也放在实例目录下 |
+| `.env` | `<dir>/.env` | each instance may point at a different upstream with different keys |
+| metrics | `<dir>/metrics.db` | request rows and session digests live here; sharing them mixes the books |
+| instance record | `<dir>/.instance.json` | pid / port / start time, used to detect a second instance in the same dir |
+| log | whatever `--log-file` says | keep it in the instance directory too |
 
-**同一个目录不允许两个实例。** 两个进程共用一个 `metrics.db` 时 SQLite 不会
-报错（它只是让写者排队），但结果是两边的请求混在一张表里、会话 id 互相串号、
-面板上分不清是谁的数据 —— 这种"能跑但账目全乱"的状态比启动失败糟得多。所以
-启动时会先读 `.instance.json`：同目录已有活实例就拒绝启动（退出码 1），并
-说明是哪个 pid、哪个端口。确实要共用一份库时加 `--force`。
+**Two instances in one directory are refused.** SQLite would accept two writers
+(it simply queues them), but the result is two processes interleaving rows in one
+table, session ids colliding, and no way to tell whose request is whose — "it runs
+but the books are ruined" is far worse than a failed start. So start-up reads
+`.instance.json`: if a live instance owns this directory, exit with code 1 and say
+which pid and port. `--force` overrides when you really do want a shared database.
 
 ```bash
-# 实例 A：接正式账号，端口 45104
+# instance A: production account, port 45104
 cd ~/svc/opencode-proxy && simple-llm-router --name prod
 
-# 实例 B：另一个目录、另一套 key、另一个端口
+# instance B: another directory, another key set, another port
 cd ~/svc/opencode-proxy-test && simple-llm-router --name test --port 45204
 
-# 也可以显式指定目录，不必 cd
+# or point at a directory without cd-ing
 simple-llm-router --dir ~/svc/opencode-proxy-test --port 45204
 ```
 
-两个实例在面板上不会认错：`/health` 的 `instance` 字段、`/api/summary` 的
-`instance` 块、以及面板顶部那枚 `实例 <name>:<port>` 标签都带着身份。端口冲突
-报告里也会直接写出占用者的实例名与目录。
+Dashboards cannot be confused: `/health` carries an `instance` object,
+`/api/summary` carries an `instance` block, the dashboard header shows an
+`instance <name>:<port>` chip, and the port-conflict report names the instance and
+its directory.
 
-> 目录默认是**当前工作目录**，不是二进制所在目录。这一点是刻意的：把同一个
-> 二进制放进 PATH 或复制到几个目录里，各自跑起来天然互不干扰。用
-> "二进制所在目录"当前缀会让所有实例抢同一份 `metrics.db`。
+> The directory defaults to the **current working directory**, not the directory
+> holding the binary. That is deliberate: put one binary on `PATH` and every
+> instance still gets its own state. Prefixing with the executable's location
+> would make all of them fight over one `metrics.db`.
 
-### 自动选端口
+### Automatic port selection
 
-端口被占用时默认是失败退出（并报出占用者）。想让它自己找：
+A busy port is a hard failure by default (with an owner report). To let it walk
+upward instead:
 
 ```bash
-simple-llm-router --auto-port                    # 从 --port 起向上找
+simple-llm-router --auto-port                    # from --port upward
 simple-llm-router --auto-port --auto-port-span 50
 ```
 
-实际使用的端口会写进 `.instance.json`，横幅上也会打印
-（`端口 45104 被占用 (in use), 自动改用 45105`）。客户端配置需要跟着改 ——
-所以这个开关适合"先跑起来再说"的场景，长期部署还是建议固定端口。
+The actual port is written to `.instance.json` and printed in the banner
+(`端口 45104 被占用 (in use), 自动改用 45105`). Client configuration has to follow,
+so this suits "just get it running"; a fixed port is better for long-lived
+deployments.
 
-`--port 0` 是另一回事：它让系统直接分配一个空闲端口，不往上顺延。适合临时
-试跑或者跑一次性的集成测试 —— 端口从 `.instance.json` 和横幅里读。
+`--port 0` is a different thing: it asks the OS for any free port instead of
+walking upward. Useful for a trial run or a one-shot integration test — read the
+port from `.instance.json` or the banner.
 
-### 访问鉴权
+### Access control
 
-现在每个请求花的都是**你的**额度，所以任何能连上端口的人都在花你的钱。绑到
-127.0.0.1 以外（`--host 0.0.0.0`）时必须打开这一层：
+Because every request spends *your* credit, anyone who can reach the port is
+spending it. If the proxy listens on anything other than localhost
+(`--host 0.0.0.0`), turn on the gate:
 
 ```bash
 simple-llm-router --access-key my-secret-token
-# 等价地：
+# or, equivalently:
 PROXY_ACCESS_KEYS=my-secret-token simple-llm-router
 ```
 
-之后每个客户端都必须带 `Authorization: Bearer my-secret-token`。支持多个
-口令 —— 用逗号或换行分隔，`--access-key` 也可以重复写。口令错误或缺失返回
-`401`，并在消息里说明原因。
+Now every client must send `Authorization: Bearer my-secret-token`. Multiple
+tokens are allowed — comma or newline separated, `--access-key` may be repeated.
+A wrong or missing token gets `401`, and the message says which.
 
-**公网部署务必把「下游口令」和「面板管理口令」分开。** 下游口令只该用来调
-`/v1/*`；面板接口能看用量明细、会话、上游 key 状态，`POST /api/keys` 还能
-停用上游 key。用另一组随机串设管理口令：
+**For any public deployment, keep downstream and dashboard credentials apart.**
+The downstream key should only call `/v1/*`; the dashboard API exposes usage
+details, sessions and upstream key state, and `POST /api/keys` can disable an
+upstream key. Use a separate random secret as the admin key:
 
 ```bash
-PROXY_ADMIN_KEYS=$(openssl rand -hex 32) simple-llm-router --access-key <给客户端的口令>
+PROXY_ADMIN_KEYS=$(openssl rand -hex 32) simple-llm-router --access-key <key for clients>
 ```
 
-- `/v1/*` 只认 `PROXY_ACCESS_KEYS`（`--access-key`），管理口令不能调 `/v1`。
-- `/api/*` 只认 `PROXY_ADMIN_KEYS`（`--admin-key`），下游口令访问返回 `401`。
-- **不设 `PROXY_ADMIN_KEYS` 时面板沿用下游口令**（兼容老部署），启动横幅会
-  打两行警告提示公网分开。
+- `/v1/*` only accepts `PROXY_ACCESS_KEYS` (`--access-key`); the admin key is
+  not accepted there.
+- `/api/*` only accepts `PROXY_ADMIN_KEYS` (`--admin-key`); a downstream key
+  gets `401`.
+- If `PROXY_ADMIN_KEYS` is unset the dashboard falls back to the downstream key
+  (backward compatible); the startup banner warns about separating them.
 
-口令只在本机用常量时间比较（`subtle.ConstantTimeCompare`）比对，**绝不会被转发给上游**。这也正是
-它不能兼作上游 key 的原因：一个头有两个含义，迟早会被发错地方。
+The password is compared locally in constant time (`subtle.ConstantTimeCompare`)
+and is **never forwarded upstream**. That is precisely why it must not double
+as an upstream key: a header with two meanings eventually gets sent to the wrong
+place.
 
-哪些入口受保护：
+Which surfaces are protected:
 
-| 路径 | 是否鉴权 |
+| Path | Gated |
 |---|---|
-| `/v1/chat/completions` | 是 |
-| `/v1/responses` | 是（同一道闸，四套协议不分开授权） |
-| `/v1/messages` | 是 |
-| `/v1/messages/count_tokens` | 是 |
-| `/v1beta/...`（含 `/google/v1beta/...` 别名） | 是（Google 入口额外接受 `x-goog-api-key` 与 `?key=`） |
-| `/v1/models` | 是 —— 否则缓存的模型目录会泄露 |
-| `/api/*`（面板数据） | 是 —— 只认管理口令 `PROXY_ADMIN_KEYS`（未设时沿用下游口令） |
-| `/`（面板页面） | 否 —— 只是静态 HTML，且浏览器得先加载页面才有机会弹口令框 |
-| `/health` | 否 —— 存活探针匿名只回 `{"ok":true,"app":"simple-llm-router"}`；带管理口令才回路径/PID/连接池等详情（`app` 是端口冲突时识别本程序实例的公共标识） |
+| `/v1/chat/completions` | yes |
+| `/v1/responses` | yes — one gate, all four protocols |
+| `/v1/messages` | yes |
+| `/v1/messages/count_tokens` | yes |
+| `/v1beta/...` (and `/google/v1beta/...` alias) | yes (the Google entry also accepts `x-goog-api-key` and `?key=`) |
+| `/v1/models` | yes — otherwise the cached model list leaks |
+| `/api/*` (dashboard data) | yes — admin key `PROXY_ADMIN_KEYS` only (falls back to downstream key if unset) |
+| `/` (dashboard page) | no — static HTML, and the browser needs to load it before it can prompt for a password |
+| `/health` | no — anonymous probes get only `{"ok":true,"app":"simple-llm-router"}`; paths/PID/pool details require the admin key (`app` is the public identifier used to recognise another instance during port conflicts) |
 
-四条生成端点（`chat/completions`、`responses`、`messages`、`/v1beta/...`）各自只转发到
-**同协议**的上游端点，代理不做协议互转；`count_tokens` 跟随 messages 的落点。客户端要
-换协议，是客户端自己换 —— 理由见 README 的「只做同协议转发」一节。
+The four generation endpoints (`chat/completions`, `responses`, `messages`,
+`/v1beta/...`) each forward only to their **own** protocol upstream; the proxy
+never translates between protocols, and `count_tokens` follows the messages target. Switching
+protocol is the client's job — see "Same-protocol forwarding only" in the README.
 
-首次打开面板时把口令放在 hash 里：`http://127.0.0.1:45104/#key=<管理口令>` ——
-hash 不会随请求发给服务器，也不进反代/CF 访问日志；它会存进 `localStorage`
-并立刻从地址栏清掉。老的 `?key=` 写法仍兼容（读到后同样马上抹掉地址栏），
-但 query 可能留在访问日志里，公网不推荐。
+Open the dashboard once with the key in the fragment:
+`http://127.0.0.1:45104/#key=<admin-key>` — fragments are never sent to the
+server or written to proxy/CDN access logs; the page stores it in
+`localStorage` and clears the address bar. The legacy `?key=` form still works
+but query strings may end up in access logs.
 
-其他公网加固默认值：
+Other public-hardening defaults:
 
-- **请求体上限** `PROXY_MAX_REQUEST_MB`（默认 64，`--max-request-mb`），超限
-  直接回 `413 request body too large`；反代层也应配同样的 body 上限。请求体
-  读取另有 120 秒截止时间，慢速发送 body 不会长期占住连接。
-- **跨站简单请求防护**：所有 POST 入口（`/v1/*`、`/v1beta/*`、`count_tokens`、`/api/*`）
-  要求 `Content-Type: application/json`（否则 `415`），并拒绝 `Origin` 与本次
-  请求 Host 不同源的请求（`403`）。任意网页无法再用 `text/plain` 的 no-cors
-  简单请求借道消耗额度或触发上游同步；不带 `Origin` 的 curl / SDK 不受影响。
-- **先鉴权后解析**：配置访问口令时，`/v1/*`、`/v1beta/*` 与 `count_tokens` 在读取请求体、
-  解析 JSON、计算会话指纹之前就先回 401，未认证请求不会产生内存/哈希/写库开销。
-- **错误收敛**：502/503/504 给客户端只回简短结论（如 `upstream request
-  failed`、`upstream ttft timeout`），上游域名/内网地址/底层错误只写日志与库。
-- **响应头**：所有响应带 `X-Content-Type-Options: nosniff`、
-  `X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`；面板 HTML 额外带
-  CSP（只允许自身与内联脚本/样式，`frame-ancestors 'none'`）。
+- **Request body limit** `PROXY_MAX_REQUEST_MB` (default 64, `--max-request-mb`);
+  larger bodies get `413 request body too large`. Configure the same limit at
+  the reverse proxy as well. Body reads also carry a 120 s deadline so a slow
+  upload cannot pin a connection indefinitely.
+- **Cross-site simple-request guard**: every POST entry point (`/v1/*`,
+  `count_tokens`, `/v1beta/*`, `/api/*`) requires `Content-Type: application/json` (otherwise
+  `415`) and rejects requests whose `Origin` does not match the request Host
+  (`403`). A random web page can no longer spend quota or trigger an upstream
+  sync with a `text/plain` no-cors POST; curl / SDK clients that send no
+  `Origin` are unaffected.
+- **Auth before parsing**: with an access password configured, `/v1/*` and
+  `count_tokens` and `/v1beta/*` return 401 before reading the body, parsing JSON or computing
+  session signatures — unauthenticated requests cause no memory/CPU/database work.
+- **Error sanitisation**: 502/503/504 responses only carry a short reason
+  (`upstream request failed`, `upstream ttft timeout`, ...); upstream hostnames,
+  internal addresses and low-level errors stay in logs and the database.
+- **Response headers**: every response gets `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`; the dashboard HTML
+  also gets a CSP (self + inline only, `frame-ancestors 'none'`).
 
-`--public` 强制关闭鉴权，覆盖 `PROXY_ACCESS_KEYS`。这样同一份 `.env` 可以给
-需要鉴权的部署带口令，同时你本地不开。
+`--public` forces the gate off, overriding `PROXY_ACCESS_KEYS`. It exists so a
+shared `.env` can carry a token for the deployment that needs it while you keep
+running locally without one.
 
-默认是关闭的 —— 对本地工具来说是对的，也保证升级不改变既有行为。绑到非回环
-地址又没开它时，启动横幅会用四行把这个风险说明白：
+Default is off — right for a localhost tool, and it means upgrading changes
+nothing. Bind to a non-loopback address without it and the startup banner says
+so in four lines:
 
 ```
 [proxy] !! 警告: 监听地址是 0.0.0.0, 且未启用下游访问鉴权
@@ -535,19 +552,22 @@ hash 不会随请求发给服务器，也不进反代/CF 访问日志；它会�
 [proxy] !! 只想本机用 -> 改回 --host 127.0.0.1
 ```
 
-`simple-llm-router autostart install --host 0.0.0.0` 比这更严格：`.env` 里没有
-`PROXY_ACCESS_KEYS` 时它**直接拒绝安装**，不会留一个「下次登录才暴露」的隐患。
-未显式传 `--host` / `--name` / `--port` 时，自启注册会沿用 `.env` 里的
-`HOST` / `PROXY_NAME` / `PORT`（与手动启动一致）；Windows 的 `.vbs` 以带 BOM 的
-UTF-16LE 写入，中文目录或实例名不会乱码。
+`simple-llm-router autostart install --host 0.0.0.0` goes further and **refuses to
+install** unless `PROXY_ACCESS_KEYS` is in `.env` — it will not leave behind a
+service that only becomes exposed at the next logon. When `--host` / `--name` /
+`--port` are not passed explicitly, the installer inherits `HOST` / `PROXY_NAME`
+/ `PORT` from `.env` just like a manual start; on Windows the `.vbs` is written
+as UTF-16LE with BOM so non-ASCII directories or instance names do not garble.
 
-> 防火墙另说。Windows 首次监听新端口会弹「是否允许访问网络」，不点允许则只有
-> 本机能连 —— 这是系统层，和代理配置无关。
+> The firewall is a separate layer. On Windows the first listen on a new port
+> raises an "allow network access" prompt; declining it leaves the port
+> loopback-only. That is the OS, not this proxy.
 
-#### 按调用方分账
+#### Per-caller accounting
 
-开启访问鉴权后，客户端发来的口令会被哈希成短的 caller 标识（**不存明文**），
-几个人共用一个代理时仍能看清谁用了多少；没开鉴权时所有人都记成 `default`。
+With the gate on, the proxy hashes each access password into a short caller id,
+so several people sharing one proxy can still be told apart. No plaintext ever
+reaches the database; with gating off every request is `default`.
 
 ```bash
 curl http://127.0.0.1:45104/api/callers?hours=24
@@ -559,96 +579,105 @@ curl http://127.0.0.1:45104/api/callers?hours=24
   "sessions": 7, "models": 2, "last_ts": 1765365000.2}]
 ```
 
-`caller` 就是 `sha256(口令)[:8]`。
+`caller` is `sha256(token)[:8]`.
 
 ---
 
 ---
 
-## 提示词缓存
+## Prompt caching
 
-上游缓存是**前缀缓存**：从你请求的最开头开始，一块一块地匹配以前见过的文本。
-由此推出一条决定一切的结论：
+Upstream caching is a **prefix cache**: it matches your request against previously
+seen text from the very beginning, block by block. One consequence drives
+everything:
 
-> **易变文本放在 prompt 开头，整个缓存全废。
-> 同样的文本放到末尾，几乎不花钱。**
+> **Volatile text at the START of your prompt destroys the entire cache.
+> The same text at the END costs almost nothing.**
 
-在本代理上实测（真实上游）：
+Measured on this proxy with a real upstream:
 
-| 布局 | 缓存命中 | 每轮花费 |
+| Layout | Cache hit | Cost per turn |
 |---|---|---|
-| `[19:16]` 时间戳在 system prompt **开头** | **0%** | `$2.1771e-04` |
-| 同样的时间戳放在最后一条 user 消息**末尾** | **96%** | `$1.459e-05` |
+| `[19:16]` timestamp at the **start** of the system prompt | **0%** | `$2.1771e-04` |
+| identical timestamp at the **end** of the last user message | **96%** | `$1.459e-05` |
 
-挪一个字符串，**差 15 倍**。
+That is a **15× difference** from moving one string.
 
-其它实测结论：
+Other measured facts:
 
-- 缓存粒度约 **1k token**，更短的 prompt 永远不会命中。
-- `cached_tokens` 多数落在 1152 的整数倍，但块大小并不稳定（384 / 896 / 1280
-  都出现过），所以不要硬编码。
-- 健康的长对话命中率在 **94–99%**，每轮只为新增的那点内容付费（通常 500–3000
-  token）。
-- 任何对话的第一轮必然是全额 miss，这个躲不掉。
-- **上游缓存有 TTL，而且是按分钟算的。** 同一个会话搁置一段时间再回来，缓存
-  就没了 —— 内容和键都没变，但上游已经把那些块丢掉。2026-12-12 拉全天 5078
-  条明细统计，接缝很清楚：
+- Cache granularity is roughly **1k tokens**. Shorter prompts never cache.
+- `cached_tokens` clusters around multiples of 1152, but the block size is not
+  perfectly stable (384 / 896 / 1280 also occur), so don't hardcode it.
+- A healthy long conversation sits at **94–99%** hit rate. Each turn only pays
+  for the newly appended tokens (typically 500–3000).
+- The first turn of any conversation is always a full-price miss. That's
+  unavoidable.
+- **The upstream cache has a TTL measured in minutes.** Leave a conversation
+  idle for a while and the cache is gone — same content, same key, but the
+  upstream dropped the blocks. Over 5078 requests on 2026-12-12 the cliff was
+  sharp:
 
-  | 空闲时长 | 下一轮命中 |
+  | Idle time | Next turn's hit rate |
   |---|---|
-  | ≤ 32 分钟 | 95%–99.8%（31.8 分、32.3 分都还 95.9% / 95.7%） |
-  | ≥ 45 分钟 | 0.7%–7.7%（45 分 0.7%、82 分 0%、86 分 7.7%） |
+  | ≤ 32 min | 95%–99.8% (31.8 min and 32.3 min were still 95.9% / 95.7%) |
+  | ≥ 45 min | 0.7%–7.7% (45 min 0.7%, 82 min 0%, 86 min 7.7%) |
 
-  那次 45 分钟的例子：`prompt 255,662 / cached 1,664`，牌价 `$0.0383`，而同一
-  会话正常轮是 `$0.00092` —— **贵 41 倍**。22 秒后的下一轮就回到 99.8%，
-  因为那一发全量 prefill 把缓存重新预热了。
+  The 45-minute case: `prompt 255,662 / cached 1,664`, list price `$0.0383`
+  against `$0.00092` for a normal turn in the same conversation — **41× more
+  expensive**. The very next turn, 22 seconds later, was back at 99.8%: that
+  one full prefill had re-warmed the cache.
 
-  keepalive 保活不值得：要维持 255k 前缀不过期，得每 10 分钟发一次缓存读，
-  按 cached 价持续计费，比偶尔一次全价更贵，而且 TTL 在上游，改不了。
+  Keepalive is not worth it: holding a 255k prefix alive means sending a cache
+  read every 10 minutes, billed at the cached rate forever, which costs more
+  than the occasional full-price turn — and the TTL lives upstream anyway.
 
-### 本代理做了什么
+### What this proxy does about it
 
-它**不改写你的 prompt**。内容归一化会破坏语义 —— 把日期替换成占位符会得到
-`"今天是 \x00，请帮我"`，把这种东西转发给模型，比缓存 miss 更糟。
+It **does not rewrite your prompts.** Content normalization would corrupt
+meaning — replacing a date with a placeholder produces `"Today is \x00, please
+help"`, and forwarding that is worse than a cache miss.
 
-它做的是另外两件事：
+What it does instead:
 
-1. **稳定的会话 id。** 用前缀链指纹，让会话 id 跨轮次、跨模型切换都保持不变，
-   上游才能把它看成同一段连续对话。
-2. **诊断。** 每次请求都和历史上最相似的那一轮比对，指出第一条分叉的消息。
+1. **Stable session ids.** A prefix-chain fingerprint keeps the session id
+   constant across turns and across model switches, so the upstream sees one
+   continuous conversation.
+2. **Diagnosis.** Every request is compared against the most similar previous
+   request, and the first diverging message is reported.
 
-### 看懂日志
+### Reading the log
 
 ```
-[CACHE] ok    rid=a1b2c3d4e5 sid=ses_872fed9467bc hit= 98.7% prompt=41373 cached=40832 msgs=4(2)  | cached 增长 -> 前缀正常复用
-[CACHE] idle  rid=0f1e2d3c4b sid=ses_d26edaaa4700 hit=  0.7% prompt=255662 cached=1664 msgs=485(-) | 空闲 45.0 分钟后上游缓存过期 (上轮命中 249216, 本轮 1664)
-[CACHE] back  rid=9a8b7c6d5e sid=ses_d26edaaa4700 hit= 57.8% prompt=66183 cached=38272 msgs=3(359) | 会话回退 (历史 359->3 条)
+[CACHE] ok    rid=a1b2c3d4e5 sid=ses_872fed9467bc hit= 98.7% prompt=41373 cached=40832 msgs=4(2)  | cached grew -> prefix reused
+[CACHE] idle  rid=0f1e2d3c4b sid=ses_d26edaaa4700 hit=  0.7% prompt=255662 cached=1664 msgs=485(-) | idle 45.0 min -> upstream cache expired (prev hit 249216, now 1664)
+[CACHE] back  rid=9a8b7c6d5e sid=ses_d26edaaa4700 hit= 57.8% prompt=66183 cached=38272 msgs=3(359) | conversation rewound (359->3)
 [CACHE] MISS! rid=1234567890 sid=ses_91c60860bc02 hit=  0.0% prompt=1476  cached=0     msgs=2(2)
-              分叉@0 role=system '当前时间 20:15:33 …' [sid已变] | 缓存从有到无 -> 前缀被破坏
-[CACHE] !!!! rid=1234567890 首条即分叉: 整条前缀作废, 这是最坏情况
+               diverged@0 role=system 'Current time 20:15:33 ...' [sid changed] | cache went from N to 0 -> prefix broken
+[CACHE] !!!! rid=1234567890 first message diverged: the entire prefix is void, this is the worst case
 ```
 
-| 标记 | 含义 |
+| Tag | Meaning |
 |---|---|
-| `init` | 首轮或 prompt ≤ 1k token —— miss 是物理规律，不是 bug |
-| `ok` | 缓存正常复用 |
-| `back` | 会话回退 / 历史被截断：本轮是上一轮的**完整前缀**，只是变短了。缓存的绝对量必然下降，但前缀没被破坏，不算 miss；`analyze-cache` 单独计数 |
-| `compact` | 客户端原地压缩：分叉点那条消息是 `compact-summary` 摘要，历史被替换、会话 id 未变。压缩点之前的字节仍然命中（常见 33.5k），其余重算。内容真的变了，任何键都救不了，不算 bug；`analyze-cache` 单独计数 |
-| `idle` | 空闲过期：与上一轮隔了几十分钟（阈值 30 分钟），内容与键都没变、前缀一条没改，是上游把缓存丢了。内存基线还在就用它的上轮时刻，丢了则回查库内上一轮 —— 没有这个分类，它只会被记成"首轮"或"前缀被破坏"，把真问题淹掉。面板上标 `闲 45m`，CSV 有 `空闲min` 列；`analyze-cache` 单独计数 |
-| `MISS!` | 缓存掉了或被破坏 —— 这是真问题，并附上肇事的那条消息 |
+| `init` | first turn or prompt ≤ 1k tokens — a miss is expected physics, not a bug |
+| `ok` | cache reused |
+| `back` | conversation rewound / history truncated: this turn is a **complete prefix** of the previous one, just shorter. The absolute cached count necessarily drops, but the prefix is intact, so it is not a miss — `analyze-cache` counts it separately |
+| `compact` | client-side in-place compaction: the diverging message is a `compact-summary` block, so the history was replaced while the session id stayed the same. Bytes before the cut still hit (33.5k in both measured cases), the rest is recomputed. The content genuinely changed, so no key can help and it is not a bug — `analyze-cache` counts it separately |
+| `idle` | idle expiry: the previous turn was tens of minutes ago (30-minute threshold), content and key are unchanged, no message in the prefix was edited, and the upstream simply dropped the cache. The gap comes from the live in-memory baseline when there is one, otherwise from looking the previous turn up in the database — without this class the turn gets filed as "first turn" or "prefix broken", drowning the real problems. Shown as `闲 45m` on the dashboard, `空闲min` in the CSV; `audit_cache_miss.py` counts it separately |
+| `MISS!` | cache dropped or was broken — this is a real problem, with the culprit message |
 
 ---
 
 ---
 
-## 日志与报告
+## Logs and reports
 
-### 两种模式：prod 与 debug
+### Two log modes: prod and debug
 
-默认是 **prod** —— 只留精炼结论：每轮一行 `[CACHE]`，加上告警和错误。挂一周
-也只有一个文件、几千行，`grep MISS!` 就能复盘。
+The default is **prod** — only the distilled conclusions: one `[CACHE]` line per
+turn, plus warnings and errors. A week of uptime is still one file of a few
+thousand lines, and `grep MISS!` tells you which turns went wrong.
 
-排查「慢在哪一段」时切到 **debug**：
+Switch to **debug** when you need to know *which stage* is slow:
 
 ```bash
 simple-llm-router --log-mode debug --log-file app.log
@@ -660,138 +689,159 @@ simple-llm-router --log-mode debug --log-file app.log
 [TIME] e1b3247918 prep=0.7 acq=0.0 hdr=1.7 ttft=1.8 gen=812.4 total=815.0ms | in=6410 cached=5760 out=142 decode=174.8tok/s
 ```
 
-`[TIME]` 把一次请求拆成五段，因为「总耗时 8 秒」无法定位：
+`[TIME]` splits a request into five stages, because "it took 8 seconds" cannot
+be acted on:
 
-| 段 | 含义 | 大了说明什么 |
+| Stage | Meaning | What a large value implies |
 |---|---|---|
-| `prep` | 读请求体、JSON 解析、会话识别、缓存比对、序列化 | 图片/长文本序列化开销，或指纹比对退化 |
-| `acq` | 从连接池取连接 | `conn=new` 且数值大 = 每次都在重新 TLS 握手 |
-| `hdr` | 交给上游 → 上游响应头到达 | 上游排队或 prefill 慢，不是你的问题 |
-| `ttft` | → 第一个有内容的 token | 与 `hdr` 差距大说明上游在慢慢吐字 |
-| `gen` | `ttft` → 流结束 | 纯解码时间，用来算 `decode` 吞吐 |
+| `prep` | read body, parse JSON, identify session, compare cache, serialize | serializing images/long text, or fingerprint comparison degrading |
+| `acq` | take a connection from the pool | `conn=new` plus a large number = a TLS handshake on every request |
+| `hdr` | handed to upstream → response headers arrive | upstream queuing or prefill — not your problem |
+| `ttft` | → first token with content | a wide gap after `hdr` means upstream is dribbling |
+| `gen` | `ttft` → end of stream | pure decode time, used to compute `decode` throughput |
 
-触发过建连重试时，`[UP ]` 与 `[TIME]` 里的 `hdr` / `acq` 是**最后一次成功
-尝试**的耗时（从该次尝试发起算），而 `ttft` / `total` 从收到下游请求算起、
-**包含重试耗时**；所以重试一次时 `ttft` 会比 `hdr + acq` 大出一轮失败+
-重试的时间，看 `tries=N` 就能对上。
+When a connect-stage retry happened, `hdr` / `acq` on the `[UP ]` and `[TIME]`
+lines are from the **last successful attempt** (timed from when that attempt
+started), while `ttft` / `total` are timed from when the downstream request
+arrived and **include retry time**. With one retry, `ttft` is larger than
+`hdr + acq` by one failed attempt plus backoff/retry — `tries=N` tells you why.
 
-`decode` 前面的 `~` 表示**非流式**请求：那种情况下拿不到真实首字时刻，只能用
-总耗时近似，数值会偏低（含上游排队）。别把它当成解码卡死。
+A leading `~` on `decode` marks a **non-streaming** request: there is no real
+first-token instant to measure, so the total duration is used as an
+approximation and the number reads low (it includes upstream queuing). It does
+not mean decoding stalled.
 
-上游在拿到响应头之前失败（建连失败、等响应头超时、连接被重置）时，prod 也会
-留一行 `[ERR ]`；下游自己取消时 debug 下多一行 `[CANCEL]`（记 `499`，不计熔断）：
+When the upstream fails before response headers (connect failure, header
+timeout, connection reset), prod also leaves one `[ERR ]` line; a downstream
+cancellation adds `[CANCEL]` in debug (recorded as `499`, not counted by the
+breaker):
 
 ```
 [ERR ] e1b3247918 upstream request failed conn=reuse acq=0.2ms total=252.0ms err=EOF
 ```
 
-`conn=reuse` 表示复用了池里的空闲连接 —— 等响应头时 EOF 多半是网关/对端把空闲
-连接悄悄回收了，和「上游进程挂了」处置完全不同；`conn=new` 是新建连接后失败；
-`conn=none` 是连连接都没拿到（DNS / 建连 / TLS / 代理握手），后面跟
-`stage=...` 细分：`dial` 直连建连失败、`proxy_dial` 连不上本地代理、
-`proxy_connect` 代理 CONNECT 握手失败、`proxy_socks` SOCKS5 握手失败、`tls`
-到目标的 TLS 握手被断开、`quic` HTTP/3（QUIC）握手失败；建连阶段失败重试过仍失败时行尾还有 `tries=N`
-（此时 `total=` 是含重试的累计耗时）。
+`conn=reuse` means an idle pooled connection was reused — an EOF while waiting
+for headers usually means the gateway/peer silently closed that idle connection,
+a completely different case from "the upstream process is down"; `conn=new`
+means a fresh connection failed after being established; `conn=none` means no
+connection was obtained at all (DNS / dial / TLS / proxy handshake), followed
+by `stage=...`: `dial` direct TCP dial failed, `proxy_dial` cannot reach the
+local proxy, `proxy_connect` the proxy CONNECT handshake failed, `proxy_socks`
+SOCKS5 handshake failed, `tls` the TLS handshake to the target failed or was
+dropped, `quic` the HTTP/3 (QUIC) handshake failed. When connect-stage retries
+were exhausted the line also carries `tries=N` (`total=` is then the cumulative
+time including retries).
 
-`[REQ ]` 行尾可能多出一段**会话血缘**，仅当客户端主动发了相关头时出现：
+The `[REQ ]` line can carry a trailing **session lineage** segment, but only
+when the client actually sends those headers:
 
 ```
 [REQ ] c4d553d66c gpt-x ... prep=0.1ms conv=8be26b2a par=aaaaaaaa agent=subagent cmp=1
 ```
 
-| 字段 | 来源 | 说明 |
+| Field | Source | Meaning |
 |---|---|---|
-| `conv` | `X-Conversation-ID` 前 8 位 | 客户端自己的会话 id |
-| `par` | `X-Parent-Conversation-ID` 前 8 位 | 只有子代理请求才带，指向父会话 |
-| `agent` | `X-Agent-Type` | 客户端标记的代理类型 |
-| `cmp` | `X-Compaction` / `X-Context-Compacted` 存在即 `1` | 这一轮是压缩后的重写，前缀大概率作废 |
+| `conv` | first 8 chars of `X-Conversation-ID` | the client's own conversation id |
+| `par` | first 8 chars of `X-Parent-Conversation-ID` | only on subagent requests; points at the parent |
+| `agent` | `X-Agent-Type` | agent type as labelled by the client |
+| `cmp` | `1` when `X-Compaction` / `X-Context-Compacted` is present | this turn follows a compaction; the prefix is probably rewritten |
 
-原生 opencode 客户端不发这些头，此时行尾不多一个字节，与旧日志逐字一致。
-这几个字段**只读**：不参与会话识别，也不转发给上游 —— 它们只是给「这轮为什么
-没命中缓存」多一个确定性证据。
+A native opencode client sends none of these, and then the line is
+byte-identical to the old format. The fields are **read-only**: they never feed
+session identification and are never forwarded upstream — they exist purely to
+give "why did this turn miss the cache" one more hard signal.
 
-### 轮转
+### Rotation
 
 ```bash
 simple-llm-router --log-file app.log --log-max-mb 8 --log-backups 3
 ```
 
-达到 `8MB` 时 `app.log` → `app.log.1`，旧的 `.1` → `.2`，超出的最旧一份删除，
-总占用上限约 `8MB × 4`。这是常驻进程，不设上限会一直长到写满磁盘 —— 而写满
-磁盘的后果是 SQLite 也写不进去，等于整个代理失效。
+At `8MB`, `app.log` becomes `app.log.1`, the old `.1` becomes `.2`, and the
+oldest beyond that is deleted — total footprint around `8MB × 4`. This is a
+long-lived process; without a ceiling the file grows until the disk is full, and
+a full disk also blocks SQLite, which takes the whole proxy down.
 
-- `--log-max-mb 0` 表示不限（不建议长期这样跑）
-- `--log-backups 0` 表示不留备份，直接清空当前文件
+- `--log-max-mb 0` disables the ceiling (not recommended for long runs)
+- `--log-backups 0` keeps no archive and truncates the current file instead
 
-轮转与写入在同一把锁里完成，并发流式请求不会产生半行拼接。启动时以追加方式
-打开，**不会**截断已有日志 —— 重启前的现场是最值钱的部分。
+Rotation and writes happen under the same lock, so concurrent streaming requests
+never produce half-lines. The file is opened in append mode on startup — a
+restart does **not** truncate it, because the pre-restart context is the most
+valuable part.
 
-### 离线报告
+### Offline report
 
 ```bash
 simple-llm-router analyze-cache --hours 24
 ```
 
 ```
-缓存归因 · ./metrics.db · 最近 24 小时 · 60 条成功请求
+cache attribution · ./metrics.db · last 24h · 60 successful requests
 
-  分类                         轮次      输入token      命中token    命中率
-  首轮 (正常)                    21         38,412              0     0.0%
-  命中                          33        902,110        900,320    99.8%
-  prompt 过短 (正常)              4          1,205              0     0.0%
-  缓存破坏 (需排查)                2         70,570              0     0.0%
-  合计                          60      1,012,297        920,320    90.9%
+  bucket                     turns    input tok    cached tok     hit
+  first turn (normal)           21       38,412             0    0.0%
+  hit                           33      902,110       900,320   99.8%
+  prompt too short (normal)      4        1,205             0    0.0%
+  cache broken (investigate)     2       70,570             0    0.0%
+  total                         60    1,012,297       920,320   90.9%
 
-  需要排查的部分:
-    缓存破坏 2 轮，重算了 70,570 token —— 前缀被改写了
-      去看 cache.log 里的 [CACHE] MISS! 行，它会指出分叉在第几条消息
+  needs investigation:
+    cache broken 2 turns, 70,570 tokens recomputed — the prefix was rewritten
+      grep 'MISS!' cache.log — the line names the message where it diverged
 ```
 
-`--csv out.csv` 可导出逐行明细（时间 / 模型 / Agent / Key / 会话 / 命中率）。
+`--csv out.csv` exports the per-turn detail.
 
-`analyze-cache` 只读库，回答"有多糟、坏在哪一类"；要回答"为什么"，得看日志里
-的结论行 —— `[CACHE] MISS! ... 分叉@3 role=assistant '...'` 会指出是哪一条消息
-开始不一致：
+`analyze-cache` reads only the database and answers "how bad, and in which
+bucket". For "why", read the verdict line in the log — `[CACHE] MISS! ...
+分叉@3 role=assistant '...'` points at the first message that no longer matches:
 
 ```bash
 grep 'MISS!' cache.log | tail -20
 ```
 
-实测口径 (2026-12-10 ~ 12, 6600 轮): miss 占 **1.7%** 的轮次, 却吃掉 **21%** 的额度。
-按 token 只占 1.2%, 按钱是另一个量级 —— 缓存读价约为原价的 1/25, 而 miss 偏偏集中在
-大上下文上 (平均 152k/次)。所以"命中率 98%"不等于"成本已经压到底"。
+Measured over 2026-12-10..12 (6,600 turns): misses are **1.7%** of the turns but
+**21%** of the spend. By tokens it is 1.2% — a cache read costs about 1/25 of
+list price, and misses cluster on large contexts (152k on average), so a 98% hit
+rate does not mean the cost is already minimal.
 
-原因也很集中: 客户端在对话中途改写历史里的图片/提醒占一半以上, 上游自己淘汰缓存占
-三分之一, 真正的"重试重建历史"不到 10%。
+The causes are lopsided too: the client rewriting images and reminders in the
+middle of the history is over half, the upstream evicting its own cache a third,
+and genuine "retry rebuilt the history" under 10%.
 
 ---
 
-## 故障排查
+## Troubleshooting
 
-先过这张表，每行都能跳到下面的细节。
+Work down this table first; each row links to the detail below.
 
-| 现象 | 多半是 | 怎么办 |
+| Symptom | Likely cause | Fix |
 |---|---|---|
-| 启动即退出（退出码 1），`端口 ... 无法绑定` | 端口被别的实例或别的程序占着 | [见下](#端口被占用时) |
-| 所有请求 `401` | 开了鉴权，口令没带或不对 | 带 `Authorization: Bearer <口令>` |
-| 所有请求 `503`，提示没有 key | 池子是空的 | 在 `.env` 里配 `UPSTREAM_API_KEY`（或 `OPENCODE_API_KEY`） |
-| `503`，带每个 key 的原因 | 所有 key 都在冷却 / 耗尽 / 无效 | 按原因处理，等待或再加一个 key |
-| 缓存命中率一直是 0% | prompt 开头有易变文本 | [提示词缓存](#提示词缓存) |
-| 面板时好时坏 | 两个实例共用一个端口（本版本已修复为启动即报错） | 结束其中一个 |
-| 局域网连不上 | Windows 防火墙询问时点了拒绝 | 在防火墙里放行该端口 |
-| 模型列表为空 | 跳过了启动同步，或上游不通 | 检查 `--no-sync`、`UPSTREAM_BASE_URL` / `UPSTREAM_PROXY` |
-| 通用上游 `400`，提示未知请求头 | `x-opencode-session` 还在发 | 设 `UPSTREAM_PROVIDER=generic` |
-| 上游超时，本机网络正常 | 上游需要代理但没配 | 设 `UPSTREAM_PROXY`，或用 `--no-upstream-proxy` 验证是否代理反而拖慢 |
+| startup exits with code 1, `端口 ... 无法绑定` | port taken by another instance or program | [see below](#the-port-is-already-taken) |
+| every request `401` | gate is on, password missing or wrong | send `Authorization: Bearer <password>` |
+| every request `503`, mentions no key | pool is empty | set `UPSTREAM_API_KEY` (or `OPENCODE_API_KEY`) in `.env` |
+| `503`, per-key reasons | every key is cooling, exhausted or invalid | read the reason; wait or add a key |
+| cache hit rate stuck at 0% | volatile text at the start of the prompt | [Prompt caching](#prompt-caching) |
+| dashboard loads intermittently | two instances on one port (fixed in this version) | stop one instance |
+| LAN client cannot connect | OS firewall prompt was declined | allow the port in the firewall |
+| models list empty | startup sync skipped or upstream unreachable | check `--no-sync`, `UPSTREAM_BASE_URL` / `UPSTREAM_PROXY` |
+| generic upstream returns 400 about an unknown header | `x-opencode-session` still sent | set `UPSTREAM_PROVIDER=generic` |
+| upstream times out while local networking is fine | upstream needs a proxy | set `UPSTREAM_PROXY`, or use `--no-upstream-proxy` to check whether the proxy is the problem |
 
-### 端口被占用时
+### The port is already taken
 
-启动时会先用独占 socket 探一次端口。被占就**立刻退出（退出码 1）**，并把
-占用者的身份打进控制台和日志文件 —— 不是丢一句 `address already in use`
-让人自己猜：
+Startup probes the port with an exclusive socket first. If it is occupied the
+process **exits immediately (code 1)** and writes the holder's identity to both
+the console and the log file — not a bare `address already in use` for you to
+decode:
 
 ```
 [proxy] 启动失败: 端口 127.0.0.1:45104 无法绑定 (...)
 [proxy] 端口 45104 上已经有一个本程序的实例在运行
+[proxy]   数据库 /home/me/simple-llm-router/metrics.db
+[proxy]   会话数 1
+[proxy]   PID      28820
 [proxy]   实例名   prod
 [proxy]   实例目录 /home/me/svc/opencode-proxy
 [proxy]   数据库   /home/me/svc/opencode-proxy/metrics.db
@@ -804,61 +854,65 @@ grep 'MISS!' cache.log | tail -20
 [proxy] 处理: 先结束上面那个实例再启动; 或在另一个目录用另一个端口起一个新实例
 ```
 
-几个刻意的设计：
+Deliberate choices here:
 
-- **会区分「自己人」和「别人」。** 探测到端口上跑的是本程序时，它会先请求一次
-  `/health`，认出那是上一次启动后没退出的实例，并报出它用的数据库和会话数。
-  这种情况该做的是结束旧实例 —— 换端口会让两个实例各写一个库，面板里的数据
-  看起来像丢了一半。
-- **报的是可执行的命令，不是 PID 编号。** 拿到 `28820` 之后还要自己
-  `tasklist | findstr` 才知道是什么，那等于没说。所以进程名、exe 路径、启动
-  时间、命令行一次给全，最后附一条能直接粘的结束命令。
-- **失败也写日志。** 自启场景没有控制台，事后唯一能确认原因的地方就是日志
-  文件。所以这条失败信息以 `===== 启动失败 port=45104 =====` 开头落盘。
-- **不允许两个实例共享端口。** Windows 上 `SO_REUSEADDR` 的语义与 POSIX
-  相反 —— 它允许**两个进程绑定同一端口**，连接被随机分发。这曾经造成「面板
-  有时能打开、有时连接中断」，极难归因。所以 Windows 上探测用
-  `SO_EXCLUSIVEADDRUSE` 真正独占一次；POSIX 上开 `SO_REUSEADDR`（只忽略
-  TIME_WAIT 残留，不允许活跃监听者共存）。冲突会在启动那一刻暴露。
+- **It tells its own apart from strangers.** If `/health` answers and looks like
+  this proxy, the report says so and shows the database and session count that
+  instance is using. The right move then is to stop the old instance —
+  switching ports would leave two instances writing two different databases, and
+  the dashboard would look like it lost half its history.
+- **It prints a command, not a bare PID.** Knowing `28820` still leaves you to
+  run `tasklist | findstr` to learn what it is. So process name, executable
+  path, start time and command line all come out at once, followed by a command
+  you can paste.
+- **Failures are logged too.** A service started at logon has no console; the
+  log file is the only place to confirm what happened. The failure block lands
+  on disk headed by `===== 启动失败 port=45104 =====`.
+- **Two instances may not share a port.** The proxy explicitly disables
+  `allow_reuse_address`. On Windows `SO_REUSEADDR` means the opposite of what it
+  means on Linux: it lets **two processes bind the same port**, with connections
+  handed out at random. That produced a dashboard that loaded intermittently and
+  was very hard to attribute. Now the conflict surfaces at startup.
 
 ---
 
 ---
 
-## 性能
+## Performance
 
-先说结论：**这个代理不是瓶颈，也不需要是。** 真实负载实测（48 次请求，
-114 万 prompt token）：上游首字延迟 p50 是 **1812 毫秒**，而代理自己的单请求
-开销是 **0.03 毫秒** —— 99.97% 的生命都在等网络。
+Start with the conclusion: **the proxy is not the bottleneck, and does not need
+to be.** On a real workload (48 requests, 1.14M prompt tokens) the upstream TTFT
+p50 was **1812 ms** while the proxy's own per-request overhead was **0.03 ms** —
+99.97% of its life is spent waiting on the network.
 
-代理自己的开销在微秒级。真正的成本在形态上，而形态是刻意选的：
+The proxy's own overhead is in microseconds. The real cost is the shape of the
+thing, and that shape is a deliberate choice:
 
-| 维度 | 这版的做法 | 解决什么 |
+| Dimension | What this version does | What it buys |
 |---|---|---|
-| 分发 | 一个可执行文件 | 不用装运行时、不用管虚拟环境和依赖冲突 |
-| 启动 | ~15ms | 开机自启、反复重启不心疼 |
-| 并发模型 | goroutine | 指纹计算与转发互不抢锁，并发请求不排队 |
-| 崩溃面 | 静态链接，无运行时依赖 | 不会因为环境里的包被升级而突然起不来 |
-| 跨平台产物 | 三平台二进制（见 release） | 拿到就能跑 |
+| Distribution | one executable | no runtime to install, no virtualenv, no dependency conflicts |
+| Startup | ~15 ms | cheap enough to autostart and restart freely |
+| Concurrency | goroutines | signature hashing never blocks forwarding; concurrent requests don't queue |
+| Failure surface | statically linked, no runtime | won't break because something in the environment got upgraded |
+| Cross-platform artifacts | binaries for three platforms (see release) | download and run |
 
-代理里真正值得优化的地方，都做了：
+The optimizations that actually mattered are all here:
 
-| 问题 | 做法 |
+| Problem | Fix |
 |---|---|
-| TLS 握手 370 毫秒/次 | 连接池复用（Go 用 `http.Transport`，按 `host:port` 分池） |
-| 看板轮询把写入吞吐打到 −81% | 读写分离：SQLite WAL + 独立只读连接 |
-| 重建指纹（100 条 / 458KB）19 毫秒 | 增量缓存 + 分桶，降到 0.2 毫秒级 |
-| 每请求两次提交 | WAL + `synchronous=NORMAL`（不逐次 fsync），实测约 2.6k 次"插入+收尾"/秒 |
+| 370 ms TLS handshake per request | connection reuse (`http.Transport`, keyed by `host:port`) |
+| dashboard polling cut write throughput by 81% | split reads and writes: SQLite WAL + dedicated read-only connections |
+| signature rebuild (100 msgs / 458 KB) took 19 ms | incremental cache + bucketing, now sub-millisecond |
+| two commits per request | WAL + `synchronous=NORMAL` (no per-commit fsync); ~2.6k insert+finish pairs per second measured |
 
-压测入口是 Go 的原生基准：
+Benchmarks are native Go benchmarks:
 
 ```bash
 go test -bench . -benchmem ./internal/store ./internal/session
-go test -bench . ./...            # 全部
 ```
 
-端到端压测用 `mock` 子命令起假上游，再用任何 HTTP 压测工具打代理 —— 不花
-额度：
+For end-to-end load, start the fake upstream and point any HTTP load tool at the
+proxy — it costs nothing:
 
 ```bash
 simple-llm-router mock --addr 127.0.0.1:45999 &
@@ -872,157 +926,176 @@ hey -n 200 -c 20 -m POST -T application/json \
 
 ---
 
-## 安全说明
+## Security
 
-- **上游 key 只留在服务端。** 从环境变量（`.env`）读取，除了发给上游，不会发往
-  任何其它地方。客户端不能自带 key，客户端发来的任何东西都不会被当作上游 key
-  转发出去。
-- **key 从不落库。** 只有 `sha256(key)[:8]` 进数据库，用来按调用方分组、以及
-  标记 key 池里的状态。即使 `metrics.db` 泄露也不含凭据 —— 面板上看到的只是
-  掩码（`oc_sk_…a1b2`）。
-- **`.env` 已被 git 忽略**，`*.db`、`*.log` 同理，请不要提交。
-- **默认只绑 `127.0.0.1`**，同网段的机器访问不到。如果把 `--host` 改成
-  `0.0.0.0`，等于公开了一个花你钱的接口 —— 请先把 `--access-key`（或
-  `PROXY_ACCESS_KEYS`）设上。当「配了上游 key + 监听地址不是回环 + 未开启
-  鉴权」三者同时成立时，代理会在启动时明确告警。
-- **访问鉴权默认关闭。** 对本地工具来说这是刻意的，也保证了升级不改行为。
-  开启后口令只在本机用常量时间比较（`subtle.ConstantTimeCompare`）比对，绝不会转发给上游。
-- **它不是一套完整的认证系统。** 只是一个共享口令白名单：没有账号体系、没有
-  过期、没有限流、没有锁定，比对的是你手工维护的一串明文。真要公网部署，请
-  在前面放一个真正做认证的反向代理，代理本身留在回环上。
-- 如果 key 泄露了，立刻去 OpenCode 吊销。**一旦进过 git 历史，即使后来删掉
-  也要当作已泄露处理。**
-
----
-
----
-
-## 已知限制
-
-- **协议格式只做同协议转发。** 代理支持四套端点：OpenAI Chat Completions、
-  OpenAI Responses、Anthropic Messages、Google Gemini 原生 v1beta。`UPSTREAM_BASE_URL` 和各个 `*_URL`
-  可以指向任何提供相应端点的上游，但请求体不改写、协议不互转；`x-opencode-session`
-  默认按 `auto` 决定发不发，
-  见[上游提供商与网络代理](#上游提供商与网络代理)。模型目录与费用口径仍按
-  OpenCode 的形态设计 —— 别的商家不一定在响应里带同样的 `usage` 明细。
-- **默认按流式设计。** 非流式也能用，但部分上游的非流式响应不带 `usage`；
-  对流式请求代理会自动注入 `stream_options.include_usage`，保证拿得到 token 数。
-- **不改写工具调用。** 消息逐字节转发。模型不支持的能力，代理不会伪造。
-- **一个实例就是一个进程。** 没有集群模式，也没有"多进程共享一份指标库"的设计
-  —— 想同时跑多份，用多个目录（见[多实例](#多实例一个目录一个实例)），每份各有
-  自己的库与端口。几十个并发流没问题，不是为几百个客户端设计的。
-- **指标库是单写者。** SQLite 只允许一个写者，所以写入被串行化；实测约 2.6k 次
-  "插入+收尾"/秒，而真实负载是每天几千行，余量充足。
-- **费用是估算。** 来自上游 `usage` 字段。以 OpenCode 账单页为准。
+- **Upstream keys never leave the server side.** They are read from the
+  environment (`.env`) and sent only to the upstream. Clients cannot supply one,
+  and nothing the client sends is ever forwarded as an upstream key.
+- **Keys are never stored.** Only `sha256(key)[:8]` reaches the database, for
+  per-caller grouping and for the key state table. Even a leaked `metrics.db`
+  exposes no credentials — the dashboard only ever sees a masked form
+  (`oc_sk_…a1b2`).
+- **`.env` is git-ignored.** So are `*.db` and `*.log`. Do not commit them.
+- **Binds to `127.0.0.1` by default.** Nothing on your network can reach it. If
+  you change `--host` to `0.0.0.0`, you are exposing an endpoint that spends
+  money — set `--access-key` (or `PROXY_ACCESS_KEYS`) first. The proxy warns at
+  startup when a key pool is configured, the bind address is not loopback, and
+  the gate is off.
+- **Access gating is off by default.** Intentional for a localhost tool, and it
+  means upgrading does not change behaviour. When the gate is on, the password
+  is compared locally with `hmac.compare_digest` and is never forwarded upstream.
+- **The gate is not a full auth system.** It is a shared-secret whitelist, not
+  per-user accounts: no expiry, no rate limiting, no lockout, and plaintext
+  comparison against a list you maintain by hand. For a public deployment, put a
+  real authenticating reverse proxy in front and keep this on loopback.
+- If a key ever leaks, revoke it at OpenCode. Treat any key in git history as
+  compromised even after deletion.
 
 ---
 
 ---
 
-## 上游提供商与网络代理
+## Limitations
 
-### 通用名与老名的对应
+- **Same-protocol forwarding only.** The proxy handles three endpoint protocols:
+  OpenAI Chat Completions, OpenAI Responses and Anthropic Messages.
+  `UPSTREAM_BASE_URL` and each `*_URL` can point at any upstream providing the
+  matching endpoint, but bodies are not rewritten and protocols are not converted.
+  `x-opencode-session` is decided by `auto`, see
+  [Upstream providers and network proxy](#upstream-providers-and-network-proxy).
+  The model catalog and cost accounting still follow OpenCode's shape — other
+  vendors may not return the same `usage` breakdown.
+- **Streaming is assumed.** Non-streaming works, but `usage` may be absent from
+  some upstream responses; the proxy injects `stream_options.include_usage` for
+  streaming requests so token counts are always available.
+- **No tool-call rewriting.** Messages are forwarded byte-for-byte. If a model
+  doesn't support a feature, the proxy won't fake it.
+- **Single process.** No clustering. It handles dozens of concurrent streams
+  comfortably; it is not built for hundreds of clients.
+- **Cost figures are estimates.** They come from upstream `usage` fields. Use
+  your OpenCode billing page as the source of truth.
 
-`UPSTREAM_*` 是推荐写法，`OPENCODE_*` 是为老配置保留的等价名。两组都填时
-**通用名优先**，只填老名时行为与升级前完全一致。
+---
 
-| 用途 | 通用名 | 老名 |
+---
+
+## Upstream providers and network proxy
+
+### Generic and legacy names
+
+`UPSTREAM_*` is the recommended spelling; `OPENCODE_*` names remain as aliases
+for existing setups. When both are set, **the generic name wins**. Set only the
+old names and behaviour is exactly as before the upgrade.
+
+| Purpose | Generic name | Legacy name |
 |---|---|---|
-| 主地址 (base) | `UPSTREAM_BASE_URL` | — |
-| chat 完整 URL | `UPSTREAM_CHAT_URL` | `UPSTREAM_URL`（旧别名）、`OPENCODE_UPSTREAM` |
-| 模型目录 | `UPSTREAM_MODELS_URL` | `OPENCODE_UPSTREAM_MODELS` |
-| Responses 端点 | `UPSTREAM_RESPONSES_URL` | `OPENCODE_UPSTREAM_RESPONSES` |
-| Messages 端点 | `UPSTREAM_MESSAGES_URL` | `OPENCODE_UPSTREAM_MESSAGES` |
-| Google v1beta 根地址 | `UPSTREAM_GOOGLE_URL` | `OPENCODE_UPSTREAM_GOOGLE` |
-| 单个 key | `UPSTREAM_API_KEY` | `OPENCODE_API_KEY` |
-| 多 key | `UPSTREAM_API_KEYS` | `OPENCODE_API_KEYS` |
-| 轮换模式 | `UPSTREAM_KEY_MODE` | `OPENCODE_KEY_MODE` |
+| Main base URL | `UPSTREAM_BASE_URL` | — |
+| Chat full URL | `UPSTREAM_CHAT_URL` | `UPSTREAM_URL` (previous name), `OPENCODE_UPSTREAM` |
+| Model catalog | `UPSTREAM_MODELS_URL` | `OPENCODE_UPSTREAM_MODELS` |
+| Responses endpoint | `UPSTREAM_RESPONSES_URL` | `OPENCODE_UPSTREAM_RESPONSES` |
+| Messages endpoint | `UPSTREAM_MESSAGES_URL` | `OPENCODE_UPSTREAM_MESSAGES` |
+| Google v1beta root | `UPSTREAM_GOOGLE_URL` | `OPENCODE_UPSTREAM_GOOGLE` |
+| Single key | `UPSTREAM_API_KEY` | `OPENCODE_API_KEY` |
+| Multiple keys | `UPSTREAM_API_KEYS` | `OPENCODE_API_KEYS` |
+| Rotation mode | `UPSTREAM_KEY_MODE` | `OPENCODE_KEY_MODE` |
 
-只需给一个 `UPSTREAM_BASE_URL`，五个端点在程序里按 provider 模板拼出来。
-也可以给某个协议写完整 URL，显式值优先；两种写法可混用，只覆盖写了的那个。
-版本段（如 `/v1`）要写进 base：
+One `UPSTREAM_BASE_URL` is enough: the program composes all five endpoints from
+a provider-specific template. A full URL for one protocol wins over composition;
+the two styles can be mixed and only the written protocol is overridden. Include
+the version segment (such as `/v1`) in the base:
 
-| 端点 | `provider=generic` | `provider=opencode` |
+| Endpoint | `provider=generic` | `provider=opencode` |
 |---|---|---|
 | chat | `<base>/chat/completions` | `<base>/openai/v1/chat/completions` |
 | responses | `<base>/responses` | `<base>/openai/v1/responses` |
 | messages | `<base>/messages` | `<base>/anthropic/v1/messages` |
-| google | `<base>`（base 写到 `/v1beta`；`/v1` 会换成 `/v1beta`） | `<base>/google/v1beta` |
+| google | `<base>` (write base up to `/v1beta`; `/v1` becomes `/v1beta`) | `<base>/google/v1beta` |
 | models | `<base>/models` | `<base>/v1/models` |
 
-默认 base 是 `https://opencode.ai/inference/go`，拼出的四个地址与升级前逐字
-一致。`auto` 按 host（`opencode.ai`）或路径（`/inference/go`，尾斜杠可有可无）
-选 OpenCode 模板；host 是 `commandcode.ai`（含子域）选 `commandcode`（拼接模板
-与 generic 相同，base 写到 `/provider/v1`，如
-`https://api.commandcode.ai/provider/v1`；不按路径推断 —— `/provider/v1` 并非
-Command Code 独有，自定义中转请显式设 `UPSTREAM_PROVIDER=commandcode`）。
-命令行 `--upstream-provider` 会同时改会话头策略和拼接模板。
-某个端点在别的主机上时，用 `UPSTREAM_CHAT_URL` / `UPSTREAM_RESPONSES_URL` /
-`UPSTREAM_MESSAGES_URL` / `UPSTREAM_GOOGLE_URL` / `UPSTREAM_MODELS_URL` 覆盖
-（Google 写 v1beta 根地址，如 `.../google/v1beta`；没有对应端点就别配那个协议的客户端）。只写 `UPSTREAM_CHAT_URL` 而不给 base
-也可以，其余端点按老规则从它推导。优先级：**显式 `*_URL` > base 拼接**；
-同一协议的通用名 > 老名。
+The default base is `https://opencode.ai/inference/go`, which composes exactly
+the previous URLs. `auto` picks the OpenCode template for host `opencode.ai` or
+a path containing `/inference/go` (trailing slash optional); host `commandcode.ai`
+(or a subdomain) selects `commandcode` (same templates as `generic`; write the
+base up to `/provider/v1`, e.g. `https://api.commandcode.ai/provider/v1`). Detection
+is host-only — `/provider/v1` is not unique to Command Code; custom relays must
+set `UPSTREAM_PROVIDER=commandcode`. `--upstream-provider` overrides both the
+template and the session-header policy. Use `UPSTREAM_CHAT_URL`,
+`UPSTREAM_RESPONSES_URL`, `UPSTREAM_MESSAGES_URL`, `UPSTREAM_GOOGLE_URL` (the
+v1beta root such as `.../google/v1beta`) or `UPSTREAM_MODELS_URL` when an endpoint
+lives on a different host (and don't point that protocol's clients at it if none
+exists). `UPSTREAM_CHAT_URL` also works without a base, in which case the
+siblings follow the legacy derivation. Priority: **explicit `*_URL` > base
+composition**; for one protocol, a generic name beats a legacy one.
 
-兼容别名 `UPSTREAM_URL` 与 `OPENCODE_UPSTREAM` 的语义是**完整 chat 地址**，
-仍按老规则逐字推导，路径不会被重新拼接。若把完整 chat 地址填进
-`UPSTREAM_BASE_URL`，程序会剥掉端点路径并在启动横幅提示。
+The aliases `UPSTREAM_URL` and `OPENCODE_UPSTREAM` still mean a **full chat URL**
+and keep their old derivation rules — their paths are never rewritten. Feeding a
+full chat URL into `UPSTREAM_BASE_URL` strips the endpoint part and prints a
+notice in the startup banner.
 
-### 会话头什么时候发
+### When the session header is sent
 
-会话头名与开关都由 provider 决定，取值都是本地推导的稳定会话 id（同一对话跨轮
-不变，重试换 key 也不变）：
+The header name and its on/off switch both follow the provider. The value is
+always the same locally derived, per-conversation stable sid (unchanged across
+turns and across key-retry attempts):
 
-| provider | 会话头 | 说明 |
+| provider | Session header | Notes |
 |---|---|---|
-| `opencode` | `x-opencode-session` | 同时决定上游是否服务请求、以及缓存前缀的命名空间；必须带 |
-| `commandcode` | `CommandCode-Session-Id` | Command Code Provider API（`/v1/chat/completions`、`/v1/responses`、`/v1/messages`）；自 2026-12-23 23:59 UTC 起 GOAT / Pro / Max 缺它直接 `400 session_id_required`（不扣费） |
-| `generic` | 不发 | 多数服务商忽略，少数严格校验请求头会直接 400 |
+| `opencode` | `x-opencode-session` | decides both whether OpenCode serves the request and how the cache prefix is named; required |
+| `commandcode` | `CommandCode-Session-Id` | Command Code Provider API (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`); starting 2026-12-23 23:59 UTC, GOAT / Pro / Max requests without it fail with `400 session_id_required` (not charged) |
+| `generic` | none | most services ignore it, stricter ones reject unknown headers with a 400 |
 
-`UPSTREAM_PROVIDER`（默认 `auto`）与 `UPSTREAM_SEND_SESSION_HEADER`（默认
-`auto`）共同决定：
+`UPSTREAM_PROVIDER` (default `auto`) and `UPSTREAM_SEND_SESSION_HEADER`
+(default `auto`) combine like this:
 
-| 配置 | 结果 |
+| Configuration | Result |
 |---|---|
-| `auto` + host 是 `opencode.ai` 或路径含 `/inference/go` | `provider=opencode`，发 `x-opencode-session` |
-| `auto` + host 是 `commandcode.ai`（含子域） | `provider=commandcode`，发 `CommandCode-Session-Id` |
-| `auto` + 只设了老变量 `OPENCODE_UPSTREAM` | `provider=opencode`，发（升级兼容） |
-| `auto` + 其它地址 | `provider=generic`，不发 |
-| `UPSTREAM_PROVIDER=opencode/commandcode/generic` | 按指定值，覆盖自动推断 |
-| `UPSTREAM_SEND_SESSION_HEADER=1/0` | 最终决定发不发，优先级最高（环境变量层面） |
+| `auto` and host is `opencode.ai` or path has `/inference/go` | `provider=opencode`, sends `x-opencode-session` |
+| `auto` and host is `commandcode.ai` (or a subdomain) | `provider=commandcode`, sends `CommandCode-Session-Id` |
+| `auto` and only the legacy `OPENCODE_UPSTREAM` is set | `provider=opencode`, header sent (upgrade compatibility) |
+| `auto` with any other address | `provider=generic`, header skipped |
+| `UPSTREAM_PROVIDER=opencode/commandcode/generic` | overrides detection |
+| `UPSTREAM_SEND_SESSION_HEADER=1/0` | final say at the environment level |
 
-命令行 `--session-header` / `--no-session-header` 又高于环境变量，作用于当前
-provider 的会话头（generic 显式强制时仍发 `x-opencode-session`，保持老行为）。
-注意开了 `generic` 以后 chat / responses 的上游缓存不再按会话命名 —— 命中率会掉，
-除非那个上游本身按内容缓存（messages 协议本来就按 `cache_control` 断点走）。
+CLI `--session-header` / `--no-session-header` beat the environment and apply to
+the active provider's session header (for `generic`, forcing it still sends
+`x-opencode-session` for backwards compatibility). Note that with `generic`,
+upstream caching is no longer keyed by session — hit rates drop unless that
+upstream caches by content (the Messages protocol already does, via
+`cache_control` breakpoints).
 
-### 代理怎么走
+### How the proxy is applied
 
-`UPSTREAM_PROXY` 只作用于发给上游的 HTTP 请求：chat、responses、messages、
-count_tokens 和模型目录同步。本机监听、`/health`、端口占用探测都不走代理。
+`UPSTREAM_PROXY` affects only HTTP requests sent upstream: chat, responses,
+messages, count_tokens and model-catalog sync. The local listener, `/health`
+and the port-occupancy probe never go through it.
 
 ```
 UPSTREAM_PROXY=http://127.0.0.1:7890          # HTTP CONNECT
-UPSTREAM_PROXY=https://proxy.example:443      # HTTPS 代理（先与代理做 TLS 握手）
-UPSTREAM_PROXY=socks5://127.0.0.1:7890        # SOCKS5，域名交给代理解析
-UPSTREAM_PROXY=http://user:pass@host:port     # 带认证
-UPSTREAM_PROXY_ENABLED=0                      # 临时关掉，地址保留
+UPSTREAM_PROXY=https://proxy.example:443      # HTTPS proxy (TLS to the proxy first)
+UPSTREAM_PROXY=socks5://127.0.0.1:7890        # SOCKS5, remote DNS
+UPSTREAM_PROXY=http://user:pass@host:port     # with credentials
+UPSTREAM_PROXY_ENABLED=0                      # temporarily off, URL kept
 ```
 
-裸写的 `127.0.0.1:7890` / `localhost:7890` 会按 `http://` 自动补全；仍然解析
-不出主机、协议不在 `http/https/socks5/socks5h` 里、或端口不是 1~65535 时
-启动时会给出明确告警并按未配置处理（不再静默当成"未配置"或回落默认端口）。
+A bare `127.0.0.1:7890` / `localhost:7890` gets `http://` prepended
+automatically; values that still cannot be parsed, schemes outside
+`http/https/socks5/socks5h`, or ports outside 1~65535 now produce a startup
+warning and are treated as "not configured" instead of silently falling back.
 
-- HTTP 代理先 `CONNECT`，之后的 `Host` 与 TLS SNI 仍是真正的目标主机，虚拟
-  主机的路由不会因此错乱；HTTPS 代理会先与代理本身做 TLS 握手。
-- SOCKS5 是内置的最小 RFC 1928 实现（no-auth / user-pass，ATYP 1/3/4），
-  没有引入 PySocks —— 项目仍然是零依赖。`socks5://` 与 `socks5h://` 都按
-  remote DNS 处理。
-- 连接池照常复用；代理隧道在连接归还后继续有效。
-- 系统里的 `HTTP_PROXY` / `HTTPS_PROXY` **不会**被沿用。这是刻意的：CI 与沙箱
-  常自带一个内置代理，自动继承会把上游流量悄悄打到那里去。
-- 命令行 `--upstream-proxy` 覆盖环境变量，`--no-upstream-proxy` 强制直连。
+- HTTP proxies use `CONNECT` first, with `Host` and TLS SNI still pointing at
+  the real target, so virtual-host routing stays correct; HTTPS proxies perform
+  a TLS handshake with the proxy itself before sending `CONNECT`.
+- SOCKS5 uses a minimal built-in RFC 1928 implementation (no-auth / user-pass,
+  ATYP 1/3/4). No PySocks — the project stays dependency-free. Both `socks5://`
+  and `socks5h://` resolve domains remotely.
+- Connection pooling still works; a tunnel survives connection reuse.
+- System `HTTP_PROXY` / `HTTPS_PROXY` are deliberately **not** inherited — CI
+  runners and sandboxes often set their own, and silently routing upstream
+  traffic there is worse than failing loudly.
+- `--upstream-proxy` overrides the environment; `--no-upstream-proxy` forces a
+  direct connection.
 
-启动横幅会打印最终生效的提供商、代理与稳定性参数：
+The startup banner prints the effective provider, proxy and stability settings:
 
 ```
 [proxy] 提供商   generic  会话头=不发
@@ -1033,417 +1106,474 @@ UPSTREAM_PROXY_ENABLED=0                      # 临时关掉，地址保留
 [proxy] 熔断     5 次连续失败 -> 快速失败 15s
 ```
 
-### 超时按阶段拆开
+### Timeouts are split by phase
 
-早期是一个 600 秒的总超时，弱网下意味着"卡住就等十分钟"。现在分三段，
-每一段都能单独配：
+There used to be one 600-second socket timeout, which on a weak link means
+"stuck means wait ten minutes". It is now three stages, each configurable:
 
-| 阶段 | 变量 | 默认 | 从哪到哪 |
+| Phase | Variable | Default | From → to |
 |---|---|---|---|
-| connect | `UPSTREAM_TIMEOUT_CONNECT` | 15s | 建连：DNS + TCP + 代理握手 + TLS |
-| ttft | `UPSTREAM_TIMEOUT_TTFT` | 65s | 请求体发出 → 收到响应头（也包含上传耗时） |
-| idle | `UPSTREAM_TIMEOUT_IDLE` | 35s | 流式读取时两个 chunk 之间的间隔 |
+| connect | `UPSTREAM_TIMEOUT_CONNECT` | 15s | connect: DNS + TCP + proxy handshake + TLS |
+| ttft | `UPSTREAM_TIMEOUT_TTFT` | 65s | body sent → response headers (includes upload time) |
+| idle | `UPSTREAM_TIMEOUT_IDLE` | 35s | gap between two streamed chunks |
 
-- `idle` 依赖 socket 的"每次 recv 独立计时"语义，所以是"多久没有新字节"
-  而不是"整个流的总时长" —— 上游一直吐字就不会触发。
-- 超时统一回 `504`，错误体里带 `upstream <阶段> timeout`，指标里也按
-  `connect / ttft / idle / body` 分开计数。
-- 非流式读 body 的超时单独记为 `body`，且**连接不会归还池** —— 读到一半
-  断掉的连接状态不确定，复用它会污染下一个请求。
-- 模型目录请求（`GET /v1/models` 与启动同步）也吃这两段超时：建连用
-  `connect`，连上后用 `ttft`。原来是一个写死的 30 秒，DNS 卡住时要干等
-  满才回退到缓存。
+- `idle` relies on the socket's per-`recv` timeout: it means "no new bytes for
+  this long", not "the whole stream took too long" — an upstream that keeps
+  emitting will never trip it.
+- A timeout returns `504` with `upstream <phase> timeout` in the body, and the
+  metrics count `connect / ttft / idle / body` separately.
+- A non-streaming body timeout is counted as `body`, and the connection is
+  **not returned to the pool** — a half-read connection cannot be safely reused.
+- Model catalog requests (`GET /v1/models` and the startup sync) use these two
+  stages too: `connect` for establishing, `ttft` for waiting on the response.
+  This used to be a hard-coded 30 seconds, so a DNS stall blocked the request
+  for the full 30s before falling back to the cache.
 
-### 连接保活与连接池
+### Connection keepalive and the pool
 
-- 建连后打开 `SO_KEEPALIVE`：Linux 用 `TCP_KEEPIDLE` / `TCP_KEEPINTVL` /
-  `TCP_KEEPCNT`，macOS 用 `TCP_KEEPALIVE`，Windows 用
-  `SIO_KEEPALIVE_VALS`（默认 60s 空闲、10s 间隔、3 次探测）。
-  `UPSTREAM_TCP_KEEPALIVE=0` 关闭。
-- 池内空闲连接超过 `UPSTREAM_POOL_IDLE_SECONDS`（默认 90）就丢弃重建；
-  同时保留的空闲连接上限是 `UPSTREAM_POOL_MAX_IDLE`（默认 64）。
-- 保活只解决"连接被中间设备静默丢掉"这一种失败；对端正常关闭的连接仍
-  靠"发送失败后重试一次新连接"兜底。
-- 连接是复用的，但**握手不是免费的**。`net/http.Transport` 默认不带客户端
-  会话缓存 —— 不配的话，每条新建连接都要走完整握手（TLS 1.3 两个往返）。
-  这里配了 `tls.NewLRUClientSessionCache`：1.3 走 PSK、1.2 走 session
-  ticket，池空之后的第一条连接也只要 1 个往返。同一网关实测完整握手
-  0.5–5.9s、TTFB 只有 0.6s —— 弱网里最该省的就是握手这一段。
+- Connections enable `SO_KEEPALIVE`: Linux uses `TCP_KEEPIDLE` / `TCP_KEEPINTVL`
+  / `TCP_KEEPCNT`, macOS uses `TCP_KEEPALIVE`, Windows uses
+  `SIO_KEEPALIVE_VALS` (60s idle, 10s interval, 3 probes by default). Disable
+  with `UPSTREAM_TCP_KEEPALIVE=0`.
+- Idle pool connections are dropped after `UPSTREAM_POOL_IDLE_SECONDS`
+  (default 90); at most `UPSTREAM_POOL_MAX_IDLE` (default 64) are kept.
+- Keepalive only covers "a middlebox silently dropped the connection". A peer
+  that closed cleanly is still handled by the one-shot retry on a fresh
+  connection after a send failure.
+- Connections are reused, but **handshakes are not free**. `net/http.Transport`
+  ships with no client session cache, so every new connection performs a full
+  handshake (two round trips on TLS 1.3). This sets
+  `tls.NewLRUClientSessionCache`: 1.3 resumes via PSK, 1.2 via session tickets,
+  so even the first connection after the pool empties costs one round trip.
+  Measured on the same gateway: full handshake 0.5–5.9 s against a 0.6 s TTFB —
+  on a bad link the handshake is the part worth saving.
 
-### 建连阶段重试
+### Connect-stage retry (request not yet sent)
 
-还没拿到可用连接就失败的请求（`conn=none`：连不上本地代理、代理 CONNECT
-握手失败、到目标的 TLS 握手被断开），请求字节一个都没发出去 —— 这时自动换
-一条新连接重试，上游根本没收到过任何东西，不会重复生成、不会重复计费。
+When a request fails before a usable connection is obtained (`conn=none`:
+cannot reach the local proxy, the proxy CONNECT handshake failed, or the TLS
+handshake to the target was dropped), not a single request byte has left this
+host. The client then retries on a fresh connection — the upstream never saw
+the request, so nothing can be generated or billed twice.
 
-- 默认重试 2 次（最多 3 次建连）：`UPSTREAM_CONN_RETRIES`（`0` 关闭）或
-  `--conn-retries`。
-- **只有** `conn=none` 且不是超时、不是下游取消的失败才重试；拿到连接之后
-  的失败（`conn=new` / `conn=reuse` 等响应头时 EOF、`ttft` 超时等）一律不
-  重试 —— 那时请求可能已被上游处理，重试有重复生成/重复计费的风险。
-- 超时不重试：已经等完一整个超时预算，再等只会把下游拖得更久。
-- 重试成功后对调用方就是一次普通成功，不记熔断失败；`[UP ]` 行尾会多一个
-  `tries=N`，池指标 `retries` 加一。重试用尽仍失败时 `[ERR ]` 行带
-  `tries=N` 与累计耗时。
-- 下游给这个请求设的 deadline 到期（`ctx` 到期，不是上游超时）与下游取消同
-  类：不重试、不计超时、不计失败，`stage=canceled`。
-- **指标口径**（容易看混的地方）：
-  - `requests` 按**尝试**计（含每次重试），`retries` 是重试次数，所以逻辑请求
-    数 = `requests - retries`。
-  - `failures` 按**请求**计：只有重试全部用尽、最终失败的请求才记 1 次；
-    重试成功的不算失败（只体现在 `retries`）。下游取消 / deadline 到期不算。
-  - `failure_rate = failures / (requests - retries)`，即「最终失败请求 / 逻辑
-    请求数」，与面板上的失败率一致。
-  - 熔断器按**请求**记失败：一次请求重试用尽只记 1 次熔断失败，而池指标
-    `failures` 也是 1 次；但 `requests` 会多出重试次数。排查时不要拿
-    `breaker.fails` 和 `requests` 直接对比。
+- Default: 2 retries (up to 3 connection attempts). Configure with
+  `UPSTREAM_CONN_RETRIES` (`0` disables) or `--conn-retries`.
+- **Only** `conn=none` failures that are neither timeouts nor downstream
+  cancellations are retried. Anything failing after a connection was obtained
+  (`conn=new` / `conn=reuse` EOF while waiting for headers, `ttft` timeouts,
+  ...) is never retried — the request may already have been processed upstream.
+- Timeouts are not retried: a whole timeout budget has already elapsed, and
+  another round would only keep the client waiting longer.
+- A successful retry looks like a normal success to the caller and does not
+  count against the breaker; the `[UP ]` line gains a trailing `tries=N`, and
+  the pool metric `retries` is incremented. If retries are exhausted the
+  `[ERR ]` line carries `tries=N` and the cumulative elapsed time.
+- A downstream-imposed deadline expiring on the request context (not an
+  upstream timeout) is treated like a downstream cancellation: no retry, no
+  timeout counter, no failure, `stage=canceled`.
+- **Metric definitions** (easy to mix up):
+  - `requests` counts **attempts** (every retry included), `retries` is the
+    number of retries, so logical requests = `requests - retries`.
+  - `failures` is counted per **request**: only a request that fails after all
+    retries are exhausted adds 1; a retry that succeeds is not a failure (it
+    shows up only in `retries`). Downstream cancellation / deadline expiry is
+    not counted.
+  - `failure_rate = failures / (requests - retries)` — final failed requests
+    over logical requests, matching the ratio on the dashboard.
+  - The breaker counts **per request**: a request that exhausts its retries
+    adds one breaker failure, same as the pool's `failures`, while `requests`
+    gains the retry attempts. Do not compare `breaker.fails` against
+    `requests` directly.
 
-### HTTP/2（默认关闭）
+### HTTP/2 (off by default)
 
-默认只走 HTTP/1.1：每条连接同一时刻只跑一个请求，靠连接池承接并发。
-`UPSTREAM_HTTP2=1` 或 `--http2` 打开后，网关与上游（或其 CDN 边缘）用
-ALPN 协商出 `h2`，同一上游的并发请求**共享一条 TLS 连接**（多路复用；
-并发流超过上游 `MAX_CONCURRENT_STREAMS` 上限时，Transport 会自动再开新连接）。
+By default the gateway only speaks HTTP/1.1: one request per connection at a
+time, with the connection pool carrying concurrency. Setting `UPSTREAM_HTTP2=1`
+or `--http2` negotiates `h2` with the upstream (or its CDN edge) via ALPN, so
+concurrent requests to the same upstream **share one TLS connection**
+(multiplexing; when in-flight streams exceed the upstream's
+`MAX_CONCURRENT_STREAMS` limit, Transport opens an extra connection by itself).
 
-- **中间隔着代理层照样生效。** Clash 7890 的 `HTTP CONNECT`（以及
-  SOCKS5 隧道）只搬 TCP 字节，不终止 TLS；TLS 握手、ALPN 与 h2 帧都是
-  网关 ↔ 上游端到端协商的，代理不解开也不参与。已由单元测试
-  （`TestHTTP2ThroughHTTPConnectProxy`）与真实链路探针共同验证。
-- **HTTP/3（QUIC）用不上。** 它走 UDP，穿不过 `CONNECT` 隧道；Go 标准库
-  也不支持 h3。上游响应里的 `alt-svc: h3` 不跟随。
-- **弱网代价：队头阻塞集中。** h2 默认把同一 host 的并发流放在一条 TCP
-  连接上，这条链路（含代理节点到上游）一旦丢包/抖动，共享它的所有流会
-  一起被拖住；HTTP/1.1 每条请求独立连接，慢请求互不影响。机场节点质量差
-  时，多路复用未必比连接池快 —— 这正是做成开关、默认关闭的原因。
-- **大请求自动走独立 HTTP/1.1。** 开启 h2 后，**请求体达到阈值**的请求改走
-  一条独立的 HTTP/1.1 连接池，不与其他流共享 h2 连接：既避开共享 TCP 的
-  队头阻塞，也避免几十 MB 的请求体吃紧连接级流控窗口、拖慢同连接上的并发
-  小请求；其余小请求继续走 h2 多路复用。含图片的请求也一样按请求体整体
-  字节数判断，不再按“是否含图”无条件分流（小图请求留在 h2）。阈值
-  `UPSTREAM_HTTP2_LARGE_MB`（默认 3.5MB，`--http2-large-mb`；`0` = 关闭体积
-  分流，所有请求都留在 h2）。h1 传输使用
-  独立的 TLS 会话缓存，避免恢复出按 h2 ALPN 协商过的会话导致协议错乱。
-  （测试：`internal/upstream/http2_test.go` 的
+- **Still works behind a proxy layer.** Clash 7890's `HTTP CONNECT` (and SOCKS5
+  tunnels) only relays TCP bytes and does not terminate TLS; the TLS handshake,
+  ALPN and HTTP/2 frames are negotiated end-to-end between the gateway and the
+  upstream. Covered by `TestHTTP2ThroughHTTPConnectProxy` and live probes.
+- **HTTP/3 (QUIC) is not usable.** It runs over UDP and cannot traverse a
+  `CONNECT` tunnel; Go's standard library does not support h3 either. An
+  upstream `alt-svc: h3` advertisement is ignored.
+- **Weak-network trade-off: head-of-line blocking concentrates.** h2 puts all
+  concurrent streams to one host on a single TCP connection; packet loss or
+  jitter anywhere along that path (including proxy node to upstream) stalls
+  every stream sharing it. HTTP/1.1 gives each request its own connection, so a
+  slow request does not hurt others. With a flaky proxy node multiplexing is
+  not necessarily faster than the pool — hence an opt-in switch that stays off
+  by default.
+- **Large requests bypass to a dedicated HTTP/1.1 pool.** With h2 on, requests
+  whose **body reaches the threshold** are routed to a separate HTTP/1.1
+  connection pool instead of sharing the h2 connection: this avoids both
+  shared-TCP head-of-line blocking and a huge upload exhausting the
+  connection-level flow-control window and stalling concurrent small requests.
+  Other small requests keep using h2 multiplexing. Image-bearing requests are
+  judged by the same total body size — they no longer bypass unconditionally
+  (small image requests stay on h2). Threshold:
+  `UPSTREAM_HTTP2_LARGE_MB` (default 3.5MB, `--http2-large-mb`; `0` disables
+  size-based bypass, everything stays on h2). The h1 transport uses its own TLS session
+  cache so it never resumes a session negotiated with h2 ALPN. Covered by
   `TestHTTP2HeavyRequestsUseDedicatedH1` /
-  `TestHTTP2LargeThresholdZeroDisablesSizeBypass`）
-- **连接被掐断后自动重建。** 代理切换节点、隧道空闲回收会打断当前 h2
-  连接；下一个请求由 Transport 重新建连（`TestHTTP2ReconnectsAfterConnectionLost`
-  覆盖）。注意已发出请求字节、又在等响应的那一个流不会重试（与 HTTP/1.1
-  一致，避免重复生成/计费）；h2 内部只对可重放请求做流级重试。
-- **超时与看门狗语义不变。** `ResponseHeaderTimeout`（TTFT）由 Transport
-  透传给内置 h2 实现，超时仍归 `ttft`、阶段 `response`；流内 idle 看门狗
-  作用在每个 h2 流上；下游取消仍记 `stage=canceled`、不计失败与超时
-  （`TestHTTP2ResponseHeaderTimeoutEnforced` / `TestHTTP2StreamIdleTimeoutEnforced` /
-  `TestHTTP2DownstreamCancelNotCounted`）。
-- **池指标口径。** `created` / `reused` 按"请求是否首个使用某条 h2 连接"
-  计：一个连接建立的瞬间只有 1 个请求记 `created`，之后跑在它上面的所有
-  流都记 `reused`，所以 `reuse_rate` 会明显升高，这是预期的。
-- **建连阶段重试仍生效。** 还没协商出可用 h2 连接就失败（代理 CONNECT
-  握手 / TLS 失败）依旧按 `UPSTREAM_CONN_RETRIES` 换新连接重试
-  （`TestHTTP2RetriesConnStageFailure`）。
-- **空闲探活与写超时（可选，默认关）。** 交互式会话两轮之间常隔几分钟，
-  池空闲回收（默认 90s）到点就会关掉连接，间隔后的第一条请求又要重走
-  代理 CONNECT + TLS 握手（弱网下 0.5~5.9s，比 TTFB 还长）。
-  - `UPSTREAM_HTTP2_PING_SECONDS=40`（`--http2-ping`）：h2 连接空闲 40s
-    没收到任何帧就发 PING 帧探活 —— 这是协议层帧，不是 HTTP 请求，不耗
-    上游额度；`UPSTREAM_HTTP2_PING_TIMEOUT_SECONDS`（默认 15，`--http2-ping-timeout`）
-    内收不到 ACK 就关掉该连接，下一请求自动重建。配合把
-    `UPSTREAM_POOL_IDLE_SECONDS` 调到 300~600 使用，跨思考间隔可保住同一条
-    隧道连接，也能在隧道被中间层静默掐断时较快发现（而不是等下一个请求
-    拿旧连接卡到 TTFT 超时）。0 = 关闭（默认）。
-  - `UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS=30`（`--http2-write-timeout`）：
-    写数据毫无进展超过 30s 就关闭连接，给隧道半死时的请求体上传兜底。
-    0 = 关闭（默认）。
-  - 两者都只对 HTTP/2 生效，且需要同时打开 `UPSTREAM_HTTP2=1`；启动横幅
-    会显示 `HTTP/2 开 (多路复用 · ≥3.5MB 走独立 h1 · ping 40s/15s · 写超时 30s)`。
-  - 注意上游/CDN 边缘（Cloudflare）可能先发 GOAWAY 回收空闲连接，实际能
-    保活多久需按部署环境实测；无论哪种情况，失效连接都会被探测或下一请求
-    自动重建，不影响正确性。
+  `TestHTTP2LargeThresholdZeroDisablesSizeBypass`.
+- **Reconnects after the connection is cut.** Node switches or idle tunnel
+  reclaim kill the current h2 connection; the next request dials a fresh one
+  (`TestHTTP2ReconnectsAfterConnectionLost`). Note that a stream whose request
+  bytes were already sent and that is waiting for a response is not retried
+  (same as HTTP/1.1, to avoid duplicate generation/billing); h2 only retries
+  replayable requests at the stream level.
+- **Timeout and watchdog semantics are unchanged.** `ResponseHeaderTimeout`
+  (TTFT) is forwarded by `Transport` to the bundled h2 implementation; timeouts
+  still classify as `ttft`, stage `response`. The idle watchdog applies per h2
+  stream; downstream cancellation still records `stage=canceled` and counts
+  neither failure nor timeout (`TestHTTP2ResponseHeaderTimeoutEnforced` /
+  `TestHTTP2StreamIdleTimeoutEnforced` / `TestHTTP2DownstreamCancelNotCounted`).
+- **Pool metric definitions.** `created` / `reused` are per request ("first
+  request to use a given h2 connection" vs "not"): only one request per new
+  connection is `created`; every later stream on it is `reused`, so one expects
+  `reuse_rate` to rise noticeably.
+- **Connect-stage retries still apply.** A failure before a usable h2
+  connection exists (proxy CONNECT handshake / TLS failure) is still retried on
+  a fresh connection per `UPSTREAM_CONN_RETRIES`
+  (`TestHTTP2RetriesConnStageFailure`).
+- **Idle keepalive ping and write timeout (optional, off by default).**
+  Interactive sessions often pause for minutes between turns; once the idle
+  pool reaper fires (default 90s) the connection is closed and the first request
+  after the pause has to redo the proxy CONNECT + TLS handshake (0.5-5.9s on a
+  weak link, longer than TTFB).
+  - `UPSTREAM_HTTP2_PING_SECONDS=40` (`--http2-ping`): when an h2 connection has
+    received no frame for 40s, the h2 implementation sends a PING frame — a
+    protocol frame, not an HTTP request, so it consumes no quota;
+    `UPSTREAM_HTTP2_PING_TIMEOUT_SECONDS` (default 15, `--http2-ping-timeout`)
+    closes the connection if no ACK arrives in time, and the next request dials
+    a fresh one. Pair it with a longer `UPSTREAM_POOL_IDLE_SECONDS` (e.g.
+    300-600) to keep one tunnel across thinking pauses and to notice a silently
+    dead tunnel early (instead of hitting TTFT timeout on the next request).
+    0 = off (default).
+  - `UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS=30` (`--http2-write-timeout`): closes
+    the connection when no bytes can be written for 30s, bounding half-dead
+    tunnels during request body upload. 0 = off (default).
+  - Both apply only to HTTP/2 and require `UPSTREAM_HTTP2=1`; the startup
+    banner shows `HTTP/2 开 (多路复用 · ≥3.5MB 走独立 h1 · ping 40s/15s · 写超时 30s)`.
+  - Note the upstream/CDN edge (Cloudflare) may GOAWAY idle connections first;
+    the actual useful lifetime is environment-specific. Either way, dead
+    connections are detected by the ping or rebuilt on the next request without
+    affecting correctness.
 
-> 建议的上线顺序：先在一台机器上打开开关对比（并发数、TTFB 分位、失败率、
-> 代理节点抖动时的表现），确认收益再考虑默认开启。
+> Suggested rollout: enable the switch on one machine first and compare
+> (concurrency, TTFB percentiles, failure rate, behaviour when the proxy node
+> flaps); only consider making it the default if it clearly wins.
 
-### HTTP/3（QUIC，默认关闭，仅直连）
+### HTTP/3 (QUIC, off by default, direct connections only)
 
-`UPSTREAM_HTTP3=1` 或 `--http3` 打开后，网关改用 HTTP/3（QUIC，UDP 443）
-访问上游，基于 [quic-go](https://github.com/quic-go/quic-go) 的
-`http3.Transport`。HTTP3 生效时忽略 HTTP2 的开关与参数；连接复用、TTFT
-超时、流式 idle 看门狗、下游取消口径全部沿用（`http3_test.go` 覆盖）。
+Setting `UPSTREAM_HTTP3=1` or `--http3` makes the gateway talk HTTP/3 (QUIC,
+UDP 443) to the upstream via [quic-go](https://github.com/quic-go/quic-go)'s
+`http3.Transport`. When HTTP/3 is in effect the HTTP/2 switch and tuning
+options are ignored; connection reuse, TTFT timeout, stream idle watchdog and
+downstream-cancel accounting carry over unchanged (`http3_test.go` covers
+them).
 
-- **只能直连，配了上游代理会被忽略。** QUIC 走 UDP，Clash / HTTP CONNECT /
-  SOCKS5 的隧道只搬 TCP。`UPSTREAM_HTTP3=1` 且启用了上游代理时，启动会打出
-  告警并忽略 HTTP/3，仍按 HTTP/2 或 HTTP/1.1 运行（不阻止启动）。需要
-  `--no-upstream-proxy` 或不配 `UPSTREAM_PROXY`，就像云主机直连部署那样。
-- **上游端点必须是 `https://`。** QUIC 只承载 HTTPS；端点（chat / responses /
-  messages / models）里只要有 `http://`，启动同样会告警并忽略 HTTP/3，
-  回落到 HTTP/2 或 HTTP/1.1，避免启动成功但每个请求才报 unsupported scheme。
-- **启用前先确认 UDP 443 通。** 若防火墙挡掉 QUIC，全部请求都会在建连阶段
-  `stage=quic` 失败；先探测或用临时实例验证再切换生产配置。
-- **收益。** 同一上游的并发流复用一条 QUIC 连接；QUIC 的丢包恢复是流级的，
-  没有 HTTP/2 over TCP 的单连接队头阻塞。QUIC 层每 10s 发一次 PING 保活
-  （协议层，不耗上游额度），跨思考间隔不用重握手。
-- **没有自动降级。** `UPSTREAM_HTTP3=1` 且无代理时所有上游请求都走 h3；
-  QUIC 不可用时不会自动回落到 h2/h1，把 `UPSTREAM_HTTP3` 设回 `0`（或删掉）
-  并重启即可回退。
-- **连接指标口径与 HTTP/2 相同。** 首条请求记 `created`，之后同一条 QUIC
-  连接上的流记 `reused`；`acq` 是从发起请求到拿到可用 QUIC 连接的时间。
-  冷启动时的并发突发也只记 1 个 `created`，其余等在同一次握手后拿到连接的
-  请求按 `reused` 记（以是否真正发起 QUIC 握手区分）。
-- **超时与重试。**
-  - 建连（QUIC 握手）超时取 `UPSTREAM_TIMEOUT_CONNECT`
-    （`quic.Config.HandshakeIdleTimeout`），失败归 `connect`、阶段 `quic`；
-    超时不重试（与 h1/h2 一致）。
-  - 等响应头超时取 `UPSTREAM_TIMEOUT_TTFT`，由包装层单独计时，且**从拿到
-    QUIC 连接（握手完成）后才开始**（与 h1/h2 的 `ResponseHeaderTimeout`
-    对齐，慢握手不挤占 TTFT 预算）：超时取消该流并归 `ttft`、阶段
-    `response`；拿到响应头后立即停表，不影响后续流式读取。
-  - 流式 idle 看门狗、下游取消不计失败等语义与 h1/h2 一致。
-- **h2 专属参数不生效。** `UPSTREAM_HTTP2_PING_*`、`UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS`
-  只配置在 h2 传输上；h3 使用 QUIC 自带的 keepalive 与流控。
-- **不做 0-RTT。** 为避免非幂等的对话请求被重放，不开启 QUIC 0-RTT；每次
-  重新握手都是完整的 1-RTT。
+- **Direct connections only; ignored when an upstream proxy is configured.**
+  QUIC runs over UDP while Clash / HTTP CONNECT / SOCKS5 tunnels only carry
+  TCP. If `UPSTREAM_HTTP3=1` and an upstream proxy is enabled, startup logs a
+  warning and ignores HTTP/3, staying on HTTP/2 or HTTP/1.1 (the service still
+  starts). Use `--no-upstream-proxy` or leave `UPSTREAM_PROXY` unset, as in the
+  cloud-host direct deployment.
+- **Upstream endpoints must be `https://`.** QUIC only carries HTTPS; if any
+  endpoint (chat / responses / messages / models) uses `http://`, startup logs
+  a warning and ignores HTTP/3, falling back to HTTP/2 or HTTP/1.1 instead of
+  failing every request later with an unsupported-scheme error.
+- **Confirm UDP 443 works before enabling.** If a firewall drops QUIC, every
+  request fails in the connect stage with `stage=quic`; probe first or validate
+  on a temporary instance before switching production.
+- **Why it helps.** Concurrent streams to the same upstream share one QUIC
+  connection; QUIC loss recovery is per stream, so there is no single-TCP
+  head-of-line blocking as with HTTP/2 over TCP. The QUIC layer sends a PING
+  every 10s to keep the connection alive (protocol level, no upstream quota),
+  so thinking pauses do not force a new handshake.
+- **No automatic fallback.** With `UPSTREAM_HTTP3=1` and no proxy, all upstream
+  requests use h3; if QUIC is unavailable there is no fallback to h2/h1 — set
+  `UPSTREAM_HTTP3` back to `0` (or remove it) and restart to roll back.
+- **Same pool metric definitions as HTTP/2.** The first request records
+  `created`, later streams on the same QUIC connection record `reused`; `acq`
+  is the time from starting the request until a usable QUIC connection exists.
+  A cold-start burst also records exactly one `created`: the other requests
+  that waited on the same handshake are counted as `reused` (decided by
+  whether the request actually started the QUIC dial).
+- **Timeouts and retries.**
+  - The connect (QUIC handshake) timeout uses `UPSTREAM_TIMEOUT_CONNECT`
+    (`quic.Config.HandshakeIdleTimeout`); failures classify as `connect`, stage
+    `quic`, and timeouts are not retried (same as h1/h2).
+  - The response-header timeout uses `UPSTREAM_TIMEOUT_TTFT` via a wrapper, and
+    its timer **starts only after the QUIC connection is obtained** (handshake
+    done), matching h1/h2 `ResponseHeaderTimeout` so a slow handshake does not
+    eat into the TTFT budget: on timeout the stream is cancelled and classified
+    as `ttft`, stage `response`; the timer stops as soon as headers arrive, so
+    streaming reads are not affected.
+  - Stream idle watchdog and downstream-cancel accounting behave exactly as in
+    h1/h2.
+- **HTTP/2-only options do not apply.** `UPSTREAM_HTTP2_PING_*` and
+  `UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS` configure only the h2 transport; h3
+  relies on QUIC's own keepalive and flow control.
+- **No 0-RTT.** To avoid replaying non-idempotent chat requests, QUIC 0-RTT is
+  left disabled; every fresh handshake is a full 1-RTT.
 
-### 上游熔断
+### Upstream circuit breaker
 
-按上游 `host:port` 各维护一个熔断器：各协议落在同一台网关时共用一个（Google 按 v1beta 根地址共用一个，不按模型拆）；模型
-目录端点也算在内 —— 与 chat 同 `host:port` 就复用它那个，指到别的机器才有
-自己的熔断器。
+One breaker per upstream `host:port`: the protocols share one when they
+land on the same gateway, and the model catalog endpoint joins in too — same
+`host:port` as chat means the same breaker, a different host gets its own.
 
 ```
-closed --连续 N 次失败--> open --冷却 M 秒--> half_open --探测成功--> closed
-                                              +--探测失败--> open
+closed --N consecutive failures--> open --cooldown M seconds--> half_open
+        ^                                                        |
+        +------------------ probe succeeds -----------------------+
+                              (probe fails -> open again)
 ```
 
-- 计入失败：建连/读取失败、超时、上游返回 `502 / 503 / 504`。
-- 不计入：`401 / 402 / 403 / 429` —— 那是 key 或请求的问题，交给 key 池
-  淘汰。一个号被限流不代表整台上游挂了，在这里记会误伤。
-- 也不计入**下游自己取消/断开**（客户端中断，记 `499`）：上游还没回话，没有
-  证据说明它挂了。若被取消的恰好是半开探测，只释放探测名额，不记成败。
-- open 期间请求**根本不发出去**，直接回 `503` + `Retry-After`，写入一条
-  状态 503 的记录，面板能看到。
-- 模型目录在 open 期间**直接回本地缓存**（`200` + 缓存目录，不写 503），
-  因为列表不花钱、缓存本来就在；缓存为空时返回空列表而不是错误。
-- `UPSTREAM_BREAKER_THRESHOLD=0` 关闭熔断。
+- Counted as failure: connect/read errors, timeouts, upstream `502 / 503 / 504`.
+- Not counted: `401 / 402 / 403 / 429` — those belong to keys, and the key pool
+  handles them. One rate-limited key does not mean the upstream is down.
+- Also not counted: **downstream cancellation / disconnect** (client abort,
+  recorded as `499`) — the upstream never answered, so there is no evidence it
+  is down. If the cancelled request was the half-open probe, only the probe slot
+  is released; neither success nor failure is recorded.
+- While open, requests are **not sent at all**: the proxy answers `503` with
+  `Retry-After` and records a 503 row, visible in the panel.
+- The model catalog answers **straight from the local cache** while open
+  (`200` with the cached list, no 503 row) — listing is free and the cache is
+  already there; an empty cache yields an empty list rather than an error.
+- `UPSTREAM_BREAKER_THRESHOLD=0` disables the breaker.
 
-### 池指标
+### Pool metrics
 
-`/api/summary` 的 `pool` 字段（面板顶部也有一个 chip）与 `/health` 暴露：
+`/api/summary`'s `pool` field (also a chip in the panel header) and `/health`:
 
-| 字段 | 含义 |
+| Field | Meaning |
 |---|---|
-| `requests` | 发出的上游请求次数（重试也算一次） |
-| `reused` / `created` | 复用连接数 / 新建连接数 |
-| `reuse_rate` | `reused / requests`，远低于 1 说明池没起到作用 |
-| `failures` / `failure_rate` | 最终失败的上游请求数（按请求计，重试成功不算）与比例 `failures/(requests-retries)` |
-| `retries` | 发生的重试次数（`requests` 含重试，逻辑请求数 = `requests - retries`） |
-| `timeouts` | `{connect, ttft, idle, body}` 四类计数 |
+| `requests` | upstream requests sent (retries included) |
+| `reused` / `created` | reused vs. new connections |
+| `reuse_rate` | `reused / requests`; far below 1 means pooling is not helping |
+| `failures` / `failure_rate` | upstream requests that ultimately failed (per request; a successful retry is not a failure) and their ratio `failures/(requests-retries)` |
+| `retries` | how many retries happened (`requests` includes retries; logical requests = `requests - retries`) |
+| `timeouts` | `{connect, ttft, idle, body}` counters |
 | `breaker` | `{state, fails, open_left, opened}` |
 
-弱网排查的顺序：先看 `reuse_rate`（是不是每次都在做 TLS 握手），再看
-`timeouts` 哪一类在涨（建连慢，还是上游不吐字），最后看 `breaker`。
+Diagnose a weak link in this order: `reuse_rate` (is every request doing a TLS
+handshake?), then which `timeouts` bucket grows (slow to connect vs. upstream
+silent), then `breaker`.
 
 ---
 
-## 命令行与环境变量
+## CLI and environment
 
 ```
-simple-llm-router [选项]
-simple-llm-router autostart install|status|uninstall [选项]
+simple-llm-router [options]
+simple-llm-router autostart install|status|uninstall [options]
 simple-llm-router analyze-cache [--hours N] [--csv out.csv]
 simple-llm-router mock [--addr 127.0.0.1:45999]
 simple-llm-router version
 
-  --dir PATH            实例目录 (.env / metrics.db / .instance.json)
-                                                  (默认当前目录, 环境变量 PROXY_DIR)
-  --name NAME           实例名, 面板与横幅上显示   (默认目录名, 环境变量 PROXY_NAME)
-  --port N              监听端口                  (默认 45104, 环境变量 PORT)
-  --auto-port           端口被占用时自动向上找
-  --auto-port-span N    最多向上试几个端口          (默认 20)
-  --force               忽略"同目录已有实例"的检查
-  --host ADDR           绑定地址                  (默认 127.0.0.1, 环境变量
-                                                  HOST; 0.0.0.0 = 局域网可访问)
-  --db PATH             SQLite 路径               (默认 <dir>/metrics.db)
-  --log-file PATH       缓存诊断日志              (默认只输出到控制台)
+  --dir PATH            instance directory (.env / metrics.db / .instance.json)
+                                                  (default: cwd, env PROXY_DIR)
+  --name NAME           instance name shown in the banner and dashboard
+                                                  (default: directory name, env PROXY_NAME)
+  --port N              listen port               (default 45104, env PORT)
+  --auto-port           walk upward when the port is busy
+  --auto-port-span N    how many ports to try     (default 20)
+  --force               skip the "another instance owns this dir" check
+  --host ADDR           bind address              (default 127.0.0.1, env HOST;
+                                                  0.0.0.0 = reachable on the LAN)
+  --db PATH             SQLite path               (default <dir>/metrics.db)
+  --log-file PATH       cache diagnostics log     (default: console only)
   --session-mode MODE   conv | prefix | first-user | off
-                                                  (默认 conv, 环境变量
-                                                   PROXY_SESSION_MODE)
-                        缓存命名空间怎么定: conv=按客户端的
-                        X-Conversation-ID (纯函数, 重启和内容改写都不换键,
-                        没带这个头时自动退回 prefix); prefix=按消息指纹
-                        最长前缀 (老行为); first-user=按前三条消息;
-                        off=每次新键
-  --max-sessions N      指纹环大小                (默认 1024)
-  --no-strip            指纹中不归一化易变文本
-  --no-sync             启动时不拉模型目录
-  --api-keys KEY        服务端上游 key, 可重复; 支持 "[LABEL=]KEY[|WEIGHT]"
-                        (WEIGHT 为 balance 权重, |0=停用; 覆盖 UPSTREAM_API_KEYS)
-  --key-mode MODE       serial | balance        (默认 serial,
-                        balance=按会话粘性 + 权重分摊; 环境变量 UPSTREAM_KEY_MODE)
-  --upstream-provider   auto | opencode | commandcode | generic (默认 auto)
-                        auto 按上游地址推断; 同时决定 base 的拼接模板与会话头名
+                                                  (default conv, env PROXY_SESSION_MODE)
+                        how the cache namespace is keyed: conv = the client's
+                        X-Conversation-ID (pure function: restarts and content
+                        rewrites keep the key, falls back to prefix without the
+                        header); prefix = longest message-fingerprint prefix
+                        (legacy); first-user = first three messages; off = new
+                        key every request
+  --max-sessions N      fingerprint ring size     (default 1024)
+  --no-strip            do not normalize volatile text in fingerprints
+  --no-sync             skip the model catalogue at startup
+  --api-keys KEY        server-side upstream key, repeatable; "[LABEL=]KEY[|WEIGHT]"
+                        (WEIGHT is the balance weight, |0 disables; overrides UPSTREAM_API_KEYS)
+  --key-mode MODE       serial | balance          (default serial, env UPSTREAM_KEY_MODE;
+                        balance = session stickiness + weighted sharing)
+  --upstream-provider   auto | opencode | commandcode | generic (default auto)
+                        auto infers from the address; also picks the path
+                        template and the session header name
                         (opencode: x-opencode-session; commandcode: CommandCode-Session-Id)
-  --session-header      强制发当前 provider 的会话头
-  --no-session-header   强制不发会话头
-  --upstream-proxy URL  http://host:port 或 socks5://host:port
-                        (覆盖 UPSTREAM_PROXY, 只影响上游流量)
-  --no-upstream-proxy   禁用上游代理
-  --timeout-connect SEC 建连超时 (默认 15, 含 DNS/TCP/代理握手/TLS)
-  --timeout-ttft SEC    请求发出到收到响应头的超时 (默认 65)
-  --timeout-idle SEC    流式两个 chunk 之间的最大间隔 (默认 35)
-  --pool-idle SEC       空闲连接回收时间 (默认 90)
-  --no-keepalive        关闭上游连接的 TCP keepalive
-  --breaker-threshold N 连续失败多少次后熔断上游 (默认 5; 0 = 关闭)
-  --breaker-open SEC    熔断后快速失败持续秒数 (默认 15)
-  --conn-retries N      建连阶段失败（请求未发出）时的重试次数 (默认 2; 0 = 不重试)
-  --http2               上游连接启用 HTTP/2 多路复用 (默认关; 并发共享一条 TLS 连接)
-  --http2-ping SEC      HTTP/2 连接空闲多少秒后发 PING 探活 (默认 0 = 关闭)
-  --http2-ping-timeout SEC  HTTP/2 PING 等待 ACK 的超时 (默认 15; 超时关闭该连接)
-  --http2-write-timeout SEC HTTP/2 写数据无进展超时 (默认 0 = 关闭)
-  --http2-large-mb MB   请求体达到该值的请求走独立 HTTP/1.1 连接 (默认 3.5; 0 = 关闭体积分流)
-  --http3               上游改用 HTTP/3 (QUIC; 仅直连可用, 有上游代理时忽略; 生效时忽略 --http2)
-  --access-key KEY      启用下游访问鉴权, 客户端需带该口令 (可重复)
-  --admin-key KEY       面板 /api/* 管理口令, 建议与下游口令分开 (可重复)
-  --max-request-mb N    单个请求体上限 MB (默认 64)
-  --retention-days N    请求明细保留天数 (默认 90, 0 = 永不清理)
-  --public              强制关闭访问鉴权, 覆盖 PROXY_ACCESS_KEYS
-  --log-mode MODE       prod | debug            (默认 prod)
-  --log-max-mb N        单个日志文件上限, 单位 MB (默认 8, 0 为不限)
-  --log-backups N       轮转保留份数              (默认 3, 0 为直接清空)
-  --debug               等同 --log-mode debug
-  --version             打印版本
+  --session-header      always send the active provider's session header
+  --no-session-header   never send a session header
+  --upstream-proxy URL  http://host:port or socks5://host:port
+                        (overrides UPSTREAM_PROXY; upstream traffic only)
+  --no-upstream-proxy   disable the upstream proxy
+  --timeout-connect SEC connect timeout (default 15, incl. DNS/TCP/proxy/TLS)
+  --timeout-ttft SEC    request sent -> response headers (default 65)
+  --timeout-idle SEC    max gap between two streamed chunks (default 35)
+  --pool-idle SEC       idle connection reaping (default 90)
+  --no-keepalive        disable TCP keepalive on upstream connections
+  --breaker-threshold N consecutive failures before tripping (default 5; 0 = off)
+  --breaker-open SEC    fast-fail duration once tripped (default 15)
+  --conn-retries N      retries on connect-stage failures (request not sent) (default 2; 0 = off)
+  --http2               enable HTTP/2 multiplexing to the upstream (default off; concurrent requests share one TLS connection)
+  --http2-ping SEC      send a PING when an HTTP/2 connection is idle this many seconds (default 0 = off)
+  --http2-ping-timeout SEC  timeout waiting for the PING ACK (default 15; closes the connection)
+  --http2-write-timeout SEC timeout when no bytes can be written to an HTTP/2 connection (default 0 = off)
+  --http2-large-mb MB   bodies >= MB use a dedicated HTTP/1.1 connection (default 3.5; 0 = off)
+  --http3               use HTTP/3 (QUIC) to the upstream (direct connections only; ignored when a proxy is set; overrides --http2)
+  --access-key KEY      enable downstream access control (repeatable)
+  --admin-key KEY       dashboard /api/* admin key, keep it separate (repeatable)
+  --max-request-mb N    max request body size in MB (default 64)
+  --retention-days N    request-row retention in days (default 90; 0 = keep forever)
+  --public              force access control off, overriding PROXY_ACCESS_KEYS
+  --log-mode MODE       prod | debug             (default prod)
+  --log-max-mb N        per-file log size limit in MB (default 8, 0 = unlimited)
+  --log-backups N       rotation depth           (default 3, 0 = truncate)
+  --debug               same as --log-mode debug
+  --version             print the version
+
+Go's `flag` package accepts both `-port` and `--port`.
 ```
 
-Go 的 `flag` 包同时接受 `-port` 和 `--port`，两种写法都对。
-
-| 环境变量 | 含义 |
+| Variable | Meaning |
 |---|---|
-| `OPENCODE_API_KEY` | 单个上游 key |
-| `OPENCODE_API_KEYS` | 多 key 列表，`label=key` 可省 |
+| `OPENCODE_API_KEY` | single upstream key |
+| `OPENCODE_API_KEYS` | multi-key list, `label=key` optional |
 | `OPENCODE_KEY_MODE` | `serial` / `balance` |
-| `PROXY_ACCESS_KEYS` | 下游 `/v1/*` 访问口令，逗号或换行分隔 |
-| `PROXY_ADMIN_KEYS` | 面板 `/api/*` 管理口令（不设则沿用下游口令） |
-| `PROXY_MAX_REQUEST_MB` | 单个请求体上限 MB，默认 64，范围 1..1024 |
-| `PROXY_RETENTION_DAYS` | 请求明细保留天数，默认 90，`0` = 永不清理 |
-| `PORT`、`HOST` | 监听端口与绑定地址 |
-| `PROXY_DIR`、`PROXY_NAME` | 实例目录与实例名（等于 `--dir` / `--name`） |
-| `PROXY_AUTO_PORT`、`PROXY_AUTO_PORT_SPAN` | 等价于 `--auto-port` / `--auto-port-span` |
-| `PROXY_NO_DOTENV` | 设为非空则不读 `.env`（测试隔离用） |
-| `METRICS_DB` | SQLite 路径 |
-| `PROXY_LOG`、`PROXY_LOG_MODE` | 日志文件与 `prod` / `debug` |
-| `PROXY_SESSION_MODE` | 同 `--session-mode`，默认 `conv` |
-| `UPSTREAM_BASE_URL` | 通用上游 base 地址（推荐），端点由程序拼接 |
-| `UPSTREAM_CHAT_URL` | 显式 chat 完整地址，优先于 base 拼接 |
-| `UPSTREAM_MODELS_URL` | 单独覆盖模型目录地址 |
-| `UPSTREAM_RESPONSES_URL`、`UPSTREAM_MESSAGES_URL` | 通用 Responses / Messages 落点 |
-| `UPSTREAM_GOOGLE_URL` | Google v1beta 根地址（模型与方法拼在其后） |
-| `UPSTREAM_PROVIDER` | `auto` / `opencode` / `generic`，默认 `auto` |
-| `UPSTREAM_SEND_SESSION_HEADER` | `auto` / `1` / `0`，默认 `auto` |
-| `UPSTREAM_PROXY` | 上游代理 URL，`http://` 或 `socks5://` |
-| `UPSTREAM_PROXY_ENABLED` | `0` 可临时关掉代理，地址保留 |
-| `UPSTREAM_API_KEY`、`UPSTREAM_API_KEYS`、`UPSTREAM_KEY_MODE` | 通用 key 配置 |
-| `UPSTREAM_TIMEOUT_CONNECT` / `UPSTREAM_TIMEOUT_TTFT` / `UPSTREAM_TIMEOUT_IDLE` | 三段超时（秒），默认 15 / 65 / 35 |
-| `UPSTREAM_POOL_IDLE_SECONDS`、`UPSTREAM_POOL_MAX_IDLE` | 连接池空闲回收时间与空闲连接上限 |
-| `UPSTREAM_TCP_KEEPALIVE` | `0` 关闭 TCP keepalive，默认开 |
-| `UPSTREAM_BREAKER_THRESHOLD`、`UPSTREAM_BREAKER_OPEN_SECONDS` | 熔断阈值与冷却秒数，阈值 `0` = 关闭 |
-| `UPSTREAM_CONN_RETRIES` | 建连阶段失败（请求未发出）的重试次数，默认 2，`0` = 不重试 |
-| `UPSTREAM_HTTP2` | 上游连接启用 HTTP/2 多路复用，默认关（只走 HTTP/1.1）；`1` 开启，等价 `--http2` |
-| `UPSTREAM_HTTP2_PING_SECONDS` | HTTP/2 连接空闲多少秒后发 PING 探活，默认 0（关闭）；需 `UPSTREAM_HTTP2=1` |
-| `UPSTREAM_HTTP2_PING_TIMEOUT_SECONDS` | PING 等待 ACK 的超时秒数，默认 15；超时关闭该连接 |
-| `UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS` | HTTP/2 写数据无进展超时秒数，默认 0（关闭）；需 `UPSTREAM_HTTP2=1` |
-| `UPSTREAM_HTTP2_LARGE_MB` | 请求体（含图片请求按整体体积）达到该 MB 时改走独立 HTTP/1.1 连接，不与其他流共享 h2 连接；默认 3.5，`0` = 关闭体积分流；需 `UPSTREAM_HTTP2=1` |
-| `UPSTREAM_HTTP3` | 上游改用 HTTP/3（QUIC），默认关；仅直连可用且上游须为 `https://`，配了上游代理或端点含 `http://` 会被告警并忽略；生效时忽略 HTTP2 设置，等价 `--http3` |
-| `UPSTREAM_URL` | 上一版的完整 chat 地址别名，仍兼容；有 `UPSTREAM_BASE_URL` 时忽略 |
-| `OPENCODE_UPSTREAM`、`OPENCODE_UPSTREAM_MODELS` 等 `OPENCODE_*` | 老名，仍兼容；与通用名冲突时通用名优先 |
+| `PROXY_ACCESS_KEYS` | downstream `/v1/*` access passwords, comma or newline separated |
+| `PROXY_ADMIN_KEYS` | dashboard `/api/*` admin passwords (falls back to access keys if unset) |
+| `PROXY_MAX_REQUEST_MB` | max request body size in MB, default 64, range 1..1024 |
+| `PROXY_RETENTION_DAYS` | request-row retention in days, default 90, `0` = keep forever |
+| `PORT`, `HOST` | listen port and bind address |
+| `PROXY_DIR`, `PROXY_NAME` | instance directory and name (same as `--dir` / `--name`) |
+| `PROXY_AUTO_PORT`, `PROXY_AUTO_PORT_SPAN` | same as `--auto-port` / `--auto-port-span` |
+| `PROXY_NO_DOTENV` | when set, `.env` is not read (test isolation) |
+| `METRICS_DB` | SQLite path |
+| `PROXY_LOG`, `PROXY_LOG_MODE` | log file and `prod` / `debug` |
+| `PROXY_SESSION_MODE` | same as `--session-mode`, default `conv` |
+| `UPSTREAM_BASE_URL` | generic upstream base (recommended); endpoints are composed |
+| `UPSTREAM_CHAT_URL` | explicit chat URL, wins over base composition |
+| `UPSTREAM_MODELS_URL` | override the model catalog address |
+| `UPSTREAM_RESPONSES_URL`, `UPSTREAM_MESSAGES_URL` | generic Responses / Messages targets |
+| `UPSTREAM_PROVIDER` | `auto` / `opencode` / `generic`, default `auto` |
+| `UPSTREAM_SEND_SESSION_HEADER` | `auto` / `1` / `0`, default `auto` |
+| `UPSTREAM_PROXY` | upstream proxy URL, `http://` or `socks5://` |
+| `UPSTREAM_PROXY_ENABLED` | `0` disables the proxy without deleting its URL |
+| `UPSTREAM_API_KEY`, `UPSTREAM_API_KEYS`, `UPSTREAM_KEY_MODE` | generic key configuration |
+| `UPSTREAM_TIMEOUT_CONNECT` / `UPSTREAM_TIMEOUT_TTFT` / `UPSTREAM_TIMEOUT_IDLE` | three timeouts in seconds, default 15 / 65 / 35 |
+| `UPSTREAM_POOL_IDLE_SECONDS`, `UPSTREAM_POOL_MAX_IDLE` | idle recycle time and idle capacity |
+| `UPSTREAM_TCP_KEEPALIVE` | `0` disables TCP keepalive, on by default |
+| `UPSTREAM_BREAKER_THRESHOLD`, `UPSTREAM_BREAKER_OPEN_SECONDS` | breaker threshold and cooldown; `0` disables |
+| `UPSTREAM_CONN_RETRIES` | retries on connect-stage failures (request not sent), default 2, `0` disables |
+| `UPSTREAM_HTTP2` | enable HTTP/2 multiplexing to the upstream, off by default (HTTP/1.1 only); `1` enables, same as `--http2` |
+| `UPSTREAM_HTTP2_PING_SECONDS` | send a PING when an HTTP/2 connection is idle this many seconds, default 0 (off); needs `UPSTREAM_HTTP2=1` |
+| `UPSTREAM_HTTP2_PING_TIMEOUT_SECONDS` | seconds to wait for the PING ACK, default 15; closes the connection on timeout |
+| `UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS` | seconds without write progress before closing an HTTP/2 connection, default 0 (off); needs `UPSTREAM_HTTP2=1` |
+| `UPSTREAM_HTTP2_LARGE_MB` | requests whose body (images included, judged by total size) reaches this MB go over a dedicated HTTP/1.1 connection instead of the shared h2 connection; default 3.5, `0` = off; needs `UPSTREAM_HTTP2=1` |
+| `UPSTREAM_HTTP3` | use HTTP/3 (QUIC) to the upstream, off by default; direct connections only and endpoints must be `https://` (warns and ignores when an upstream proxy is set or an endpoint uses `http://`); overrides HTTP2 options; same as `--http3` |
+| `UPSTREAM_URL` | previous full-chat-URL alias; ignored when `UPSTREAM_BASE_URL` is set |
+| `OPENCODE_UPSTREAM`, `OPENCODE_UPSTREAM_MODELS`, other `OPENCODE_*` | legacy names, still honoured; generic names win on conflict |
 
-至少配一个上游 key，否则 `/v1` 不可用 —— 客户端不能自带。
-
----
+At least one upstream key is required for `/v1` to work — clients cannot supply
+one.
 
 ---
 
-## 开发与测试
+---
 
-### 不花额度做测试
+## Development and testing
 
-自带一个假上游：四套协议的原生端点、流式与非流式、可注入延迟与故障。
+### Test without spending quota
+
+Ships a fake upstream: native endpoints for all four protocols, streaming and
+non-streaming, with injectable delays and failures.
 
 ```bash
-# 起假上游（缓存命中 900、输出 7 个 token）
+# fake upstream (900 cached tokens, 7 output tokens)
 simple-llm-router mock --addr 127.0.0.1:45999
 
-# 模拟慢首字 / 慢吐字 / 上游整体 503
+# slow first byte / slow chunks / upstream-wide 503
 simple-llm-router mock --ttft-delay 2s
 simple-llm-router mock --chunk-delay 300ms
 simple-llm-router mock --status 503
 
-# 把代理指向它（不花额度）
+# point the proxy at it (costs nothing)
 UPSTREAM_BASE_URL=http://127.0.0.1:45999/v1 \
 UPSTREAM_PROVIDER=generic UPSTREAM_API_KEY=dummy \
 simple-llm-router --dir ./dev --port 8792 --no-sync --log-file dev.log
 ```
 
-假上游还会记录收到的每一个请求（路径 / 模型 / 是否流式 / Authorization /
-`x-opencode-session`），所以"代理到底发了什么头"这种问题可以在集成测试里直接
-断言，而不是靠抓包。
+The fake upstream also records every request it receives (path, model, stream
+flag, `Authorization`, `x-opencode-session`), so "what headers does the proxy
+actually send" is an assertion in the test suite rather than a packet capture.
 
-### 测试是 Go 测试，不是脚本
+### The tests are Go tests, not shell scripts
 
 ```bash
-go test ./...                 # 全部（含端到端：真的把二进制跑起来）
-go test -short ./...          # 跳过端到端
-go test -race ./internal/...  # 竞态检测（需要 cgo 与 gcc）
+go test ./...                 # everything, including end-to-end (runs the real binary)
+go test -short ./...          # skip end-to-end
+go test -race ./internal/...  # race detector (needs cgo and a C compiler)
 go vet ./...
-gofmt -l .                    # 应为空
+gofmt -l .                    # must print nothing
 ```
 
-| 包 | 断言什么 |
+| Package | What it asserts |
 |---|---|
-| `internal/config` | 端点推导（base 拼接 / 显式覆盖 / 老变量兼容）、provider 推断、会话头开关、`.env` 解析（`export`、引号、值里的 `#`）、口令切分、代理 URL 解析、超时下限 |
-| `internal/keypool` | 串行顺序、rendezvous 粘性与"少一个 key 时最小迁移"、淘汰状态机（402/429/401/5xx）、指数退避不溢出、状态持久化、明文不泄露 |
-| `internal/session` | 指纹稳定性与区分度、易变文本归一化、前缀模式追加复用 / 改写换键、conv 模式纯函数定键、**重启后靠摘要认回会话**、四套协议投影成 chat 形状（含工具回环）、压缩摘要识别 |
-| `internal/cachediag` | 首轮 / 追加 / 分叉定位 / 会话回退 / 客户端压缩 / 空闲过期五种结论，以及"短空隙命中归零必须报警而不是归因于 TTL" |
-| `internal/usage` | 四套协议 usage 字段映射（Anthropic 的 `input+read+creation`、Gemini 的 `usageMetadata` / interactions）、流内首字判定（`response.created` 不算首字）、尾部 usage 扫描、错误体提取、请求体形状 |
-| `internal/store` | begin/finish 记账、`in_flight` 收尾、首轮只标一次、两个速度口径、分页与筛选、CSV 带 BOM、key 状态整表覆盖、前缀摘要读写、`mark_stale` |
-| `internal/upstream` | **SOCKS5 与 HTTP CONNECT 握手**（含认证、失败码）、直连回退、流内 idle 超时、熔断生命周期（closed→open→half_open→closed）、连接复用指标 |
-| `internal/server` | 四协议转发、流式逐块透传、`stream_options.include_usage` 注入、count_tokens 不记账、Google v1beta（`x-goog-api-key` / `?key=` 鉴权、`alt=sse`、interactions、路径穿越拦截、透明端点鉴权、上游鉴权头按主机切换）、鉴权矩阵（口令绝不发往上游）、换 key 重试与归属改写、熔断快速失败、idle 超时记 504、**客户端断开记 499**、模型目录回退缓存、`X-Total-Count` |
-| `e2e` | 构建真实二进制：**两个目录两个端口并行跑、各自独立的库、同目录第二个实例被拒、`--auto-port` 顺延** |
+| `internal/config` | endpoint derivation (base templates / explicit overrides / legacy variables), provider inference, session-header switch, `.env` parsing (`export`, quotes, `#` inside values), token splitting, proxy URL parsing, timeout floors |
+| `internal/keypool` | serial order, rendezvous stickiness and minimal disruption when a key disappears, eviction state machine (`402`/`429`/`401`/5xx), backoff that cannot overflow, state persistence, no plaintext leakage |
+| `internal/session` | signature stability and discrimination, volatile-text normalization, prefix mode reusing a session on append and switching on rewrite, conv mode as a pure function of the header, **recovering a session after a restart from stored digests**, projecting all four protocols into chat shape (tool loops included), compaction detection |
+| `internal/cachediag` | the five verdicts — first turn, append, divergence point, rewind, client compaction, idle expiry — plus "a short gap with hits collapsing must alert rather than blame the TTL" |
+| `internal/usage` | usage mapping for all four protocols (Anthropic's `input+read+creation`, Gemini's `usageMetadata` / interactions), first-content detection (`response.created` is not first content), tail usage scan, error extraction, request shape |
+| `internal/store` | begin/finish accounting, `in_flight` cleanup, first-turn labelled once, both throughput figures, pagination and filters, CSV with BOM, whole-table key-state writes, prefix digest round-trip, `mark_stale` |
+| `internal/upstream` | **SOCKS5 and HTTP CONNECT handshakes** (auth included, plus rejection paths), direct fallback, stream idle timeout, breaker lifecycle (closed→open→half_open→closed), connection-reuse metrics |
+| `internal/server` | all four protocols, chunk-by-chunk streaming, `stream_options.include_usage` injection, count_tokens never recorded, Google v1beta (`x-goog-api-key` / `?key=` auth, `alt=sse`, interactions, path-traversal guard, transparent-endpoint auth, upstream auth header by host), the auth matrix (a token is never sent upstream), key retry with reassigned ownership, breaker fast-fail, idle timeout as `504`, **client disconnect as `499`**, catalogue fallback, `X-Total-Count` |
+| `e2e` | builds the real binary: **two directories, two ports, two independent databases, refusing a second instance in one directory, `--auto-port` walking upward** |
 
-端到端测试会自己 `go build` 一份二进制、用随机端口起进程、轮询 `/health`
-（不是固定 sleep），结束时杀掉进程 —— 所以 CI 上不会有残留。
+The end-to-end test builds its own binary, starts processes on random ports,
+polls `/health` (never a fixed sleep), and kills them in cleanup — nothing is left
+behind on CI.
 
-> 为什么这些测试值钱：它们大多对应过一次真实的故障。比如
-> "客户端断开必须记 499"那条 —— Windows 上抛的是 connection abort，不显式
-> 归到 499 就会被记成上游的 200，把"用户取消"算成"成功"，成功率、token 与
-> 费用统计一起被污染。又比如 "解析 `/proc/<pid>/stat` 要从最后一个 `)` 之后
-> 切" —— comm 字段里的空格会让字段整体错位。
+> Why these tests earn their keep: most of them encode a real incident. "A client
+> disconnect must be recorded as 499" is one — on Windows the error arrives as a
+> connection abort, and without an explicit branch it is filed as the upstream's
+> 200, so "the user cancelled" counts as a success and corrupts the success rate,
+> token counts and cost. Another is "parse `/proc/<pid>/stat` from after the last
+> `)`" — a space inside the comm field shifts every subsequent field by one.
 
----
+## Contributing
 
----
+Issues and PRs welcome. If you're changing the cache logic, please include a
+benchmark or a log excerpt showing before/after — this codebase has a habit of
+"obvious optimizations" that turn out to be wrong.
 
-## 参与贡献
+### What CI does, and what it publishes
 
-欢迎提 issue 和 PR。如果你要改缓存相关逻辑，请附上压测数据或日志片段说明改前
-改后 —— 这个代码库有个习惯：看起来「显然正确」的优化，实测往往是错的。
+**`ci.yml` — tests only, publishes nothing.** Runs on every push and PR:
 
-### CI 做什么，发布什么产物
-
-**`ci.yml` —— 只跑测试，不发布任何东西。** 每次 push 和 PR 触发：
-
-| 步骤 | 检查什么 |
+| Step | Checks |
 |---|---|
-| `gofmt -l .` | 格式统一，输出必须为空 |
-| `go vet ./...` | 静态检查 |
-| `go test ./...` | 全部测试（含端到端） |
-| `go test -race ./internal/...` | 竞态检测，只在 Linux 腿跑（Windows 上 race detector 需要额外工具链） |
-| `go build` 交叉编译 | `windows/amd64`、`linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64` 都能构建 |
+| `gofmt -l .` | formatting is uniform (output must be empty) |
+| `go vet ./...` | static analysis |
+| `go test ./...` | the whole suite, end-to-end included |
+| `go test -race ./internal/...` | race detector, Linux leg only (Windows needs extra toolchain for it) |
+| cross-compile | `windows/amd64`, `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64` all build |
 
-矩阵覆盖 Ubuntu 与 Windows；macOS 不进测试矩阵（托管 macOS 按 10 倍计费、
-队列经常分配不到机器，得到一个和代码无关的红叉），但**交叉编译产物里有 macOS**
-—— 编译能过就说明没有平台特有的代码路径被写在错误的文件里。
+The matrix covers Ubuntu and Windows. There is deliberately **no macOS test
+runner**: hosted macOS minutes are billed at 10× and the queue frequently fails to
+allocate one, producing a red X that says nothing about the code. The macOS
+*binaries* are still produced by cross-compilation — if a platform-specific code
+path ended up in the wrong file, that build fails.
 
-**`release.yml` —— 只在打 tag 时发布。** push 一个 `v1.2.3`，它会先重跑测试，
-再把**编译好的二进制**挂到 GitHub Release：
+**`release.yml` — publishes, on tags only.** Push `v1.2.3` and it re-runs the
+tests, then attaches **compiled binaries** to a GitHub Release:
 
 ```
 simple-llm-router-v1.2.3-windows-amd64.zip
@@ -1454,7 +1584,10 @@ simple-llm-router-v1.2.3-darwin-arm64.tar.gz
 SHA256SUMS.txt
 ```
 
-**编译产物就是最终产物**：零运行时依赖（`CGO_ENABLED=0`，SQLite 用纯 Go
-实现），不需要额外的打包器、签名链或每平台一套构建矩阵。压缩包里是二进制 + `README` +
-`.env.example` + 三个平台的启动脚本。
+**The build artifact is the product**: `CGO_ENABLED=0`, SQLite implemented in
+pure Go, no runtime dependency — no extra packer, no signing chain, no
+per-platform build matrix. Each archive carries the binary,
+the README, `.env.example` and the start scripts.
+
+---
 

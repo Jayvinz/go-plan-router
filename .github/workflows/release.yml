@@ -64,7 +64,7 @@ jobs:
               go build -trimpath -ldflags "-s -w" \
               -o "$work/$bin" ./cmd/simple-llm-router
 
-            cp README.md README.en.md LICENSE .env.example "$work/"
+            cp README.md README.zh-CN.md LICENSE .env.example "$work/"
             mkdir -p "$work/scripts"
             cp scripts/start.sh scripts/start.bat "$work/scripts/"
 
