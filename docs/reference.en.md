@@ -37,7 +37,7 @@ this from "any reverse proxy":
 
 | Capability | In one line | Details |
 |---|---|---|
-| **Dedicated OpenCode Go support** | four derivation modes for `x-opencode-session`; the same session is still recognised after a restart | [How the header is attached](#how-the-header-is-attached) |
+| **Dedicated OpenCode/Command session-header support** | four derivation modes for `x-opencode-session` / `CommandCode-Session-Id`; the same session is still recognised after a restart | [How the header is attached](#how-the-header-is-attached) |
 | **Weak-network first** | separate connect / first-byte / inter-chunk idle timeouts, per-host breaker, in-stream watchdog | [Timeouts split by stage](#timeouts-are-split-by-phase) |
 | **Connection reuse** | keep-alive pool plus TLS session tickets, so a reconnect skips the full handshake | [Connection keepalive and the pool](#connection-keepalive-and-the-pool) |
 | **Upstream proxy** | HTTP CONNECT / SOCKS5 (with auth) when a direct path jitters | [How the proxy is used](#how-the-proxy-is-applied) |

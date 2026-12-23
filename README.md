@@ -1,4 +1,4 @@
-# simple-llm-router
+# go-plan-router
 
 **简体中文** · [English](README.en.md)
 
@@ -10,7 +10,7 @@
 只补客户端表单填不进去的请求头。附一个本地看板：token、延迟、提示词缓存命中率与
 miss 归因。
 
-对任意 OpenAI / Anthropic 兼容上游成立；**OpenCode Go 有专项支持**，见下。
+对任意 OpenAI / Anthropic 兼容上游成立；**OpenCode/Command 有专项支持自定义 session 头**，见下。
 
 **Go 单二进制 · 零运行时依赖 · 一个进程一个目录一份数据**
 
@@ -31,8 +31,8 @@ miss 归因。
 | | 做什么 | 为什么值得单独说 |
 |---|---|---|
 | **四协议原样转发** | chat / responses / messages / Google v1beta 按路径各走自己的原生端点，请求体逐字节透传 | 不做协议互译，就没有"翻译时丢字段"这类问题；上游支持什么，客户端就拿到什么。Gemini 系模型（如 `gemini-4-argon`）只认 Google 原生协议，也能直接接 |
-| **OpenCode Go 专项支持** | auto 推断到 opencode.ai 时自动补 `x-opencode-session`，并提供四种会话键派生模式 | 这个头客户端表单填不进去；缺了它接不上，缺了稳定的键则缓存命中率归零、成本 5–25 倍 |
-| **Command Code Provider API 支持** | auto 推断到 `commandcode.ai`（含子域）时自动补 `CommandCode-Session-Id`（与 `x-opencode-session` 同源同值） | 2026-12-23 23:59 UTC 起缺失直接 `400 session_id_required`，不扣费但请求不通 |
+| **OpenCode 专项支持（自定义 session 头）** | auto 推断到 opencode.ai 时自动补 `x-opencode-session`，并提供四种会话键派生模式 | 这个头客户端表单填不进去；缺了它接不上，缺了稳定的键则缓存命中率归零、成本 5–25 倍 |
+| **Command Code 专项支持（自定义 session 头）** | auto 推断到 `commandcode.ai`（含子域）时自动补 `CommandCode-Session-Id`（与 `x-opencode-session` 同源同值） | 2026-12-23 23:59 UTC 起缺失直接 `400 session_id_required`，不扣费但请求不通 |
 | **客户端身份可切换** | 14 个内置预设（Claude Code / Codex / Cursor / Trae / Qoder / 反重力 …），`--client-identity` 一条切换 | 上游按客户端指纹决定放不放行；换身份不用改代码，也能只改版本号 |
 | **弱网优先** | 建连 / 首字 / 流内 idle 三段独立超时、按 host 熔断、流内看门狗、key 池自动换 key 重试 | 一个 600s 的"总超时"分不清"上游挂了"和"链路抖了一下"；分段之后能说清卡在哪一段 |
 | **连接复用** | keep-alive 连接池 + TLS 会话票据缓存 | 弱网里最贵的常常是握手本身（同一网关实测握手 0.5–5.9s、TTFB 0.6s）；复用省掉整轮往返 |
@@ -88,8 +88,8 @@ miss 归因。
 需要 **Go 1.26+**（`go.mod` 里写明的版本；更旧的 Go 会自动下载对应工具链，`GOTOOLCHAIN=auto` 是默认值）。项目不依赖 cgo，SQLite 用纯 Go 实现，所以交叉编译只要几行：
 
 ```bash
-git clone https://github.com/Jayvinz/simple-llm-router.git
-cd simple-llm-router
+git clone https://github.com/Jayvinz/go-plan-router.git
+cd go-plan-router
 
 go build -o simple-llm-router ./cmd/simple-llm-router
 
@@ -97,7 +97,7 @@ go build -o simple-llm-router ./cmd/simple-llm-router
 go install ./cmd/simple-llm-router
 ```
 
-也可以直接从 [Releases](https://github.com/Jayvinz/simple-llm-router/releases)
+也可以直接从 [Releases](https://github.com/Jayvinz/go-plan-router/releases)
 下编译好的单文件（Windows / Linux / macOS，amd64 与 arm64）。
 
 ### 2. 拿到 API Key

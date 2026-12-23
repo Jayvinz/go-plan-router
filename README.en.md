@@ -1,4 +1,4 @@
-# simple-llm-router
+# go-plan-router
 
 [简体中文](README.md) · **English**
 
@@ -12,8 +12,8 @@ endpoints — no protocol translation, no body rewriting, only the headers a cli
 form has no field for. Ships a local dashboard for tokens, latency and prompt-cache
 hit rate with miss attribution.
 
-Works against any OpenAI / Anthropic compatible upstream. **OpenCode Go gets
-dedicated support** — see below.
+Works against any OpenAI / Anthropic compatible upstream. **OpenCode/Command
+get dedicated support for custom session headers** — see below.
 
 **Single Go binary · zero runtime dependencies · one directory per instance**
 
@@ -34,8 +34,8 @@ your client ──▶ /v1/chat/completions ─┐
 | | What it does | Why it deserves its own line |
 |---|---|---|
 | **Four protocols, forwarded verbatim** | chat / responses / messages / Google v1beta each hit their own native endpoint; bodies go through byte for byte | no translator means no field gets lost in translation; whatever the upstream supports is what the client gets. Gemini models that only speak the native API (such as `gemini-4-argon`) work too |
-| **Dedicated OpenCode Go support** | auto-detects opencode.ai and adds `x-opencode-session`, with four session-key derivation modes | client forms have no field for that header; without it you cannot connect, and without a stable key the prompt cache hit rate drops to zero and cost goes up 5–25× |
-| **Command Code Provider API support** | auto-detects `commandcode.ai` (including subdomains) and adds `CommandCode-Session-Id` (same derived sid as `x-opencode-session`) | starting 2026-12-23 23:59 UTC requests without it fail with `400 session_id_required` (not charged, but unusable) |
+| **Dedicated OpenCode support (custom session header)** | auto-detects opencode.ai and adds `x-opencode-session`, with four session-key derivation modes | client forms have no field for that header; without it you cannot connect, and without a stable key the prompt cache hit rate drops to zero and cost goes up 5–25× |
+| **Dedicated Command Code support (custom session header)** | auto-detects `commandcode.ai` (including subdomains) and adds `CommandCode-Session-Id` (same derived sid as `x-opencode-session`) | starting 2026-12-23 23:59 UTC requests without it fail with `400 session_id_required` (not charged, but unusable) |
 | **Switchable client identity** | 14 built-in presets (Claude Code / Codex / Cursor / Trae / Qoder / Antigravity …), one flag to switch | upstreams gate on the client fingerprint; changing it needs no code change, and a version bump is a single flag |
 | **Built for weak networks** | separate connect / first-byte / inter-chunk idle timeouts, per-host circuit breaker, in-stream watchdog, key-pool retry | one 600 s ceiling cannot tell "upstream is dead" from "the link hiccuped"; three stages name the one that stalled |
 | **Connection reuse** | keep-alive pool plus a TLS session-ticket cache | on a bad link the handshake is often the expensive part (measured 0.5–5.9 s handshake vs 0.6 s TTFB on the same gateway); reuse skips the whole round trip |
@@ -100,8 +100,8 @@ automatically since `GOTOOLCHAIN=auto` is the default). No cgo — SQLite is a
 pure-Go implementation — so cross-compiling is one flag:
 
 ```bash
-git clone https://github.com/Jayvinz/simple-llm-router.git
-cd simple-llm-router
+git clone https://github.com/Jayvinz/go-plan-router.git
+cd go-plan-router
 
 go build -o simple-llm-router ./cmd/simple-llm-router
 # or
@@ -109,7 +109,7 @@ go install ./cmd/simple-llm-router
 ```
 
 Prebuilt single files (Windows / Linux / macOS, amd64 and arm64) are on the
-[releases page](https://github.com/Jayvinz/simple-llm-router/releases).
+[releases page](https://github.com/Jayvinz/go-plan-router/releases).
 
 ### 2. Get an API key
 
