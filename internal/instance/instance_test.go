@@ -28,10 +28,6 @@ func TestSaveLoadRemove(t *testing.T) {
 	if !got.Alive() {
 		t.Fatal("刚写入的登记，PID 就是本进程，应判活")
 	}
-	if describe := got.Describe(); describe == "" {
-		t.Fatal("Describe 不该为空")
-	}
-
 	// 用别人的 PID 删，不能删掉 —— 旧实例退出得比新实例启动慢时，这条保护
 	// 决定新实例的登记会不会被误删。
 	Remove(dir, os.Getpid()+1)

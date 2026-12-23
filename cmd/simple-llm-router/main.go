@@ -125,7 +125,48 @@ func run(args []string) int {
 	if restored := keys.LoadState(st.LoadKeyStates()); restored > 0 {
 		log.Raw(fmt.Sprintf("[proxy] 已恢复 %d 个 key 的状态", restored))
 	}
-	keys.SetOnChange(func(rows []keypool.DumpState) { st.SaveKeyStates(rows) })
+	// key 状态落库放到后台 goroutine：SetOnChange 回调是在 key 池互斥锁内
+	// 调用的，同步写库会让突发限流时所有请求的 Pick 都卡在锁上等一次
+	// DELETE+INSERT 事务。回调只做非阻塞投递，容量 1 的通道天然合并同一时刻
+	// 的多次变化（只保留最新快照）。
+	keyStateCh := make(chan []keypool.DumpState, 1)
+	keys.SetOnChange(func(rows []keypool.DumpState) {
+		select {
+		case keyStateCh <- rows:
+		default:
+			select {
+			case <-keyStateCh:
+			default:
+			}
+			select {
+			case keyStateCh <- rows:
+			default:
+			}
+		}
+	})
+	stopKeyPersist := make(chan struct{})
+	keyPersistDone := make(chan struct{})
+	go func() {
+		defer close(keyPersistDone)
+		for {
+			select {
+			case rows := <-keyStateCh:
+				st.SaveKeyStates(rows)
+			case <-stopKeyPersist:
+				// 退出前把还没落盘的最新快照写掉。
+				select {
+				case rows := <-keyStateCh:
+					st.SaveKeyStates(rows)
+				default:
+				}
+				return
+			}
+		}
+	}()
+	defer func() {
+		close(stopKeyPersist)
+		<-keyPersistDone
+	}()
 
 	// 上游 key 全部来自服务端: 客户端不自带，所以不配就真的没有 key 可用。
 	switch n := keys.Len(); {
@@ -247,7 +288,7 @@ func run(args []string) int {
 		Opts: opts, Store: st, Keys: keys, Reg: reg, Diag: diag,
 		Client: client, Log: log, Catalog: catalog, Inst: inst,
 	})
-	httpSrv := &httpServer{server: srv, listener: ln}
+	httpSrv := newHTTPServer(srv, ln)
 
 	// ---- 横幅 ----
 	printBanner(log, opts, keys, actualPort, host)

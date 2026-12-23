@@ -385,7 +385,7 @@ When bound to a non-loopback address the banner prints the actual LAN address,
 so you can copy it straight into a client:
 
 ```
-[proxy] 监听     http://192.168.5.13:45104   (v1.3.0 / sqlite)
+[proxy] 监听     http://192.168.5.13:45104   (v1.4.0 / sqlite)
 [proxy] 绑定     0.0.0.0:45104 (对外可访问)
 [proxy] 实例     work · /home/me/simple-llm-router
 ```
@@ -1071,18 +1071,20 @@ and the port-occupancy probe never go through it.
 
 ```
 UPSTREAM_PROXY=http://127.0.0.1:7890          # HTTP CONNECT
+UPSTREAM_PROXY=https://proxy.example:443      # HTTPS proxy (TLS to the proxy first)
 UPSTREAM_PROXY=socks5://127.0.0.1:7890        # SOCKS5, remote DNS
 UPSTREAM_PROXY=http://user:pass@host:port     # with credentials
 UPSTREAM_PROXY_ENABLED=0                      # temporarily off, URL kept
 ```
 
 A bare `127.0.0.1:7890` / `localhost:7890` gets `http://` prepended
-automatically; values that still cannot be parsed now produce a startup warning
-instead of silently counting as "not configured".
+automatically; values that still cannot be parsed, schemes outside
+`http/https/socks5/socks5h`, or ports outside 1~65535 now produce a startup
+warning and are treated as "not configured" instead of silently falling back.
 
-- HTTP proxies use the standard library's `set_tunnel()`: `CONNECT` first, with
-  `Host` and TLS SNI still pointing at the real target, so virtual-host routing
-  stays correct.
+- HTTP proxies use `CONNECT` first, with `Host` and TLS SNI still pointing at
+  the real target, so virtual-host routing stays correct; HTTPS proxies perform
+  a TLS handshake with the proxy itself before sending `CONNECT`.
 - SOCKS5 uses a minimal built-in RFC 1928 implementation (no-auth / user-pass,
   ATYP 1/3/4). No PySocks — the project stays dependency-free. Both `socks5://`
   and `socks5h://` resolve domains remotely.

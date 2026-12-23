@@ -177,6 +177,35 @@ func TestScanUsageMessagesPrefersMessageDelta(t *testing.T) {
 	}
 }
 
+func TestScanUsageMessagesMergesStartAndDelta(t *testing.T) {
+	// 标准 Anthropic 格式：message_start 带 input/cache 计数，message_delta
+	// 只有 output_tokens。旧实现倒着取第一条 usage 帧，会把输入与缓存记成 0。
+	tail := []byte(`data: {"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":50,"cache_creation_input_tokens":10,"output_tokens":1}}}` + "\n\n" +
+		`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}` + "\n\n" +
+		`data: {"type":"message_delta","usage":{"output_tokens":42}}` + "\n\n" +
+		`data: {"type":"message_stop"}` + "\n\n")
+	u := ScanUsage(tail, ProtoMessages)
+	if u.PromptTokens != 160 || u.CachedTokens != 50 || u.OutputTokens != 42 {
+		t.Fatalf("合并 usage 失败: %+v", u)
+	}
+}
+
+func TestScanStreamUsageKeepsHeadWhenTailScrolled(t *testing.T) {
+	// 长流里 message_start 早已滑出 16KB 尾窗，只剩尾部 message_delta。
+	head := []byte(`data: {"type":"message_start","message":{"usage":{"input_tokens":800,"cache_read_input_tokens":600,"output_tokens":1}}}` + "\n\n")
+	tail := []byte(`data: {"type":"message_delta","usage":{"output_tokens":123}}` + "\n\n" +
+		`data: {"type":"message_stop"}` + "\n\n")
+	u := ScanStreamUsage(head, tail, ProtoMessages)
+	if u.PromptTokens != 1400 || u.CachedTokens != 600 || u.OutputTokens != 123 {
+		t.Fatalf("应合并首段与尾段 usage: %+v", u)
+	}
+	// 其它协议忽略 head，只按尾段解析。
+	chatTail := []byte(`data: {"choices":[{"delta":{"content":"x"}}]}` + "\n\n")
+	if got := ScanStreamUsage(head, chatTail, ProtoChat); got.PromptTokens != 0 || got.OutputTokens != 0 {
+		t.Fatalf("非 Messages 协议不该读 head: %+v", got)
+	}
+}
+
 func TestScanUsageResponses(t *testing.T) {
 	tail := []byte(`event: response.completed` + "\n" +
 		`data: {"type":"response.completed","response":{"usage":{"input_tokens":20,"output_tokens":4}}}` + "\n\n")

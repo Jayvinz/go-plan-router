@@ -297,6 +297,102 @@ func TestResponsesAndMessagesProtocols(t *testing.T) {
 	}
 }
 
+// TestCountTokensRejectsMalformedSessionOverride 守住：请求体里的
+// session_id / session 覆盖值要走与会话头相同的校验。含换行的值若直接进
+// 上游请求头，Go 的 HTTP 客户端会拒发导致 502 并误伤熔断器。
+func TestCountTokensRejectsMalformedSessionOverride(t *testing.T) {
+	h := setup(t, mockupstream.Config{}, "--session-header")
+	resp := h.post("/v1/messages/count_tokens", map[string]any{
+		"model":      "claude-haiku-5-5",
+		"messages":   []any{map[string]any{"role": "user", "content": "x"}},
+		"session_id": "bad\nvalue",
+	}, nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("畸形 session_id 应被忽略而不是让请求失败, 得到 %d", resp.StatusCode)
+	}
+	// 超长值同样忽略
+	resp = h.post("/v1/messages/count_tokens", map[string]any{
+		"model":    "claude-haiku-5-5",
+		"messages": []any{map[string]any{"role": "user", "content": "x"}},
+		"session":  strings.Repeat("a", 300),
+	}, nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("超长 session 覆盖值应被忽略, 得到 %d", resp.StatusCode)
+	}
+	for _, c := range h.mock.Calls() {
+		if strings.Contains(c.Session, "\n") || len(c.Session) > 256 {
+			t.Fatalf("非法会话值不该出现在上游请求头: %q", c.Session)
+		}
+	}
+}
+
+// TestTransparentForwardRetriesKeyFault 守住 count_tokens 这类透明转发也会
+// 把 401/429 回报给 key 池并换下一个 key 重试（以前坏 key 会一直留在池里）。
+func TestTransparentForwardRetriesKeyFault(t *testing.T) {
+	h := setup(t, mockupstream.Config{
+		FailKeys: map[string]*mockupstream.KeyFail{
+			"Bearer oc_sk_main_1111": {Status: 401, Times: 1, Body: `{"error":{"message":"invalid api key"}}`},
+		},
+	})
+	resp := h.post("/v1/messages/count_tokens", map[string]any{
+		"model":    "claude-haiku-5-5",
+		"messages": []any{map[string]any{"role": "user", "content": "x"}},
+	}, nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("主 key 失效后应自动换 backup 重试成功, 得到 %d", resp.StatusCode)
+	}
+	calls := h.mock.Calls()
+	if len(calls) != 2 {
+		t.Fatalf("应尝试两个 key, 实际调用 %d 次", len(calls))
+	}
+	if calls[1].Auth != "Bearer oc_sk_backup_2222" {
+		t.Fatalf("第二次应使用 backup key, 实际 %q", calls[1].Auth)
+	}
+	main := h.keys.ByKid(keypool.Kid("oc_sk_main_1111"))
+	if main == nil || main.State == keypool.StateActive {
+		t.Fatalf("401 后主 key 应被标记不可用: %+v", main)
+	}
+}
+
+// TestUpstreamResponseHeadersWhitelisted 守住 Retry-After / ratelimit 与
+// request-id 能透传到下游，其余上游头不转。
+func TestUpstreamResponseHeadersWhitelisted(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "7")
+		w.Header().Set("request-id", "req_123")
+		w.Header().Set("x-ratelimit-remaining", "9")
+		w.Header().Set("Set-Cookie", "a=b")
+		w.WriteHeader(429)
+		_, _ = io.WriteString(w, `{"error":{"message":"rate limited"}}`)
+	}))
+	t.Cleanup(up.Close)
+	h := setupWithBase(t, up.URL+"/v1", "--breaker-threshold", "0")
+	resp := h.post("/v1/chat/completions", map[string]any{
+		"model":    "m",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}, nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 429 {
+		t.Fatalf("状态码 = %d, want 429", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Retry-After"); got != "7" {
+		t.Fatalf("Retry-After 应透传, 得到 %q", got)
+	}
+	if got := resp.Header.Get("request-id"); got != "req_123" {
+		t.Fatalf("request-id 应透传, 得到 %q", got)
+	}
+	if got := resp.Header.Get("x-ratelimit-remaining"); got != "9" {
+		t.Fatalf("x-ratelimit-remaining 应透传, 得到 %q", got)
+	}
+	if got := resp.Header.Get("Set-Cookie"); got != "" {
+		t.Fatalf("非白名单响应头不该透传: %q", got)
+	}
+}
+
 func TestCountTokensIsForwardedButNotRecorded(t *testing.T) {
 	h := setup(t, mockupstream.Config{})
 	resp := h.post("/v1/messages/count_tokens", map[string]any{
@@ -845,6 +941,56 @@ func TestClientDisconnectRecords499(t *testing.T) {
 			t.Fatal("等待 499 落库超时")
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestModelsEndpointReportsKeyFault 守住 /v1/models 也会把 401/429 回报给
+// key 池：坏 key 被标记后，下一次目录请求自动换下一个可用 key。
+func TestModelsEndpointReportsKeyFault(t *testing.T) {
+	var mu sync.Mutex
+	var seen []string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		mu.Lock()
+		seen = append(seen, auth)
+		mu.Unlock()
+		if auth == "Bearer oc_sk_main_1111" {
+			w.WriteHeader(401)
+			_, _ = io.WriteString(w, `{"error":{"message":"invalid api key"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"after-backup","name":"after-backup"}]}`)
+	}))
+	t.Cleanup(up.Close)
+	h := setupWithBase(t, up.URL+"/v1", "--breaker-threshold", "0")
+
+	resp, err := http.Get(h.url("/v1/models"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("上游 401 时应回本地缓存 200, 得到 %d", resp.StatusCode)
+	}
+	main := h.keys.ByKid(keypool.Kid("oc_sk_main_1111"))
+	if main == nil || main.State == keypool.StateActive {
+		t.Fatalf("401 后主 key 应被标记不可用: %+v", main)
+	}
+
+	resp, err = http.Get(h.url("/v1/models"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := readAll(t, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "after-backup") {
+		t.Fatalf("第二次请求应使用 backup key 拉回目录: %d %s", resp.StatusCode, body)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 2 || seen[1] != "Bearer oc_sk_backup_2222" {
+		t.Fatalf("第二次应换 backup key: %v", seen)
 	}
 }
 

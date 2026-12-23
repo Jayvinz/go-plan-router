@@ -390,7 +390,7 @@ PORT=45104 HOST=127.0.0.1 simple-llm-router         # 环境变量（.env 里也
 绑到非回环地址时，启动横幅会直接打出**本机的局域网地址**，抄给客户端就能用：
 
 ```
-[proxy] 监听     http://192.168.5.13:45104   (v1.3.0 / sqlite)
+[proxy] 监听     http://192.168.5.13:45104   (v1.4.0 / sqlite)
 [proxy] 绑定     0.0.0.0:45104 (对外可访问)
 [proxy] 实例     work · /home/me/simple-llm-router
 ```
@@ -1002,16 +1002,18 @@ count_tokens 和模型目录同步。本机监听、`/health`、端口占用探�
 
 ```
 UPSTREAM_PROXY=http://127.0.0.1:7890          # HTTP CONNECT
+UPSTREAM_PROXY=https://proxy.example:443      # HTTPS 代理（先与代理做 TLS 握手）
 UPSTREAM_PROXY=socks5://127.0.0.1:7890        # SOCKS5，域名交给代理解析
 UPSTREAM_PROXY=http://user:pass@host:port     # 带认证
 UPSTREAM_PROXY_ENABLED=0                      # 临时关掉，地址保留
 ```
 
 裸写的 `127.0.0.1:7890` / `localhost:7890` 会按 `http://` 自动补全；仍然解析
-不出主机时启动时会给出明确告警（不再静默当成"未配置"）。
+不出主机、协议不在 `http/https/socks5/socks5h` 里、或端口不是 1~65535 时
+启动时会给出明确告警并按未配置处理（不再静默当成"未配置"或回落默认端口）。
 
-- HTTP 代理走标准库的 `set_tunnel()`：先 `CONNECT`，之后的 `Host` 与 TLS SNI
-  仍是真正的目标主机，虚拟主机的路由不会因此错乱。
+- HTTP 代理先 `CONNECT`，之后的 `Host` 与 TLS SNI 仍是真正的目标主机，虚拟
+  主机的路由不会因此错乱；HTTPS 代理会先与代理本身做 TLS 握手。
 - SOCKS5 是内置的最小 RFC 1928 实现（no-auth / user-pass，ATYP 1/3/4），
   没有引入 PySocks —— 项目仍然是零依赖。`socks5://` 与 `socks5h://` 都按
   remote DNS 处理。

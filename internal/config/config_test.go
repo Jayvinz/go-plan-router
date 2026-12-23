@@ -549,6 +549,26 @@ func TestProxyConfigParsing(t *testing.T) {
 	if len(o.Warnings) == 0 {
 		t.Fatal("无法解析的 UPSTREAM_PROXY 应留下告警")
 	}
+
+	// https 代理：默认端口 443，scheme 保留给网络层做 TLS 握手
+	t.Setenv("UPSTREAM_PROXY", "https://proxy.example")
+	o = parseOK(t, "--dir", t.TempDir())
+	if !o.Proxy.Enabled || o.Proxy.Scheme != "https" || o.Proxy.Port != 443 {
+		t.Fatalf("https 代理解析不对: %+v", o.Proxy)
+	}
+
+	// 不支持的协议与非法端口必须告警并按未配置处理，不能静默回落
+	for _, raw := range []string{"ftp://127.0.0.1:21", "http://127.0.0.1:99999",
+		"http://127.0.0.1:abc"} {
+		t.Setenv("UPSTREAM_PROXY", raw)
+		o = parseOK(t, "--dir", t.TempDir())
+		if o.Proxy.Enabled {
+			t.Fatalf("%q 应被拒绝 (按未配置处理): %+v", raw, o.Proxy)
+		}
+		if len(o.Warnings) == 0 {
+			t.Fatalf("%q 应留下告警", raw)
+		}
+	}
 }
 
 func TestRetentionDaysParsing(t *testing.T) {

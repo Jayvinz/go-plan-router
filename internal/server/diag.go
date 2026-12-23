@@ -36,7 +36,7 @@ func hitTxt(v float64) string {
 //
 // timing 只在 debug 模式下输出（由 _emit 的级别过滤挡掉）。
 func (s *Server) logDiag(d *cachediag.Result, u usage.Usage, ttft *float64,
-	durMs float64, status int, tim *timing, rid string) *cachediag.Result {
+	durMs float64, tim *timing, rid string) *cachediag.Result {
 	if tim != nil {
 		s.logTiming(rid, u, ttft, durMs, tim)
 	}
@@ -134,8 +134,8 @@ func (s *Server) logDiag(d *cachediag.Result, u usage.Usage, ttft *float64,
 // 判定使用，但没判 Idle 就不该落库 —— 否则面板和 analyze 会把超过 30 分钟
 // 却仍命中的续轮误报成"上游缓存已过期"。
 func (s *Server) finishDiag(rowid int64, d *cachediag.Result, u usage.Usage,
-	ttft *float64, durMs float64, status int, tim *timing, rid string) {
-	rec := s.logDiag(d, u, ttft, durMs, status, tim, rid)
+	ttft *float64, durMs float64, tim *timing, rid string) {
+	rec := s.logDiag(d, u, ttft, durMs, tim, rid)
 	if rec != nil && rec.Idle && rec.IdleMin != nil {
 		v := float64(int(*rec.IdleMin*10+0.5)) / 10
 		s.store.SetIdleMin(rowid, v)

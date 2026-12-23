@@ -20,14 +20,24 @@ type httpServer struct {
 	srv      *http.Server
 }
 
-func (h *httpServer) serve() error {
-	h.srv = &http.Server{
-		Handler: h.server,
-		// 只挡"连上却不发请求头"的连接；不设 ReadTimeout / WriteTimeout ——
-		// 上传几十 MB 的图片请求体、以及持续几分钟的流式响应都是正常业务。
-		ReadHeaderTimeout: 30 * time.Second,
-		IdleTimeout:       120 * time.Second,
+// newHTTPServer 在启动 goroutine 之前就构造好 http.Server：serve() 与
+// shutdown() 会并发访问它，延后赋值会有数据竞争，极短窗口内的停止还可能
+// 让 shutdown 看到 nil、退化成直接关 listener。
+func newHTTPServer(srv *server.Server, ln net.Listener) *httpServer {
+	return &httpServer{
+		server:   srv,
+		listener: ln,
+		srv: &http.Server{
+			Handler: srv,
+			// 只挡"连上却不发请求头"的连接；不设 ReadTimeout / WriteTimeout ——
+			// 上传几十 MB 的图片请求体、以及持续几分钟的流式响应都是正常业务。
+			ReadHeaderTimeout: 30 * time.Second,
+			IdleTimeout:       120 * time.Second,
+		},
 	}
+}
+
+func (h *httpServer) serve() error {
 	err := h.srv.Serve(h.listener)
 	if err == http.ErrServerClosed {
 		return nil

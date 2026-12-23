@@ -207,6 +207,12 @@ func validAffinity(raw string) string {
 	return v
 }
 
+// ValidAffinity 校验客户端声明的会话 id（请求体里的 session_id / session
+// 覆盖值也走这套规则）：1~256 个可打印 ASCII，且不是 "null"/"undefined"。
+// 不合法返回空串，调用方应按“未声明”处理。含换行的值若直接进请求头会被
+// Go 的 HTTP 客户端拒绝并误伤熔断器，超长值还会撑大内存与指标库。
+func ValidAffinity(raw string) string { return validAffinity(raw) }
+
 // Affinity 是客户端声明的会话归属 id，用作**缓存命名空间**。
 //
 // 优先 X-Conversation-ID：WorkBuddy 每个模型请求都带它（实测 100%），同一会话

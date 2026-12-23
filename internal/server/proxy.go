@@ -168,47 +168,178 @@ func (s *Server) forwardTransparent(w http.ResponseWriter, r *http.Request,
 			"upstream_unavailable")
 		return
 	}
-	headers := s.upstreamHeaders(r, proto, acq.Key, sid, false)
-	resp, err := s.client.Do(r.Context(), method, endpoint, payload, headers)
-	if err != nil {
-		// 下游已经走了：不是上游的问题，不计熔断，也没有必要再写响应。
-		if callerCanceled(r, err) {
-			breaker.ReleaseProbe()
+	maxAttempts := 1
+	if acq.Entry != nil && s.keys != nil {
+		maxAttempts = s.keys.MaxAttemptsForRequest()
+	}
+	tried := map[string]bool{}
+	attempt := 0
+	for {
+		attempt++
+		if acq.Entry != nil {
+			tried[acq.Entry.Kid] = true
+		}
+		headers := s.upstreamHeaders(r, proto, acq.Key, sid, false)
+		resp, err := s.client.Do(r.Context(), method, endpoint, payload, headers)
+		if err != nil {
+			// 下游已经走了：不是上游的问题，不计熔断，也没有必要再写响应。
+			if callerCanceled(r, err) {
+				breaker.ReleaseProbe()
+				return
+			}
+			s.logUpstreamFailure(tag, err)
+			breaker.RecordFailure()
+			kind, isTimeout := upstream.IsTimeout(err)
+			if isTimeout {
+				s.writeErr(w, 504, fmt.Sprintf("upstream %s timeout", kind),
+					"upstream_timeout")
+			} else {
+				s.writeErr(w, 502, "upstream request failed", "upstream_error")
+			}
 			return
 		}
-		s.logUpstreamFailure(tag, err)
-		breaker.RecordFailure()
-		kind, isTimeout := upstream.IsTimeout(err)
-		if isTimeout {
-			s.writeErr(w, 504, fmt.Sprintf("upstream %s timeout", kind),
-				"upstream_timeout")
+		data, readErr := s.client.ReadAll(resp.Body, s.opts.TimeoutTTFT)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			if callerCanceled(r, readErr) {
+				breaker.ReleaseProbe()
+				return
+			}
+			s.logUpstreamFailure(tag, readErr)
+			breaker.RecordFailure()
+			s.writeErr(w, 502, "upstream response read failed", "upstream_error")
+			return
+		}
+		if resp.Status >= 200 && resp.Status < 300 {
+			breaker.RecordSuccess()
+			if acq.Entry != nil && s.keys != nil {
+				s.keys.Report(acq.Entry, resp.Status, "")
+			}
+			ctype := resp.Header.Get("Content-Type")
+			if ctype == "" {
+				ctype = "application/json"
+			}
+			s.writeRaw(w, resp.Status, data, ctype, upstreamRespHeaders(resp.Header))
+			return
+		}
+		// 非 2xx：与主转发路径同一口径。502/503/504 计入熔断，其余状态码
+		// 说明上游活着（key 问题交给 key 池）。坏 key 必须回报，否则这条
+		// 透明通道会一直撞同一个 401/429。
+		if resp.Status == 502 || resp.Status == 503 || resp.Status == 504 {
+			breaker.RecordFailure()
 		} else {
-			s.writeErr(w, 502, "upstream request failed", "upstream_error")
+			breaker.RecordSuccess()
 		}
+		errTxt := usage.ExtractError(data)
+		if acq.Entry != nil && s.keys != nil {
+			state := s.keys.Report(acq.Entry, resp.Status, errTxt)
+			if state != "" && isKeyFault(resp.Status) {
+				next := s.keys.Pick(sid, tried)
+				if next != nil && attempt < maxAttempts {
+					s.log.Warn("[KEY ] %s %s(%s) -> %s | status=%d %s", tag,
+						acq.Entry.Label, acq.Entry.MaskedValue, next.Label,
+						resp.Status, truncate(errTxt, 80))
+					acq.Key, acq.Kid, acq.Entry = next.Key, next.Kid, next
+					continue
+				}
+			}
+		}
+		ctype := resp.Header.Get("Content-Type")
+		if ctype == "" {
+			ctype = "application/json"
+		}
+		s.writeRaw(w, resp.Status, data, ctype, upstreamRespHeaders(resp.Header))
 		return
 	}
-	defer func() { _ = resp.Body.Close() }()
-	data, readErr := s.client.ReadAll(resp.Body, s.opts.TimeoutTTFT)
-	if readErr != nil {
-		if callerCanceled(r, readErr) {
-			breaker.ReleaseProbe()
-			return
-		}
-		s.logUpstreamFailure(tag, readErr)
-		breaker.RecordFailure()
-		s.writeErr(w, 502, "upstream response read failed", "upstream_error")
-		return
+}
+
+// preparedRequest 是主转发与 count_tokens 共用的请求前段产物。
+type preparedRequest struct {
+	raw     []byte
+	body    map[string]any
+	payload []byte
+	model   string
+	stream  bool
+	google  googleReqInfo
+	view    []any
+	mod     session.Modalities
+	sig     []string
+	sid     string
+	mlen    int
+}
+
+// prepareRequest 读请求体、剥离客户端本地会话字段、校验 body 里的会话覆盖
+// 值、计算会话指纹并定键，最后返回要发给上游的 payload（未改写时逐字节原样）。
+//
+// 主转发路径与 count_tokens 共用这一份逻辑，避免会话字段剥离规则或定键方式
+// 改了一边漏了另一边。
+func (s *Server) prepareRequest(w http.ResponseWriter, r *http.Request, proto string) (*preparedRequest, bool) {
+	raw, body, ok := readJSONBodyChecked(w, r)
+	if !ok {
+		return nil, false
 	}
-	if resp.Status == 502 || resp.Status == 503 || resp.Status == 504 {
-		breaker.RecordFailure()
+	// 客户端可在 JSON 体里用 session_id / session 覆盖会话 id。值必须和请求
+	// 头里的会话 id 走同一套校验：含换行会让上游请求头非法（Go 的 HTTP 客户端
+	// 直接拒发，代理返回 502 并把失败计进熔断器），超长值会撑大内存与指标库。
+	// 不合法的覆盖值直接忽略，按指纹定键。
+	override, _ := body["session_id"].(string)
+	if override == "" {
+		override, _ = body["session"].(string)
+	}
+	override = session.ValidAffinity(override)
+	// 两个字段都删掉再转发：留着只会让上游困惑，而它们是客户端本地约定。
+	// 只有确实存在时才重新序列化，其余请求原样转发 raw 字节。
+	modified := false
+	if _, has := body["session_id"]; has {
+		delete(body, "session_id")
+		modified = true
+	}
+	if _, has := body["session"]; has {
+		delete(body, "session")
+		modified = true
+	}
+
+	p := &preparedRequest{raw: raw, body: body}
+	p.stream, _ = body["stream"].(bool)
+	p.model, _ = body["model"].(string)
+	if proto == usage.ProtoGoogle {
+		suffix, _ := googlePathSuffix(r.URL.Path)
+		p.google = parseGoogleRequest(suffix, body, r.URL.Query())
+		p.stream = p.google.stream
+		if p.google.model != "" {
+			p.model = p.google.model
+		}
+	}
+	switch proto {
+	case usage.ProtoResponses:
+		p.view = session.ResponsesView(body)
+	case usage.ProtoMessages:
+		p.view = session.MessagesView(body)
+	case usage.ProtoGoogle:
+		p.view = googleView(p.google.suffix, body)
+	default:
+		p.view, _ = body["messages"].([]any)
+	}
+	p.mod = session.ScanModalities(p.view)
+	if override != "" {
+		p.sid, p.mlen, p.sig = override, -1, nil
 	} else {
-		breaker.RecordSuccess()
+		p.sig = s.reg.BuildSig(p.view)
+		// 客户端声明的会话归属: conv 模式用它定键（纯函数，重启/改写都不换
+		// 命名空间）；其余模式忽略它，行为与改动前一致。
+		p.sid, p.mlen = s.reg.Resolve(p.sig, p.model, session.Affinity(r.Header))
 	}
-	ctype := resp.Header.Get("Content-Type")
-	if ctype == "" {
-		ctype = "application/json"
+	p.payload = raw
+	if modified {
+		payload, mErr := marshalJSONNoEscape(body)
+		if mErr != nil {
+			s.writeErr(w, 500, "internal error: body marshal failed: "+mErr.Error(),
+				"server_error")
+			return nil, false
+		}
+		p.payload = payload
 	}
-	s.writeRaw(w, resp.Status, data, ctype, nil)
+	return p, true
 }
 
 // handleCountTokens 透明转发 /v1/messages/count_tokens，不记账。
@@ -222,37 +353,14 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	raw, body, ok := readJSONBodyChecked(w, r)
+	prep, ok := s.prepareRequest(w, r, usage.ProtoMessages)
 	if !ok {
 		return
 	}
-	// 只有真的剥离了客户端扩展字段才需要重新编码；否则原样转发 raw。
-	modified := false
-	if _, has := body["session_id"]; has {
-		delete(body, "session_id")
-		modified = true
-	}
-	if _, has := body["session"]; has {
-		delete(body, "session")
-		modified = true
-	}
-	view := session.MessagesView(body)
-	sig := s.reg.BuildSig(view)
-	model, _ := body["model"].(string)
-	sid, _ := s.reg.Resolve(sig, model, session.Affinity(r.Header))
-	payload := raw
-	if modified {
-		var mErr error
-		payload, mErr = marshalJSONNoEscape(body)
-		if mErr != nil {
-			s.writeErr(w, 400, "invalid json: "+mErr.Error(), "invalid_request_error")
-			return
-		}
-	}
 	endpoint := strings.TrimRight(s.opts.Endpoints.Messages, "/") + "/count_tokens"
 	// count_tokens 是 Messages 协议族的一员, 同样需要 anthropic-version。
-	s.forwardTransparent(w, r, caller, sid, "count_tokens", "POST", endpoint,
-		endpoint, payload, usage.ProtoMessages)
+	s.forwardTransparent(w, r, caller, prep.sid, "count_tokens", "POST", endpoint,
+		endpoint, prep.payload, usage.ProtoMessages)
 }
 
 // protocolHeaders 是唯一允许从下游透传到上游的请求头白名单。
@@ -362,66 +470,13 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 	if !ok {
 		return
 	}
-	raw, body, ok := readJSONBodyChecked(w, r)
+	prep, ok := s.prepareRequest(w, r, proto)
 	if !ok {
 		return
 	}
-
-	// 计时：tStart 覆盖"收到请求 -> 准备发往上游"这一段（读体 + 解析 + 会话
-	// 识别 + 诊断比对 + 序列化）。它和上游耗时是两回事 —— 排查慢请求时，先要
-	// 区分"慢在我们自己"还是"慢在上游"。
-	override, _ := body["session_id"].(string)
-	if override == "" {
-		override, _ = body["session"].(string)
-	}
-	// 两个字段都删掉再转发：留着只会让上游困惑，而它们是客户端本地约定。
-	// 只有确实存在时才重新序列化，其余请求原样转发 raw 字节。
-	modified := false
-	if _, has := body["session_id"]; has {
-		delete(body, "session_id")
-		modified = true
-	}
-	if _, has := body["session"]; has {
-		delete(body, "session")
-		modified = true
-	}
-
-	stream, _ := body["stream"].(bool)
-	model, _ := body["model"].(string)
-	var googleInfo googleReqInfo
-	if proto == usage.ProtoGoogle {
-		suffix, _ := googlePathSuffix(r.URL.Path)
-		googleInfo = parseGoogleRequest(suffix, body, r.URL.Query())
-		stream = googleInfo.stream
-		if googleInfo.model != "" {
-			model = googleInfo.model
-		}
-	}
-
-	var view []any
-	switch proto {
-	case usage.ProtoResponses:
-		view = session.ResponsesView(body)
-	case usage.ProtoMessages:
-		view = session.MessagesView(body)
-	case usage.ProtoGoogle:
-		view = googleView(googleInfo.suffix, body)
-	default:
-		view, _ = body["messages"].([]any)
-	}
-	mod := session.ScanModalities(view)
-
-	var sig []string
-	var sid string
-	var mlen int
-	if strings.TrimSpace(override) != "" {
-		sid, mlen, sig = strings.TrimSpace(override), -1, nil
-	} else {
-		sig = s.reg.BuildSig(view)
-		// 客户端声明的会话归属: conv 模式用它定键（纯函数，重启/改写都不换
-		// 命名空间）；其余模式忽略它，行为与改动前一致。
-		sid, mlen = s.reg.Resolve(sig, model, session.Affinity(r.Header))
-	}
+	raw, body := prep.raw, prep.body
+	stream, model, view, mod := prep.stream, prep.model, prep.view, prep.mod
+	sig, sid, mlen := prep.sig, prep.sid, prep.mlen
 
 	// 凭据: 访问鉴权已经在读体之前通过，这里只按会话 id 选上游 key。必须放
 	// 在会话 id 之后 —— 负载均衡模式按会话做粘性映射，挑 key 需要 sid。每个
@@ -431,17 +486,10 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 		return
 	}
 
-	// 缓存诊断: 与同会话上一轮比对，找出前缀在哪一条分叉。只在能看到完整
-	// 消息时有效（override 模式没有 sig，跳过）。关键: 这里传的是**原始字节
-	// 指纹**，不是会话指纹 —— 会话指纹会把时间戳归一化掉，恰好掩盖"因为时间
-	// 变了所以上游 miss"这个最常见的缓存破坏原因。
-	var diag *cachediag.Result
-	if len(sig) > 0 && s.diag != nil {
-		diag = s.diag.Compare(sid, s.diag.RawSig(view), view, model)
-	}
-
 	// 流式必须显式要 usage，否则拿不到 token / 缓存数据。只有 chat 协议有这个
 	// 字段；responses 的用量默认就在终止事件里，塞进去会被上游以"未知参数"拒绝。
+	// 放在熔断 Allow 之前：任何可能提前返回的失败都不能占着半开探测名额。
+	payload := prep.payload
 	if stream && proto == usage.ProtoChat {
 		so, _ := body["stream_options"].(map[string]any)
 		already := false
@@ -456,24 +504,62 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 			}
 			so["include_usage"] = true
 			body["stream_options"] = so
-			modified = true
-		}
-	}
-
-	// 没有改写就逐字节转发原始请求体；改写时也用 UseNumber 解析过的 map，
-	// 大整数（>2^53）不会经过 float64 失真。
-	payload := raw
-	if modified {
-		var mErr error
-		payload, mErr = marshalJSONNoEscape(body)
-		if mErr != nil {
-			s.writeErr(w, 500, "internal error: body marshal failed: "+mErr.Error(),
-				"server_error")
-			return
+			// body 改过，重新序列化覆盖 prepareRequest 里基于旧 body 的 payload。
+			var mErr error
+			payload, mErr = marshalJSONNoEscape(body)
+			if mErr != nil {
+				s.writeErr(w, 500, "internal error: body marshal failed: "+mErr.Error(),
+					"server_error")
+				return
+			}
 		}
 	}
 
 	rid := newRID()
+	endpoint := s.endpointFor(proto)
+	breakerKey := endpoint
+	if proto == usage.ProtoGoogle {
+		breakerKey = strings.TrimRight(s.opts.Endpoints.Google, "/")
+		endpoint = googleUpstreamURL(s.opts.Endpoints.Google, prep.google.suffix, r.URL.RawQuery)
+	}
+	breaker := s.client.BreakerFor(breakerKey)
+	// 熔断: 上游整体不可用时快速失败，不让每个请求都排队撞满超时。放在 key
+	// 已选定之后 —— 面板能看到这条 503，也能正确归账到当时选中的 key。
+	// Retry-After 让守规矩的客户端自己退避。
+	//
+	// 被熔断拒绝的请求不会真正发到上游，因此不能更新缓存诊断基线（否则会把
+	// “上一轮时间”刷新成现在，后续本来应归因为空闲过期的场景会被误判成前缀
+	// 被破坏）。这里只落一条 503 记录供面板与导出归账。
+	if allowed, wait := breaker.Allow(); !allowed {
+		retry := int(wait.Seconds() + 0.5)
+		if retry < 1 {
+			retry = 1
+		}
+		msg := fmt.Sprintf("upstream temporarily unavailable, retry in %ds", retry)
+		t0 := time.Now()
+		rowid := s.store.Begin(store.BeginArgs{
+			RID: rid, Model: model, Stream: stream, Protocol: proto, SID: sid,
+			MatchLen: mlen, ImageCount: mod.Count, AudioCount: mod.AudioCount,
+			VideoCount: mod.VideoCount, Modalities: mod.Labels, Caller: acq.Caller,
+			KeyID: acq.Kid, Agent: session.AgentType(r.Header),
+		})
+		s.store.Finish(rowid, store.FinishArgs{Status: 503,
+			DurationMs: msSince(t0), Error: msg, KeyID: acq.Kid})
+		s.writeJSON(w, 503, map[string]any{"error": map[string]any{
+			"type": "upstream_unavailable", "message": msg}},
+			map[string]string{"Retry-After": fmt.Sprintf("%d", retry)})
+		return
+	}
+
+	// 缓存诊断: 与同会话上一轮比对，找出前缀在哪一条分叉。只在能看到完整
+	// 消息时有效（override 模式没有 sig，跳过）。关键: 这里传的是**原始字节
+	// 指纹**，不是会话指纹 —— 会话指纹会把时间戳归一化掉，恰好掩盖"因为时间
+	// 变了所以上游 miss"这个最常见的缓存破坏原因。
+	var diag *cachediag.Result
+	if len(sig) > 0 && s.diag != nil {
+		diag = s.diag.Compare(sid, s.diag.RawSig(view), view, model)
+	}
+
 	// 面板上的三个分类标签。口径都是为了拆账"这笔钱花在哪":
 	//   agent    —— 客户端声明的形态 (main / subagent / team / compacting)
 	//   first    —— 该会话的第一条请求, cached=0 是必然, 不该算 miss
@@ -484,6 +570,10 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 	// idle_min 不在这里写：此时还不知道本轮是否真的判成"空闲过期"，只有
 	// verdict 落定后（finishDiag）确认 Idle 才写回，避免重启后正常命中的
 	// 请求被面板/analyze 误标成"缓存已过期"。
+	//
+	// 计时：tStart 覆盖"收到请求 -> 准备发往上游"这一段（读体 + 解析 + 会话
+	// 识别 + 诊断比对 + 序列化）。它和上游耗时是两回事 —— 排查慢请求时，先要
+	// 区分"慢在我们自己"还是"慢在上游"。
 	truncated := diag != nil && diag.Truncated
 	compressed := diag != nil && diag.Compressed
 	rowid := s.store.Begin(store.BeginArgs{
@@ -506,30 +596,6 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 			line += " " + hint
 		}
 		s.log.Emit(line, logx.LevelDebug)
-	}
-
-	endpoint := s.endpointFor(proto)
-	breakerKey := endpoint
-	if proto == usage.ProtoGoogle {
-		breakerKey = strings.TrimRight(s.opts.Endpoints.Google, "/")
-		endpoint = googleUpstreamURL(s.opts.Endpoints.Google, googleInfo.suffix, r.URL.RawQuery)
-	}
-	breaker := s.client.BreakerFor(breakerKey)
-	// 熔断: 上游整体不可用时快速失败，不让每个请求都排队撞满超时。放在 key
-	// 已选定、rowid 已建之后 —— 面板能看到这条 503，也能正确归账到当时选中的
-	// key。Retry-After 让守规矩的客户端自己退避。
-	if allowed, wait := breaker.Allow(); !allowed {
-		retry := int(wait.Seconds() + 0.5)
-		if retry < 1 {
-			retry = 1
-		}
-		msg := fmt.Sprintf("upstream temporarily unavailable, retry in %ds", retry)
-		s.store.Finish(rowid, store.FinishArgs{Status: 503,
-			DurationMs: msSince(t0), Error: msg, KeyID: acq.Kid})
-		s.writeJSON(w, 503, map[string]any{"error": map[string]any{
-			"type": "upstream_unavailable", "message": msg}},
-			map[string]string{"Retry-After": fmt.Sprintf("%d", retry)})
-		return
 	}
 
 	maxAttempts := 1
@@ -620,7 +686,8 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 
 		s.store.Finish(rowid, store.FinishArgs{Status: resp.Status,
 			DurationMs: msSince(t0), Error: errText, KeyID: acq.Kid})
-		s.writeRaw(w, resp.Status, detail, "application/json; charset=utf-8", nil)
+		s.writeRaw(w, resp.Status, detail, "application/json; charset=utf-8",
+			upstreamRespHeaders(resp.Header))
 		return
 	}
 
@@ -704,12 +771,15 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 		s.noteSuccess(breaker, acq, resp.Status)
 		s.store.Finish(rowid, store.FinishArgs{Status: resp.Status,
 			DurationMs: el, TTFTms: &ttft, GenMs: &gen, Usage: u, KeyID: acq.Kid})
-		s.finishDiag(rowid, diag, u, &ttft, el, resp.Status, tim, rid)
-		s.writeRaw(w, resp.Status, data, ctype, nil)
+		s.finishDiag(rowid, diag, u, &ttft, el, tim, rid)
+		s.writeRaw(w, resp.Status, data, ctype, upstreamRespHeaders(resp.Header))
 		return
 	}
 
 	// -- 流式: 先把响应头刷给客户端，再逐块转发 --
+	for k, v := range upstreamRespHeaders(resp.Header) {
+		w.Header().Set(k, v)
+	}
 	w.Header().Set("Content-Type", ctype)
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
@@ -721,6 +791,9 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 
 	var ttft *float64
 	tail := make([]byte, 0, 16384)
+	// Anthropic 的 message_start 在流开头，长流里会滑出 16KB 尾窗；单独留
+	// 下首段给 usage 解析合并输入/缓存 token（其它协议用不到，不额外占内存）。
+	head := make([]byte, 0, 4096)
 	probe := make([]byte, 0, 4096)
 	seen := false
 	// 最后一个"有内容"的行到达的时刻。解码速度的分母用它，而不是请求结束的
@@ -798,6 +871,13 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 			if len(tail) > 16384 {
 				tail = append(tail[:0], tail[len(tail)-16384:]...)
 			}
+			if proto == usage.ProtoMessages && len(head) < 16384 {
+				n := 16384 - len(head)
+				if len(chunk) < n {
+					n = len(chunk)
+				}
+				head = append(head, chunk[:n]...)
+			}
 			if term, _ := deliveredScan.feed(chunk); term {
 				deliveredFinish = true
 			}
@@ -816,12 +896,12 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 		if deliveredFinish {
 			endMs := msSince(t0)
 			gen := genMs()
-			u := usage.ScanUsage(tail, proto)
+			u := usage.ScanStreamUsage(head, tail, proto)
 			s.noteSuccess(breaker, acq, resp.Status)
 			s.store.Finish(rowid, store.FinishArgs{Status: resp.Status,
 				DurationMs: endMs, TTFTms: ttft, GenMs: &gen, Usage: u, KeyID: acq.Kid})
 			tim.genMs = &gen
-			s.finishDiag(rowid, diag, u, ttft, endMs, resp.Status, tim, rid)
+			s.finishDiag(rowid, diag, u, ttft, endMs, tim, rid)
 			s.log.Emit(fmt.Sprintf("[DONE] %s 终止帧已送达, 客户端提前关流按成功记 (in=%d out=%d)",
 				rid, u.PromptTokens, u.OutputTokens), logx.LevelDebug)
 			return
@@ -865,12 +945,12 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 	// 不钳位: 除以 0 的风险已经在 Finish 里按 minGenMsForTPS 处理，如实记录
 	// 让 0.4ms 在数据里就长得像 0.4ms。
 	gen := genMs()
-	u := usage.ScanUsage(tail, proto)
+	u := usage.ScanStreamUsage(head, tail, proto)
 	s.noteSuccess(breaker, acq, resp.Status)
 	s.store.Finish(rowid, store.FinishArgs{Status: resp.Status,
 		DurationMs: endMs, TTFTms: ttft, GenMs: &gen, Usage: u, KeyID: acq.Kid})
 	tim.genMs = &gen
-	s.finishDiag(rowid, diag, u, ttft, endMs, resp.Status, tim, rid)
+	s.finishDiag(rowid, diag, u, ttft, endMs, tim, rid)
 }
 
 // noteSuccess 在响应完整结束后才记成功：key 的"待验证"转正与熔断器

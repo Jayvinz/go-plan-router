@@ -40,13 +40,6 @@ type Usage struct {
 	BillingSource   string   `json:"billing_source"`
 }
 
-// Empty 判断是否什么都没解析到。
-func (u Usage) Empty() bool {
-	return u.PromptTokens == 0 && u.CachedTokens == 0 && u.OutputTokens == 0 &&
-		u.ReasoningTokens == 0 && u.CostUSD == nil && u.ListCostUSD == nil &&
-		u.AllowanceUSD == nil && u.BillingSource == ""
-}
-
 func num(v any) (float64, bool) {
 	switch x := v.(type) {
 	case float64:
@@ -431,12 +424,73 @@ func listOf(v any) []any {
 	return nil
 }
 
+// scanMessagesUsage 合并 Anthropic 流式里的两份 usage。
+//
+// 标准 Anthropic 格式里 message_start 的 message.usage 带 input_tokens /
+// cache_read_input_tokens / cache_creation_input_tokens，而尾部 message_delta
+// 的 usage 通常只有 output_tokens。只从尾部倒着取第一条 usage 帧会把输入
+// 与缓存字段记成 0。这里正序扫一遍并合并：数值字段以后出现的**非零**值为准，
+// 其余字段以后出现者为准（这样 message_delta 若带了完整 usage 仍优先）。
+func scanMessagesUsage(lines [][]byte) Usage {
+	merged := map[string]any{}
+	for _, raw := range lines {
+		line := bytes.TrimSpace(raw)
+		if !bytes.HasPrefix(line, []byte("data:")) {
+			continue
+		}
+		payload := bytes.TrimSpace(line[5:])
+		if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
+			continue
+		}
+		var d map[string]any
+		if err := json.Unmarshal(payload, &d); err != nil {
+			continue
+		}
+		for _, u := range []map[string]any{
+			mapOf(mapOf(d["message"])["usage"]),
+			mapOf(d["usage"]),
+		} {
+			for k, v := range u {
+				if _, exists := merged[k]; exists {
+					if f, ok := num(v); ok && f == 0 {
+						continue
+					}
+				}
+				merged[k] = v
+			}
+		}
+	}
+	if len(merged) == 0 {
+		return Usage{}
+	}
+	return FromObject(map[string]any{"usage": merged}, ProtoMessages)
+}
+
+// ScanStreamUsage 在 ScanUsage 的基础上额外接收流的首段 head。
+//
+// Anthropic Messages 的 message_start（带 input/cache token）在流的最开头，
+// 长回复里它早已滑出 16KB 尾窗，只靠 tail 仍然会把输入与缓存记成 0。这里把
+// head 与 tail 拼起来交给 ScanUsage；两段有重叠（短流）也无妨，合并规则对
+// 重复的 usage 字段是幂等的。其余协议的用量都在尾部，忽略 head。
+func ScanStreamUsage(head, tail []byte, proto string) Usage {
+	if proto != ProtoMessages || len(head) == 0 {
+		return ScanUsage(tail, proto)
+	}
+	combined := make([]byte, 0, len(head)+len(tail))
+	combined = append(combined, head...)
+	combined = append(combined, tail...)
+	return ScanUsage(combined, proto)
+}
+
 // ScanUsage 从流的尾部（最后 16KB）倒着找 usage 结算帧。
 func ScanUsage(tail []byte, proto string) Usage {
 	if len(tail) == 0 {
 		return Usage{}
 	}
 	lines := bytes.Split(tail, []byte("\n"))
+	if proto == ProtoMessages {
+		return scanMessagesUsage(lines)
+	}
 	for i := len(lines) - 1; i >= 0; i-- {
 		raw := bytes.TrimSpace(lines[i])
 		if !bytes.HasPrefix(raw, []byte("data:")) {
@@ -451,17 +505,6 @@ func ScanUsage(tail []byte, proto string) Usage {
 			continue
 		}
 		switch proto {
-		case ProtoMessages:
-			// 用量分两处：message_start 的 message.usage 只有 token，
-			// message_delta 的 usage 才是完整那份（含 cost / opencode 块）。
-			// 从尾部倒着找，先命中的就是 message_delta。
-			if u := mapOf(d["usage"]); len(u) > 0 {
-				return FromObject(map[string]any{"usage": u}, proto)
-			}
-			if u := mapOf(mapOf(d["message"])["usage"]); len(u) > 0 {
-				return FromObject(map[string]any{"usage": u}, proto)
-			}
-			continue
 		case ProtoResponses:
 			// responses 的用量挂在事件里：终止帧形如
 			// {"type":"response.completed","response":{"usage":{...}}}。

@@ -365,7 +365,7 @@ func TestHTTP2StreamIdleTimeoutEnforced(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got []string
-	err = c.Stream(resp.Body, 80*time.Millisecond, func(chunk []byte) error {
+	err = c.StreamCoalesced(resp.Body, 80*time.Millisecond, 0, nil, func(chunk []byte) error {
 		got = append(got, string(chunk))
 		return nil
 	})

@@ -94,7 +94,35 @@ jobs:
             **关于版本号**：`v1.0.0` 是改名 `simple-llm-router` 后的第一个正式
             版本；`v1.1.0` 新增上游 HTTP/2 多路复用与 HTTP/3 (QUIC) 开关；`v1.2.0`
             新增 Google Gemini 原生 v1beta 接口原样转发；`v1.3.0` 新增 Command Code
-            Provider API 支持与 HTTP/2 大请求分流。
+            Provider API 支持与 HTTP/2 大请求分流；`v1.4.0` 是按全仓审计做的
+            稳定性与统计正确性修复。
+
+            **v1.4.0 主要更新**：
+            - Anthropic 流式 usage 正确合并：`message_start.message.usage` 的输入
+              与缓存 token 与 `message_delta.usage` 的输出 token 合并统计，长流里
+              首帧滑出 16KB 尾窗时也单独保留流首段（此前只取最后一条 usage 帧，
+              流式 Claude 请求的输入/缓存会被记成 0）。
+            - 透明转发接口（`count_tokens`、Google `countTokens`/`models`/`embed`）
+              与 `/v1/models` 现在会把 401/402/403/429 回报给 key 池并在可用 key
+              间重试，坏 key 不再被反复使用；`/v1/models` 与后台目录同步共用同一
+              套拉取实现。
+            - 请求体里的 `session_id` / `session` 覆盖值按会话头同一规则校验（可
+              打印 ASCII、≤256 字符），畸形值直接忽略，避免非法请求头触发 502 并
+              误伤熔断器。
+            - 上游响应头按白名单透传：`Retry-After`、`request-id`、`x-request-id`、
+              `anthropic-ratelimit-*`、`x-ratelimit-*`（含流式与错误响应）。
+            - 建连超时改为 DNS + TCP + 代理握手 + TLS 共用一个 `ConnectTimeout`
+              截止时间（此前三段各自计时，最坏 3×）；连接就绪后清除 deadline。
+              新增 `https://` 代理（先与代理 TLS 握手再 CONNECT）；代理协议与端口
+              严格校验，非法值告警并按未配置处理。
+            - 会话签名缓存的大内容阈值从 64KB 降到 1KB（超过换 SHA-256 摘要，
+              `tool_calls` 同样收敛），长期运行内存不再随会话增长到 GB 级；
+              `first-user` 模式正确区分新会话与复用。
+            - key 状态落库改为后台 goroutine 合并快照异步写，不再在 key 池互斥锁
+              内等 SQLite 事务；启动阶段 `http.Server` 提前构造消除竞态；被熔断
+              拒绝的请求不再刷新缓存诊断基线；缓存诊断结果更可信。
+            - 日志轮转补充表驱动测试；`endpoints.go` 四个 URL 推导函数抽出公共
+              解析；主转发与 `count_tokens` 共用请求前段；删除约 43 行死代码。
 
             **v1.3.0 主要更新**：
             - 新增 Command Code Provider API 支持：`auto` 按 host `commandcode.ai`

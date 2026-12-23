@@ -133,30 +133,59 @@ func EndpointsFromBase(base string, p Provider) Endpoints {
 	}
 }
 
-func replaceEndpointLeaf(raw, leaf string) string {
+// chatLeafSuffixes 是从完整 chat 地址里剥掉叶子时认得的后缀。
+var chatLeafSuffixes = []string{"/chat/completions", "/completions"}
+
+// endpointURL 是四个 URL 推导函数共用的前段：解析 URL、去掉尾斜杠、剥掉
+// 已知的 chat 叶子后缀。四个函数各自只保留自己的路径变换规则。
+type endpointURL struct {
+	u        *url.URL
+	path     string
+	stripped bool
+}
+
+func parseEndpointURL(raw string, extraSuffixes ...string) (endpointURL, bool) {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return raw
+		return endpointURL{}, false
 	}
 	path := strings.TrimRight(u.Path, "/")
-	cut := 0
-	for _, suffix := range []string{"/chat/completions", "/completions"} {
+	e := endpointURL{u: u, path: path}
+	suffixes := append(append([]string{}, chatLeafSuffixes...), extraSuffixes...)
+	for _, suffix := range suffixes {
 		if strings.HasSuffix(path, suffix) {
-			cut = len(suffix)
+			e.path = path[:len(path)-len(suffix)]
+			e.stripped = true
 			break
 		}
 	}
-	if cut > 0 {
-		path = path[:len(path)-cut] + "/" + leaf
-	} else if head, last := splitLastSegment(path); last != "" {
-		path = head + "/" + leaf
-	} else {
-		path = path + "/" + leaf
-	}
-	out := *u
-	out.Path = path
+	return e, true
+}
+
+func (e endpointURL) String(clearQuery bool) string {
+	out := *e.u
+	out.Path = e.path
 	out.RawPath = ""
+	if clearQuery {
+		out.RawQuery = ""
+		out.Fragment = ""
+	}
 	return out.String()
+}
+
+func replaceEndpointLeaf(raw, leaf string) string {
+	e, ok := parseEndpointURL(raw)
+	if !ok {
+		return raw
+	}
+	if e.stripped {
+		e.path = e.path + "/" + leaf
+	} else if head, last := splitLastSegment(e.path); last != "" {
+		e.path = head + "/" + leaf
+	} else {
+		e.path = e.path + "/" + leaf
+	}
+	return e.String(false)
 }
 
 func splitLastSegment(path string) (string, string) {
@@ -184,29 +213,19 @@ func SiblingURL(raw, leaf string) string {
 // anthropic，叶子 chat/completions -> messages。只换叶子会得到
 // .../openai/v1/messages，上游 404。
 func MessagesURL(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
+	e, ok := parseEndpointURL(raw, "/messages")
+	if !ok {
 		return raw
 	}
-	path := strings.TrimRight(u.Path, "/")
-	for _, suffix := range []string{"/chat/completions", "/completions", "/messages"} {
-		if strings.HasSuffix(path, suffix) {
-			path = path[:len(path)-len(suffix)]
-			break
-		}
-	}
-	segs := strings.Split(path, "/")
+	segs := strings.Split(e.path, "/")
 	for i := len(segs) - 1; i >= 0; i-- {
 		if segs[i] == "openai" {
 			segs[i] = "anthropic"
 			break
 		}
 	}
-	path = strings.TrimRight(strings.Join(segs, "/"), "/") + "/messages"
-	out := *u
-	out.Path = path
-	out.RawPath = ""
-	return out.String()
+	e.path = strings.TrimRight(strings.Join(segs, "/"), "/") + "/messages"
+	return e.String(false)
 }
 
 // GoogleURL 从 chat 端点推出 Google 原生 v1beta 的根地址。
@@ -215,22 +234,11 @@ func MessagesURL(raw string) string {
 // <prefix>/google/v1beta；通用服务商则是 <prefix>/v1/chat/completions ->
 // <prefix>/v1beta。只换叶子会得到 .../openai/v1beta，上游 404。
 func GoogleURL(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
+	e, ok := parseEndpointURL(raw)
+	if !ok {
 		return raw
 	}
-	path := strings.TrimRight(u.Path, "/")
-	cut := 0
-	for _, suffix := range []string{"/chat/completions", "/completions"} {
-		if strings.HasSuffix(path, suffix) {
-			cut = len(suffix)
-			break
-		}
-	}
-	if cut > 0 {
-		path = path[:len(path)-cut]
-	}
-	segs := strings.Split(path, "/")
+	segs := strings.Split(e.path, "/")
 	swapped := false
 	for i := len(segs) - 1; i >= 0; i-- {
 		if segs[i] == "openai" {
@@ -239,7 +247,7 @@ func GoogleURL(raw string) string {
 			break
 		}
 	}
-	path = strings.TrimRight(strings.Join(segs, "/"), "/")
+	path := strings.TrimRight(strings.Join(segs, "/"), "/")
 	switch {
 	case swapped && strings.HasSuffix(path, "/v1"):
 		path = strings.TrimSuffix(path, "/v1") + "/v1beta"
@@ -253,12 +261,8 @@ func GoogleURL(raw string) string {
 	default:
 		path += "/v1beta"
 	}
-	out := *u
-	out.Path = path
-	out.RawPath = ""
-	out.RawQuery = ""
-	out.Fragment = ""
-	return out.String()
+	e.path = path
+	return e.String(true)
 }
 
 // ModelsURL 从 chat 端点推出同主机的模型目录端点。
@@ -267,26 +271,12 @@ func GoogleURL(raw string) string {
 // <prefix>/v1/models。OpenCode 自己那套目录少一层 openai，那是它独有的结构，
 // 所以只在完全没改地址时才用写死的默认值。
 func ModelsURL(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
+	e, ok := parseEndpointURL(raw)
+	if !ok {
 		return raw
 	}
-	path := strings.TrimRight(u.Path, "/")
-	cut := 0
-	for _, suffix := range []string{"/chat/completions", "/completions"} {
-		if strings.HasSuffix(path, suffix) {
-			cut = len(suffix)
-			break
-		}
-	}
-	if cut > 0 {
-		path = path[:len(path)-cut]
-	}
-	path += "/models"
-	out := *u
-	out.Path = path
-	out.RawPath = ""
-	return out.String()
+	e.path += "/models"
+	return e.String(false)
 }
 
 // ResolveProvider 在 auto 时按上游地址推断，否则返回显式值。

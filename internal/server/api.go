@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -9,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Jayvinz/simple-llm-router/internal/config"
+	"github.com/Jayvinz/simple-llm-router/internal/keypool"
 	"github.com/Jayvinz/simple-llm-router/internal/usage"
 )
 
@@ -244,57 +244,54 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	// 先选 key 再拿熔断探测名额。反过来（先 Allow 再 pickKey）时，如果池里
 	// 没有可用 key，代码会跳过上游请求直接回本地缓存，探测名额永远不释放，
 	// 熔断器卡死在 half_open+probing，之后所有请求都 503 直到重启。
-	key := ""
-	if e := s.pickKey("").Entry; e != nil {
-		key = e.Key
+	var entry *keypool.Entry
+	if s.keys != nil {
+		entry = s.keys.Pick("", nil)
 	}
-	if key != "" {
+	if entry != nil && s.catalog != nil {
 		if allowed, _ := breaker.Allow(); allowed {
-			headers := map[string]string{
-				"Authorization":   "Bearer " + key,
-				"Accept":          "application/json",
-				"Accept-Encoding": "identity",
-			}
-			for name, value := range s.identityHeaders() {
-				headers[name] = value
-			}
-			resp, err := s.client.Do(r.Context(), "GET", s.opts.Endpoints.Models, nil, headers)
-			if err == nil {
-				data, readErr := s.client.ReadAll(resp.Body, s.opts.TimeoutTTFT)
-				_ = resp.Body.Close()
-				if readErr != nil {
-					// 读 body 失败不能落进下面的"2xx 即成功"分支。
-					if callerCanceled(r, readErr) {
-						breaker.ReleaseProbe()
-					} else {
-						breaker.RecordFailure()
-					}
-				} else if resp.Status >= 200 && resp.Status < 300 {
-					var payload struct {
-						Data []map[string]any `json:"data"`
-					}
-					if json.Unmarshal(data, &payload) == nil {
-						s.store.UpsertModels(payload.Data)
-						breaker.RecordSuccess()
-						s.writeRaw(w, 200, data, "application/json; charset=utf-8", nil)
-						return
-					}
-					// 2xx 但 body 不是预期 JSON：上游活着，只是目录读不了。
-					breaker.RecordSuccess()
-				} else if resp.Status == 502 || resp.Status == 503 || resp.Status == 504 {
-					// 口径和 POST 路径一致：5xx 说明这台上游现在不行，计入熔断；
-					// 4xx（含 key 无效/限流）说明它活着、能回话，反而要重置连续失败，
-					// 否则一个 4xx 夹在几次抖动之间就会误开。
-					breaker.RecordFailure()
+			status, data, err := s.catalog.Pull(r.Context(), entry.Key)
+			switch {
+			case err != nil:
+				if callerCanceled(r, err) {
+					breaker.ReleaseProbe()
 				} else {
-					breaker.RecordSuccess()
+					// 连不上 / 超时 / 读 body 失败 -> 上游确实不健康。
+					// 下游自己取消的那一次不算，不能让它给熔断器记失败。
+					breaker.RecordFailure()
+					if status != 0 && s.keys != nil {
+						s.keys.Report(entry, status, usage.ExtractError(data))
+					}
 				}
-			} else if !callerCanceled(r, err) {
-				// 连不上 / 超时 -> 上游确实不健康。
-				// 下游自己取消的那一次不算，不能让它给熔断器记失败。
+			case status >= 200 && status < 300:
+				// 2xx：上游活着，目录能解析就顺手刷新缓存并直接返回。
+				if items, perr := parseModelList(data); perr == nil {
+					s.store.UpsertModels(items)
+					breaker.RecordSuccess()
+					if s.keys != nil {
+						s.keys.Report(entry, status, "")
+					}
+					s.writeRaw(w, 200, data, "application/json; charset=utf-8", nil)
+					return
+				}
+				// 2xx 但 body 不是预期 JSON：上游活着，只是目录读不了。
+				breaker.RecordSuccess()
+				if s.keys != nil {
+					s.keys.Report(entry, status, "")
+				}
+			case status == 502 || status == 503 || status == 504:
+				// 口径和 POST 路径一致：5xx 说明这台上游现在不行，计入熔断；
+				// 4xx（含 key 无效/限流）说明它活着、能回话，反而要重置连续失败，
+				// 否则一个 4xx 夹在几次抖动之间就会误开。
 				breaker.RecordFailure()
-			} else {
-				breaker.ReleaseProbe()
+				if s.keys != nil {
+					s.keys.Report(entry, status, usage.ExtractError(data))
+				}
+			default:
+				breaker.RecordSuccess()
+				if s.keys != nil {
+					s.keys.Report(entry, status, usage.ExtractError(data))
+				}
 			}
 		}
 	}

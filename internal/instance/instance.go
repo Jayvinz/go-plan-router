@@ -9,7 +9,6 @@ package instance
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"time"
@@ -81,15 +80,6 @@ func (i *Info) Alive() bool {
 		return false
 	}
 	return PidAlive(i.PID)
-}
-
-// Describe 给端口占用报告用的一行摘要。
-func (i *Info) Describe() string {
-	if i == nil {
-		return ""
-	}
-	return fmt.Sprintf("本程序实例 name=%s pid=%d dir=%s db=%s 启动于 %s (v%s)",
-		i.Name, i.PID, i.Dir, i.DB, i.Started, i.Version)
 }
 
 // New 造一份登记；Started 用本地时间，方便直接读。

@@ -182,7 +182,7 @@ func TestHTTP3StreamingWorks(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got []string
-	streamErr := c.Stream(resp.Body, 2*time.Second, func(chunk []byte) error {
+	streamErr := c.StreamCoalesced(resp.Body, 2*time.Second, 0, nil, func(chunk []byte) error {
 		got = append(got, string(chunk))
 		return nil
 	})
@@ -218,7 +218,7 @@ func TestHTTP3StreamIdleTimeoutEnforced(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got []string
-	err = c.Stream(resp.Body, 80*time.Millisecond, func(chunk []byte) error {
+	err = c.StreamCoalesced(resp.Body, 80*time.Millisecond, 0, nil, func(chunk []byte) error {
 		got = append(got, string(chunk))
 		return nil
 	})

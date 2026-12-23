@@ -27,15 +27,17 @@ const (
 	// HTTP/2 多路复用、HTTP/3 (QUIC) 开关与 HTTP/2 探活/写超时；v1.2.0 增加
 	// Google Gemini 原生 v1beta 接口原样转发；v1.3.0 增加 Command Code
 	// Provider API 支持（CommandCode-Session-Id 会话头）与 HTTP/2 大请求分流
-	// （达阈值改走独立 HTTP/1.1 连接池）。Go 重写期间内部用过 6.0.0（承接
+	// （达阈值改走独立 HTTP/1.1 连接池）；v1.4.0 是按全仓审计结果做的稳定性
+	// 与统计正确性修复（流式 usage 合并、透明接口坏 key 淘汰、会话覆盖值校验、
+	// 建连总超时预算、响应头白名单透传等）。Go 重写期间内部用过 6.0.0（承接
 	// Python 版的 5.x），从未对外发布；对外版本线是 v0.1.0（Python 时代）
-	// → v1.0.0 → v1.1.0 → v1.2.0 → v1.3.0，不该出现断层。
-	Version = "1.3.0"
+	// → v1.0.0 → v1.1.0 → v1.2.0 → v1.3.0 → v1.4.0，不该出现断层。
+	Version = "1.4.0"
 	// AppName 是程序标识：写进 /health 的 app 字段，端口探查靠它识别
 	// "这是本程序的实例"（配了口令后匿名 /health 只回 ok+app）。
 	AppName = "simple-llm-router"
 	// UserAgent 是 identity=generic 时打给上游的 UA。
-	UserAgent = "simple-llm-router/1.3"
+	UserAgent = "simple-llm-router/1.4"
 )
 
 // ProxyConfig 描述上游网络代理（只影响打给上游的流量，不影响本机监听）。
@@ -49,16 +51,13 @@ type ProxyConfig struct {
 	Enabled  bool
 }
 
-// ParseProxyConfig 解析 http:// 或 socks5:// 形式的上游代理。
+// parseProxyConfig 解析 http/https/socks5/socks5h 形式的上游代理，并返回
+// 解析告警。
 //
-// 支持两种协议：http(s) 走 CONNECT；socks5/socks5h 走内置握手，域名交给
-// 代理解析（这样代理后面的服务可以只有内网名）。凭据写在 URL 里。
-func ParseProxyConfig(raw string, enabled bool) ProxyConfig {
-	p, _ := parseProxyConfig(raw, enabled)
-	return p
-}
-
-// parseProxyConfig 是 ParseProxyConfig 的实现，额外返回解析告警。
+// 支持的协议：http/https 走 CONNECT（https 会先与代理做 TLS 握手）；socks5/
+// socks5h 走内置握手，域名交给代理解析（这样代理后面的服务可以只有内网名）。
+// 凭据写在 URL 里。不认识的协议或非法端口一律告警并按未配置处理，避免用户
+// 以为配了代理、实际连错协议或静默回落默认端口。
 func parseProxyConfig(raw string, enabled bool) (ProxyConfig, string) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -81,17 +80,31 @@ func parseProxyConfig(raw string, enabled bool) (ProxyConfig, string) {
 	if scheme == "" {
 		scheme = "http"
 	}
+	switch scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return ProxyConfig{}, fmt.Sprintf(
+			"UPSTREAM_PROXY / --upstream-proxy = %q 的协议 %q 不支持 (仅支持 http/https/socks5/socks5h), 按未配置处理",
+			raw, scheme)
+	}
 	p := ProxyConfig{Scheme: scheme, Host: u.Hostname()}
 	defPort := 80
-	if strings.HasPrefix(scheme, "socks") {
+	switch scheme {
+	case "https":
+		defPort = 443
+	case "socks5", "socks5h":
 		defPort = 1080
 		p.IsSOCKS = true
 	}
 	p.Port = defPort
 	if ps := u.Port(); ps != "" {
-		if n, err := strconv.Atoi(ps); err == nil {
-			p.Port = n
+		n, err := strconv.Atoi(ps)
+		if err != nil || n < 1 || n > 65535 {
+			return ProxyConfig{}, fmt.Sprintf(
+				"UPSTREAM_PROXY / --upstream-proxy = %q 的端口 %q 无效 (应为 1~65535), 按未配置处理",
+				raw, ps)
 		}
+		p.Port = n
 	}
 	if u.User != nil {
 		p.User = u.User.Username()

@@ -353,6 +353,37 @@ func (s *Server) noteAuthFail(r *http.Request, msg string) {
 
 // ---- 响应 ----
 
+// upstreamRespHeaders 是允许从上游响应回传给下游的头白名单。
+//
+// 上游 429/503 带的 Retry-After 决定客户端退避节奏；Anthropic 的 request-id
+// 与 *-ratelimit-* 是排障与限流观察唯一能拿到的依据。其余头（Content-Type、
+// Content-Length、Set-Cookie 等）不接受：Content-Type 由我们按实际 body
+// 决定，长度要重新算。
+func upstreamRespHeaders(h http.Header) map[string]string {
+	if len(h) == 0 {
+		return nil
+	}
+	out := map[string]string{}
+	for _, name := range []string{"Retry-After", "request-id", "x-request-id"} {
+		if v := strings.TrimSpace(h.Get(name)); v != "" {
+			out[name] = v
+		}
+	}
+	for name, vals := range h {
+		l := strings.ToLower(name)
+		if strings.HasPrefix(l, "anthropic-ratelimit-") ||
+			strings.HasPrefix(l, "x-ratelimit-") {
+			if v := strings.TrimSpace(strings.Join(vals, ", ")); v != "" {
+				out[name] = v
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func (s *Server) writeRaw(w http.ResponseWriter, code int, body []byte, ctype string, extra map[string]string) {
 	if ctype == "" {
 		ctype = "application/json; charset=utf-8"

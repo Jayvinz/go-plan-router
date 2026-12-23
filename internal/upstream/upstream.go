@@ -586,6 +586,15 @@ func (c *Client) doOnce(ctx context.Context, method, rawURL string,
 		ConnectStart:      func(string, string) { dialStarted = true },
 		TLSHandshakeStart: func() { dialStarted = true },
 		GotConn: func(info httptrace.GotConnInfo) {
+			// DialContext 会为“建连 + 代理握手 + TLS”整体设一个绝对截止
+			// 时间（共用 ConnectTimeout）。连接就绪后必须清掉它，否则后续
+			// 等响应头 / 流式读取会被这个早已过去的 deadline 截断。
+			// HTTP/3 的连接不是 net.Conn（quic-go 的 fakeConn 不支持
+			// SetDeadline，调用会 panic），而且它也不走 proxyDialer 的
+			// 建连预算，跳过。
+			if c.h3 == nil && info.Conn != nil {
+				_ = info.Conn.SetDeadline(time.Time{})
+			}
 			if c.h3 != nil {
 				reused = !dialStarted
 			} else {
@@ -713,12 +722,7 @@ func (c *Client) ReadAll(body io.Reader, idle time.Duration) ([]byte, error) {
 	return buf.Bytes(), err
 }
 
-// Stream 逐块读取流式响应。onChunk 返回错误即停止（客户端断开就是这种）。
-func (c *Client) Stream(body io.Reader, idle time.Duration, onChunk func([]byte) error) error {
-	return streamPump(body, idle, 0, nil, onChunk)
-}
-
-// StreamCoalesced 在 Stream 的基础上，把“终止帧 + 紧随其后的结束块”合并成
+// StreamCoalesced 把“终止帧 + 紧随其后的结束块”合并成
 // 一次回调。
 //
 // 背景：deepseek-v4.1-flash-eco 把 finish_reason 帧和 data: [DONE] 分成两个
@@ -876,34 +880,79 @@ type proxyDialer struct {
 
 func (d *proxyDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	p := d.cfg.Proxy
+	timeout := d.cfg.ConnectTimeout
+	var deadline time.Time
+	dctx := ctx
+	if timeout > 0 {
+		// 建连总预算：DNS + TCP + 代理握手 + TLS 共用同一个截止时间。
+		// 每段各自计时会让最坏耗时变成 3×ConnectTimeout。
+		deadline = time.Now().Add(timeout)
+		var cancel context.CancelFunc
+		dctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	// arm 把手上的连接绑到同一个绝对截止时间上：返回给 net/http 的
+	// Transport 之后就会拿它做 TLS 握手，这一次也要算进总预算。
+	// 连接就绪时由 doOnce 的 GotConn 回调清除（见那里）。
+	arm := func(c net.Conn) {
+		if timeout > 0 {
+			_ = c.SetDeadline(deadline)
+		}
+	}
+	remaining := func() time.Duration {
+		if timeout <= 0 {
+			return timeout
+		}
+		r := time.Until(deadline)
+		if r < time.Millisecond {
+			r = time.Millisecond
+		}
+		return r
+	}
 	if !p.Enabled || p.Host == "" {
-		conn, err := d.base.DialContext(ctx, network, addr)
+		conn, err := d.base.DialContext(dctx, network, addr)
 		if err != nil {
 			return nil, &stageErr{stage: "dial", err: err}
 		}
+		arm(conn)
 		return conn, nil
 	}
 	proxyAddr := net.JoinHostPort(p.Host, strconv.Itoa(p.Port))
-	if p.IsSOCKS {
-		conn, err := d.base.DialContext(ctx, network, proxyAddr)
-		if err != nil {
-			return nil, &stageErr{stage: "proxy_dial", err: err}
-		}
-		if err := socks5Handshake(conn, addr, p, d.cfg.ConnectTimeout); err != nil {
-			_ = conn.Close()
-			return nil, &stageErr{stage: "proxy_socks", err: err}
-		}
-		return conn, nil
-	}
-	conn, err := d.base.DialContext(ctx, network, proxyAddr)
+	conn, err := d.base.DialContext(dctx, network, proxyAddr)
 	if err != nil {
 		return nil, &stageErr{stage: "proxy_dial", err: err}
 	}
-	wrapped, err := httpConnect(conn, addr, p, d.cfg.ConnectTimeout)
+	if timeout > 0 {
+		_ = conn.SetDeadline(deadline)
+	}
+	// https 代理需要先和代理本身做 TLS 握手，否则会把明文 CONNECT 发给
+	// 一个期待 TLS 的端口（表现为莫名断连）。
+	if p.Scheme == "https" {
+		tlsConn := tls.Client(conn, &tls.Config{
+			ServerName: p.Host,
+			MinVersion: tls.VersionTLS12,
+		})
+		if err := tlsConn.HandshakeContext(dctx); err != nil {
+			_ = conn.Close()
+			return nil, &stageErr{stage: "proxy_connect",
+				err: fmt.Errorf("proxy TLS handshake: %w", err)}
+		}
+		conn = tlsConn
+	}
+	if p.IsSOCKS {
+		if err := socks5Handshake(conn, addr, p, remaining()); err != nil {
+			_ = conn.Close()
+			return nil, &stageErr{stage: "proxy_socks", err: err}
+		}
+		arm(conn)
+		return conn, nil
+	}
+	wrapped, err := httpConnect(conn, addr, p, remaining())
 	if err != nil {
 		_ = conn.Close()
 		return nil, &stageErr{stage: "proxy_connect", err: err}
 	}
+	arm(wrapped)
 	return wrapped, nil
 }
 

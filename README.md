@@ -132,7 +132,7 @@ cp /path/to/repo/.env.example .env      # Windows 用 copy
 [proxy] 已配置 1 个上游 key
 [proxy] 下游访问鉴权: 未开启 (仅本机可访问)
 [proxy] 模型目录已同步 12 个
-[proxy] 监听     http://127.0.0.1:45104   (v1.3.0 / sqlite)
+[proxy] 监听     http://127.0.0.1:45104   (v1.4.0 / sqlite)
 [proxy] 实例     opencode-proxy · /home/me/svc/opencode-proxy
 [proxy] 面板     http://127.0.0.1:45104/
 [proxy] 数据库   /home/me/svc/opencode-proxy/metrics.db
@@ -581,8 +581,9 @@ UPSTREAM_PROXY=http://127.0.0.1:7890        # 或 socks5://127.0.0.1:7890
 UPSTREAM_PROXY_ENABLED=1                    # 设 0 临时关掉，不必删地址
 ```
 
-支持 `http://` 与 `socks5://`（域名交给代理解析），带认证写
-`http://user:pass@host:port`。Clash Verge 的 mixed 端口两种协议都通，任选一种。
+支持 `http://`、`https://` 与 `socks5://` / `socks5h://`（域名交给代理解析），
+带认证写 `http://user:pass@host:port`。不支持的协议或非法端口会告警并按未配置
+处理。Clash Verge 的 mixed 端口两种协议都通，任选一种。
 聊天、Responses、Messages、模型目录同步共用这一份配置，连接池照常复用。
 命令行可用 `--upstream-proxy socks5://127.0.0.1:7890` 临时覆盖，
 `--no-upstream-proxy` 临时关闭。

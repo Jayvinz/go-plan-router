@@ -367,7 +367,7 @@ func TestStreamIdleTimeout(t *testing.T) {
 	}()
 	c := newTestClient(config.ProxyConfig{}, time.Second)
 	var got []string
-	err := c.Stream(pr, 80*time.Millisecond, func(chunk []byte) error {
+	err := c.StreamCoalesced(pr, 80*time.Millisecond, 0, nil, func(chunk []byte) error {
 		got = append(got, string(chunk))
 		return nil
 	})
@@ -390,7 +390,7 @@ func TestStreamForwardsAllChunks(t *testing.T) {
 	}()
 	c := newTestClient(config.ProxyConfig{}, time.Second)
 	var sb strings.Builder
-	if err := c.Stream(pr, time.Second, func(chunk []byte) error {
+	if err := c.StreamCoalesced(pr, time.Second, 0, nil, func(chunk []byte) error {
 		sb.Write(chunk)
 		return nil
 	}); err != nil {

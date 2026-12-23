@@ -595,20 +595,6 @@ func (s *Store) PruneBefore(cutoff float64) int64 {
 	return n
 }
 
-// ModelItem 是上游 /v1/models 的一项。
-type ModelItem struct {
-	ID            string
-	Name          string
-	Context       sql.NullInt64
-	MaxOutput     sql.NullInt64
-	Efforts       string
-	InputMods     string
-	SupportsTools int
-	SupportsImage int
-	Family        string
-	GoLimit       sql.NullInt64
-}
-
 // Model 是给面板的模型条目。
 type Model struct {
 	ID            string   `json:"id"`

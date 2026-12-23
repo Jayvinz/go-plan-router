@@ -9,7 +9,7 @@ import (
 )
 
 func TestSplitSpecs(t *testing.T) {
-	got := SplitSpecs("main=oc_sk_aaaa, backup=oc_sk_bbbb\nspare=oc_sk_cccc")
+	got, _ := SplitSpecsWarn("main=oc_sk_aaaa, backup=oc_sk_bbbb\nspare=oc_sk_cccc")
 	if len(got) != 3 {
 		t.Fatalf("应拆出 3 个, 实际 %d: %+v", len(got), got)
 	}
@@ -21,12 +21,12 @@ func TestSplitSpecs(t *testing.T) {
 	}
 
 	// 带 padding 的 key：oc_sk_abc== 不能按第一个 = 切成 label=oc_sk_abc / key==
-	single := SplitSpecs("oc_sk_abc==")
+	single, _ := SplitSpecsWarn("oc_sk_abc==")
 	if len(single) != 1 || single[0].Key != "oc_sk_abc==" || single[0].Label != "" {
 		t.Fatalf("base64 风格 key 被切坏了: %+v", single)
 	}
 	// label 形式下，后半段里再出现的 = 属于 key
-	labeled := SplitSpecs("main=sk-abcdefgh==")
+	labeled, _ := SplitSpecsWarn("main=sk-abcdefgh==")
 	if len(labeled) != 1 || labeled[0].Label != "main" || labeled[0].Key != "sk-abcdefgh==" {
 		t.Fatalf("label 形式下的 padding 被切断: %+v", labeled)
 	}
@@ -285,7 +285,7 @@ func TestSplitSpecsWeights(t *testing.T) {
 		t.Fatalf("第二项解析错误(%% 后缀应被吃掉): %+v", specs[1])
 	}
 	// 不写权重 = 等权（老配置行为不变）
-	plain := SplitSpecs("sk-aaaa1111, sk-bbbb2222")
+	plain, _ := SplitSpecsWarn("sk-aaaa1111, sk-bbbb2222")
 	for _, s := range plain {
 		if s.Weight != 0 {
 			t.Fatalf("未写权重时应留 0 (由 NewEntry 归一为 1), 得到 %+v", s)

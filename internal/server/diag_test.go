@@ -31,12 +31,12 @@ func TestCacheLogLineCarriesRID(t *testing.T) {
 	// 首轮：3 条消息，命中 1500（info 级，只写一行 [CACHE]）。
 	r1 := diag.Compare(sid, []string{"m1", "m2", "m3"}, nil, "m")
 	s.logDiag(r1, usage.Usage{PromptTokens: 2000, CachedTokens: 1500, OutputTokens: 20},
-		&ttft, 500, 200, nil, "c04596b7a9")
+		&ttft, 500, nil, "c04596b7a9")
 
 	// 第二轮：正常追加但 cached 掉到 0，触发报警（alert 级，写 [CACHE] !!!! 多行）。
 	r2 := diag.Compare(sid, []string{"m1", "m2", "m3", "m4", "m5"}, nil, "m")
 	s.logDiag(r2, usage.Usage{PromptTokens: 2000, CachedTokens: 0, OutputTokens: 20},
-		&ttft, 500, 200, nil, "next123456")
+		&ttft, 500, nil, "next123456")
 
 	raw, err := os.ReadFile(path)
 	if err != nil {

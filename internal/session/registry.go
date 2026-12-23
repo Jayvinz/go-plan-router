@@ -78,6 +78,9 @@ type Registry struct {
 	newSessions int
 	reused      int
 	recovered   int
+	// firstSeen 只在 ModeFirstUser 下用来区分“首发”与“续轮”，有界，
+	// 超出后随便淘汰一条（只是统计口径，不影响会话键本身）。
+	firstSeen map[string]struct{}
 
 	sigMu    sync.RWMutex
 	sigCache map[string]string
@@ -102,6 +105,7 @@ func NewRegistry(mode Mode, maxEntries int, strip bool, spool Spool) *Registry {
 		buckets:     map[string][]int{},
 		durable:     map[string]durableMark{},
 		convDurable: map[string]convMark{},
+		firstSeen:   map[string]struct{}{},
 		sigCache:    map[string]string{},
 		sigCap:      20000,
 	}
@@ -146,10 +150,10 @@ func (r *Registry) sigOf(m map[string]any) string {
 	} else {
 		contentKey = jsonCompact(orNil(c))
 	}
-	// 超过 64KB 的内容统一换成摘要进缓存键，字符串和列表一样处理：
-	// 长代码片段 / 长 system prompt / 工具输出在 65KB~256KB 之间时如果原样
-	// 进键，20,000 条缓存最坏能占几个 GB；诊断器还另有一份 Registry。
-	if len(contentKey) > (64 << 10) {
+	// 超过 1KB 的内容统一换成摘要进缓存键，字符串和列表一样处理：缓存上限
+	// 20,000 条，若原样进键，每条约 64KB 时最坏能占 1.3GB，而诊断器还另有
+	// 一份 Registry。换成 32 字节十六进制摘要后最坏只有几十 MB。
+	if len(contentKey) > (1 << 10) {
 		contentKey = "sha:" + SHA(contentKey, 32)
 	}
 	var tcKey string
@@ -158,6 +162,10 @@ func (r *Registry) sigOf(m map[string]any) string {
 			tcKey = ""
 		} else {
 			tcKey = jsonCompact(tc)
+			// 工具调用参数（尤其带大段 JSON 的）同样会很大，按同一规则收敛。
+			if len(tcKey) > (1 << 10) {
+				tcKey = "sha:" + SHA(tcKey, 32)
+			}
 		}
 	}
 	// 键必须覆盖 MsgSignature 用到的全部字段，否则 role+content 相同但
@@ -228,10 +236,22 @@ func (r *Registry) Resolve(sig []string, model, affinity string) (string, int) {
 		if len(head) == 0 {
 			return "ses_" + SHA("empty:"+model, 32), 0
 		}
+		sid := "ses_" + SHA("first:"+strings.Join(head, "|"), 32)
 		r.mu.Lock()
-		r.reused++
+		if _, seen := r.firstSeen[sid]; seen {
+			r.reused++
+		} else {
+			r.newSessions++
+			if len(r.firstSeen) >= 4096 {
+				for k := range r.firstSeen {
+					delete(r.firstSeen, k)
+					break
+				}
+			}
+			r.firstSeen[sid] = struct{}{}
+		}
 		r.mu.Unlock()
-		return "ses_" + SHA("first:"+strings.Join(head, "|"), 32), len(head)
+		return sid, len(head)
 	case ModeOff:
 		r.mu.Lock()
 		r.newSessions++

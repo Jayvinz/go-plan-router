@@ -61,7 +61,8 @@ func LooksLikeQuota(msg string) bool {
 	return false
 }
 
-// SplitSpecs 把 UPSTREAM_API_KEYS 拆成 [(label, key)]。
+// SplitSpecsWarn 把 UPSTREAM_API_KEYS 拆成 [(label, key)]，并返回权重写法的
+// 错误。
 //
 // 支持两种写法，用逗号或换行分隔：
 //
@@ -73,12 +74,6 @@ func LooksLikeQuota(msg string) bool {
 // 然后每一次请求都 401，而错误信息只说是 key 无效 —— 用户完全看不出是
 // 自己那一行写法的锅。所以只在“前缀像标签（且不像 key 的开头）、后半段
 // >= 8 字符、后半段不以 = 开头”时才当作 label=key。
-func SplitSpecs(raw string) []Spec {
-	out, _ := SplitSpecsWarn(raw)
-	return out
-}
-
-// SplitSpecsWarn 同 SplitSpecs，但把权重写法的错误一并返回。
 //
 // 权重写错必须报出来：用户以为配了 40/100 分流，实际按 1/1 平分，
 // 余额还是会被烧穿 —— 这种错静默吞掉最难查。

@@ -404,3 +404,41 @@ func TestAgentTypeAndLineage(t *testing.T) {
 		t.Fatal("Affinity 应 trim")
 	}
 }
+
+func TestFirstUserModeCountsNewAndReused(t *testing.T) {
+	r := NewRegistry(ModeFirstUser, 64, true, nil)
+	msgs := []any{
+		map[string]any{"role": "system", "content": "sys"},
+		map[string]any{"role": "user", "content": "hi"},
+	}
+	sig := r.BuildSig(msgs)
+	sid1, _ := r.Resolve(sig, "m", "")
+	sid2, _ := r.Resolve(sig, "m", "")
+	if sid1 != sid2 {
+		t.Fatalf("同一前缀应得到同一会话: %q != %q", sid1, sid2)
+	}
+	st := r.Stats()
+	if st["new_sessions"] != 1 || st["reused"] != 1 {
+		t.Fatalf("first-user 统计不对: %+v", st)
+	}
+	other := r.BuildSig([]any{
+		map[string]any{"role": "system", "content": "sys2"},
+		map[string]any{"role": "user", "content": "yo"},
+	})
+	_, _ = r.Resolve(other, "m", "")
+	st = r.Stats()
+	if st["new_sessions"] != 2 || st["reused"] != 1 {
+		t.Fatalf("新会话应计入 new_sessions: %+v", st)
+	}
+}
+
+func TestValidAffinity(t *testing.T) {
+	if got := ValidAffinity("  abc-123  "); got != "abc-123" {
+		t.Fatalf("合法会话 id 应 trim 后返回: %q", got)
+	}
+	for _, bad := range []string{"", "a\nb", "a\rb", "null", "UNDEFINED", "中文", strings.Repeat("x", 257)} {
+		if got := ValidAffinity(bad); got != "" {
+			t.Fatalf("非法值 %q 应返回空串, 得到 %q", bad, got)
+		}
+	}
+}

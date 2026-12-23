@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -216,7 +217,11 @@ func TestExportCSV(t *testing.T) {
 	insert(t, s, BeginArgs{RID: "r1", Model: "模型x", Protocol: "messages"},
 		FinishArgs{Status: 200, Usage: usage.Usage{PromptTokens: 10, CachedTokens: 5,
 			OutputTokens: 2}})
-	data := s.ExportCSV(24, "")
+	var buf bytes.Buffer
+	if err := s.WriteCSV(&buf, 24, ""); err != nil {
+		t.Fatalf("WriteCSV: %v", err)
+	}
+	data := buf.Bytes()
 	if !strings.HasPrefix(string(data), "\ufeff") {
 		t.Fatal("CSV 必须带 BOM，否则 Excel 打开中文是乱码")
 	}

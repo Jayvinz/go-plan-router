@@ -1,7 +1,6 @@
 package store
 
 import (
-	"bytes"
 	"database/sql"
 	"encoding/csv"
 	"fmt"
@@ -717,13 +716,6 @@ func (s *Store) WriteCSV(out io.Writer, hours float64, keyID string) error {
 	}
 	w.Flush()
 	return w.Error()
-}
-
-// ExportCSV 是 WriteCSV 的内存版（测试与小数据量调用方用）。
-func (s *Store) ExportCSV(hours float64, keyID string) []byte {
-	var buf bytes.Buffer
-	_ = s.WriteCSV(&buf, hours, keyID)
-	return buf.Bytes()
 }
 
 func round(v float64, digits int) float64 {
