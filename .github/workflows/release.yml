@@ -93,7 +93,30 @@ jobs:
 
             **关于版本号**：`v1.0.0` 是改名 `simple-llm-router` 后的第一个正式
             版本；`v1.1.0` 新增上游 HTTP/2 多路复用与 HTTP/3 (QUIC) 开关；`v1.2.0`
-            新增 Google Gemini 原生 v1beta 接口原样转发。
+            新增 Google Gemini 原生 v1beta 接口原样转发；`v1.3.0` 新增 Command Code
+            Provider API 支持与 HTTP/2 大请求分流。
+
+            **v1.3.0 主要更新**：
+            - 新增 Command Code Provider API 支持：`auto` 按 host `commandcode.ai`
+              （含子域）识别为 `commandcode`（也可显式 `UPSTREAM_PROVIDER=commandcode`），
+              端点拼接与 `generic` 相同（base 写到 `/provider/v1`）；自动发送
+              `CommandCode-Session-Id`（与 `x-opencode-session` 同源的稳定会话 id），
+              满足 2026-12-23 23:59 UTC 起 GOAT / Pro / Max 强制会话头要求，缺失会
+              返回 `400 session_id_required`。`--session-header` / `--no-session-header`
+              / `UPSTREAM_SEND_SESSION_HEADER` 对所有 provider 统一作用于其会话头。
+            - 会话亲和来源扩展：没有 `X-Conversation-ID` 时回退读取客户端自带会话头
+              （`CommandCode-Session-Id`、`X-Claude-Code-Session-Id`、`session-id`、
+              `session_id`、`x-session-affinity`、`x-deepseek-harness-session-id`、
+              `agent-session-id`、`x-session-id`、`x-opencode-session`），同一线程在
+              历史改写后仍保持同一 sid，缓存命中更稳。
+            - HTTP/2 大请求分流：`UPSTREAM_HTTP2=1` 时请求体达到
+              `UPSTREAM_HTTP2_LARGE_MB`（默认 5MB，`--http2-large-mb`；`0` 关闭）的
+              请求改走独立 HTTP/1.1 连接池（独立 TLS 会话缓存，避免复用按 h2 ALPN
+              协商的会话），不与其他流共享 h2 连接，几十 MB 的大图上传不拖慢并发
+              小请求。
+            - 会话头与身份头关系、启动横幅（显示实际会话头名）、配置解析与测试同步
+              清理；新增服务端连接来源断言测试覆盖 chat / count_tokens / Google
+              countTokens 三条路径的分流接线。
 
             **v1.2.0 主要更新**：
             - 新增 Google Gemini 原生 v1beta 协议原样转发：下游 `/v1beta/...`

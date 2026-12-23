@@ -15,12 +15,13 @@ const (
 	DefaultModel  = "https://opencode.ai/inference/go/v1/models"
 )
 
-// Provider 决定路径拼接模板，以及要不要发 x-opencode-session。
+// Provider 决定路径拼接模板，以及会话头怎么发（名字与开关）。
 type Provider string
 
 const (
-	ProviderOpenCode Provider = "opencode"
-	ProviderGeneric  Provider = "generic"
+	ProviderOpenCode    Provider = "opencode"
+	ProviderCommandCode Provider = "commandcode"
+	ProviderGeneric     Provider = "generic"
 )
 
 // Endpoints 是五个落点。各套地址各自独立，不做协议互转。
@@ -43,6 +44,9 @@ var endpointTemplates = map[Provider]map[string]string{
 		"google":    "/google/v1beta",
 		"models":    "/v1/models",
 	},
+	// Command Code 的 Provider API 路径与 generic 相同（base 写到
+	// /provider/v1），区别只在会话头，所以不单独建模板，由 EndpointsFromBase
+	// 回落到 generic。
 	ProviderGeneric: {
 		"chat":      "/chat/completions",
 		"responses": "/responses",
@@ -50,6 +54,23 @@ var endpointTemplates = map[Provider]map[string]string{
 		"google":    "/v1beta",
 		"models":    "/models",
 	},
+}
+
+// defaultSessionHeader 返回 provider 约定的会话头名与默认发不发。
+//
+// OpenCode 用 x-opencode-session 命名缓存前缀；Command Code Provider API
+// （/v1/chat/completions、/v1/responses、/v1/messages）用
+// CommandCode-Session-Id，自 2026-12-23 23:59 UTC 起缺它直接 400
+// session_id_required。generic 默认不发，但显式 --session-header 仍沿用老行为
+// 发 x-opencode-session。
+func defaultSessionHeader(p Provider) (string, bool) {
+	switch p {
+	case ProviderCommandCode:
+		return "CommandCode-Session-Id", true
+	case ProviderOpenCode:
+		return "x-opencode-session", true
+	}
+	return "x-opencode-session", false
 }
 
 // NormalizeBase 在用户误把完整 chat 地址填进 UPSTREAM_BASE_URL 时还原成 base。
@@ -277,6 +298,8 @@ func ResolveProvider(upstreamURL, configured string, legacy bool) Provider {
 	switch strings.ToLower(strings.TrimSpace(configured)) {
 	case "opencode":
 		return ProviderOpenCode
+	case "commandcode":
+		return ProviderCommandCode
 	case "generic":
 		return ProviderGeneric
 	}
@@ -296,6 +319,11 @@ func ResolveProvider(upstreamURL, configured string, legacy bool) Provider {
 	if strings.Contains(u.Path, "/inference/go/") ||
 		strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/inference/go") {
 		return ProviderOpenCode
+	}
+	// Command Code Provider API: https://api.commandcode.ai/provider/v1。
+	// 只认域名 —— /provider/v1 这种路径不是它独有的，按路径猜会误判。
+	if host == "commandcode.ai" || strings.HasSuffix(host, ".commandcode.ai") {
+		return ProviderCommandCode
 	}
 	return ProviderGeneric
 }

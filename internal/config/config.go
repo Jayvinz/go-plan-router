@@ -25,15 +25,17 @@ const (
 	//
 	// v1.0.0 是改名 simple-llm-router 后的第一个正式版本；v1.1.0 增加上游
 	// HTTP/2 多路复用、HTTP/3 (QUIC) 开关与 HTTP/2 探活/写超时；v1.2.0 增加
-	// Google Gemini 原生 v1beta 接口原样转发。Go 重写期间内部用过 6.0.0
-	// （承接 Python 版的 5.x），从未对外发布；对外版本线是 v0.1.0（Python
-	// 时代）→ v1.0.0 → v1.1.0 → v1.2.0，不该出现断层。
-	Version = "1.2.0"
+	// Google Gemini 原生 v1beta 接口原样转发；v1.3.0 增加 Command Code
+	// Provider API 支持（CommandCode-Session-Id 会话头）与 HTTP/2 大请求分流
+	// （达阈值改走独立 HTTP/1.1 连接池）。Go 重写期间内部用过 6.0.0（承接
+	// Python 版的 5.x），从未对外发布；对外版本线是 v0.1.0（Python 时代）
+	// → v1.0.0 → v1.1.0 → v1.2.0 → v1.3.0，不该出现断层。
+	Version = "1.3.0"
 	// AppName 是程序标识：写进 /health 的 app 字段，端口探查靠它识别
 	// "这是本程序的实例"（配了口令后匿名 /health 只回 ok+app）。
 	AppName = "simple-llm-router"
 	// UserAgent 是 identity=generic 时打给上游的 UA。
-	UserAgent = "simple-llm-router/1.2"
+	UserAgent = "simple-llm-router/1.3"
 )
 
 // ProxyConfig 描述上游网络代理（只影响打给上游的流量，不影响本机监听）。
@@ -156,7 +158,10 @@ type Options struct {
 	LogMaxBytes int64
 	LogBackups  int
 
-	Provider          Provider
+	Provider Provider
+	// SessionHeaderName 是当前 provider 的会话头名：opencode 是
+	// x-opencode-session，commandcode 是 CommandCode-Session-Id。
+	SessionHeaderName string
 	SendSessionHeader bool
 	// 客户端身份：上游眼里"这个请求是谁发的"。默认伪装成 OpenCode CLI，
 	// 可用 --client-identity generic 关掉，或用 --client-ua / --client-header
@@ -191,6 +196,13 @@ type Options struct {
 	// HTTP2WriteTimeout 是 HTTP/2 连接写数据毫无进展时的超时，超时则关闭
 	// 该连接；0 表示关闭（写阻塞无上界）。只对 HTTP/2 生效。
 	HTTP2WriteTimeout time.Duration
+	// HTTP2LargeBytes 是 HTTP/2 开启时“大请求走独立 HTTP/1.1 连接”的体积
+	// 阈值（字节，默认 3.5MB）：请求体达到该值（含图片的请求同样按整体字节数
+	// 判断）改走一条独立的 HTTP/1.1 连接池，不与其他流共享 h2 连接，避免大
+	// 上传的 TCP 队头阻塞 / 连接级流控窗口拖慢同一条 h2 连接上的其他请求。
+	// 0 表示关闭体积分流（所有请求都留在 h2）。只对 HTTP/2 生效，详见
+	// docs/reference.md。
+	HTTP2LargeBytes int64
 	// HTTP3 控制上游连接是否改用 HTTP/3（QUIC）。QUIC 走 UDP，只能直连且
 	// 上游端点必须是 https://：同时启用了上游代理（HTTP CONNECT / SOCKS5 只
 	// 搬 TCP）或端点含 http:// 时，Parse 会告警并忽略 HTTP3；HTTP3 生效时
@@ -316,6 +328,7 @@ func Parse(args []string) (*Options, error) {
 		HTTP2Ping:         secs(envFloat(&warn, "UPSTREAM_HTTP2_PING_SECONDS", 0)),
 		HTTP2PingTimeout:  secs(envFloat(&warn, "UPSTREAM_HTTP2_PING_TIMEOUT_SECONDS", 15)),
 		HTTP2WriteTimeout: secs(envFloat(&warn, "UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS", 0)),
+		HTTP2LargeBytes:   int64(envFloat(&warn, "UPSTREAM_HTTP2_LARGE_MB", 3.5) * (1 << 20)),
 		HTTP3:             IsTruthy(os.Getenv("UPSTREAM_HTTP3")),
 	}
 	proxyCfg, proxyWarn := parseProxyConfig(EnvFirst("UPSTREAM_PROXY"),
@@ -349,9 +362,9 @@ func Parse(args []string) (*Options, error) {
 	fs.Bool("no-sync", false, "启动时不拉模型目录")
 	fs.Var(&apiKeys, "api-keys", "服务端上游 key, 可重复; 支持 LABEL=KEY[|WEIGHT] (|WEIGHT 为 balance 权重, |0=停用; 覆盖 UPSTREAM_API_KEYS)")
 	fs.StringVar(&o.KeyMode, "key-mode", o.KeyMode, "多 key 模式: serial=用完一个换下一个 (默认); balance=按会话粘性 + 权重分摊")
-	fs.String("upstream-provider", "", "上游提供商类型: auto (默认) / opencode / generic")
-	fs.Bool("session-header", false, "强制向上游发送 x-opencode-session 头")
-	fs.Bool("no-session-header", false, "强制不发送 x-opencode-session 头")
+	fs.String("upstream-provider", "", "上游提供商类型: auto (默认) / opencode / commandcode / generic")
+	fs.Bool("session-header", false, "强制向上游发送会话头 (opencode: x-opencode-session; commandcode: CommandCode-Session-Id)")
+	fs.Bool("no-session-header", false, "强制不发送会话头")
 	fs.String("client-identity", "",
 		"上游看到的客户端身份: "+strings.Join(PresetNames(), " / ")+
 			" (默认 opencode; generic=只报自己的 UA; custom=完全自定义; auto=跟随上游类型)")
@@ -371,6 +384,7 @@ func Parse(args []string) (*Options, error) {
 	fs.Float64("http2-ping", o.HTTP2Ping.Seconds(), "HTTP/2 连接空闲多少秒后发 PING 探活 (0 = 关闭; 仅 --http2 生效)")
 	fs.Float64("http2-ping-timeout", o.HTTP2PingTimeout.Seconds(), "HTTP/2 PING 等待 ACK 的超时秒数 (默认 15; 超时关闭该连接)")
 	fs.Float64("http2-write-timeout", o.HTTP2WriteTimeout.Seconds(), "HTTP/2 连接写数据无进展的超时秒数 (0 = 关闭; 仅 --http2 生效)")
+	fs.Float64("http2-large-mb", float64(o.HTTP2LargeBytes)/(1<<20), "请求体达到该 MB 的请求改走独立 HTTP/1.1 连接 (默认 3.5; 0 = 关闭体积分流; 仅 --http2 生效)")
 	fs.Bool("http3", o.HTTP3, "上游连接改用 HTTP/3 (QUIC; 仅直连可用, 配置了上游代理时会被忽略; 生效时忽略 --http2)")
 	fs.Var(&accessKeys, "access-key", "启用下游访问鉴权, 客户端需带 Authorization: Bearer KEY; 可重复")
 	fs.Var(&adminKeys, "admin-key", "面板 /api/* 的管理口令 (建议与下游口令分开); 可重复")
@@ -470,6 +484,16 @@ func Parse(args []string) (*Options, error) {
 	if o.HTTP2PingTimeout == 0 {
 		o.HTTP2PingTimeout = 15 * time.Second
 	}
+	// 大请求分流阈值：0 表示关闭体积分流；负数按 0，
+	// 上限 1024MB 与 --max-request-mb 对齐。
+	largeMB := floatFlag(fs, "http2-large-mb")
+	if largeMB < 0 {
+		largeMB = 0
+	}
+	if largeMB > 1024 {
+		largeMB = 1024
+	}
+	o.HTTP2LargeBytes = int64(largeMB * (1 << 20))
 	o.HTTP3 = boolFlag(fs, "http3")
 	o.LogMaxBytes = int64(floatFlag(fs, "log-max-mb") * (1 << 20))
 
@@ -689,10 +713,11 @@ func (o *Options) resolveUpstream(fs *flag.FlagSet) {
 		}
 	}
 
-	// 会话头：auto 跟随 provider，显式 1/0 覆盖。
+	// 会话头：provider 决定头名与默认开关，显式 1/0 覆盖。
+	// （opencode -> x-opencode-session, commandcode -> CommandCode-Session-Id）。
+	o.SessionHeaderName, o.SendSessionHeader = defaultSessionHeader(o.Provider)
 	raw := strings.TrimSpace(os.Getenv("UPSTREAM_SEND_SESSION_HEADER"))
 	auto := raw == "" || strings.EqualFold(raw, "auto")
-	o.SendSessionHeader = o.Provider == ProviderOpenCode
 	if !auto {
 		if IsTruthy(raw) {
 			o.SendSessionHeader = true
@@ -702,10 +727,6 @@ func (o *Options) resolveUpstream(fs *flag.FlagSet) {
 			o.Warnings = append(o.Warnings,
 				fmt.Sprintf("UPSTREAM_SEND_SESSION_HEADER=%q 无效 (应为 auto/1/0), 按 auto 处理", raw))
 		}
-	}
-	// 命令行 --upstream-provider 改了类型时，只有 auto 才跟着变。
-	if fs.Lookup("upstream-provider") != nil && stringFlag(fs, "upstream-provider") != "" && auto {
-		o.SendSessionHeader = o.Provider == ProviderOpenCode
 	}
 	if boolFlag(fs, "session-header") {
 		o.SendSessionHeader = true

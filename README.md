@@ -32,6 +32,7 @@ miss 归因。
 |---|---|---|
 | **四协议原样转发** | chat / responses / messages / Google v1beta 按路径各走自己的原生端点，请求体逐字节透传 | 不做协议互译，就没有"翻译时丢字段"这类问题；上游支持什么，客户端就拿到什么。Gemini 系模型（如 `gemini-4-argon`）只认 Google 原生协议，也能直接接 |
 | **OpenCode Go 专项支持** | auto 推断到 opencode.ai 时自动补 `x-opencode-session`，并提供四种会话键派生模式 | 这个头客户端表单填不进去；缺了它接不上，缺了稳定的键则缓存命中率归零、成本 5–25 倍 |
+| **Command Code Provider API 支持** | auto 推断到 `commandcode.ai`（含子域）时自动补 `CommandCode-Session-Id`（与 `x-opencode-session` 同源同值） | 2026-12-23 23:59 UTC 起缺失直接 `400 session_id_required`，不扣费但请求不通 |
 | **客户端身份可切换** | 14 个内置预设（Claude Code / Codex / Cursor / Trae / Qoder / 反重力 …），`--client-identity` 一条切换 | 上游按客户端指纹决定放不放行；换身份不用改代码，也能只改版本号 |
 | **弱网优先** | 建连 / 首字 / 流内 idle 三段独立超时、按 host 熔断、流内看门狗、key 池自动换 key 重试 | 一个 600s 的"总超时"分不清"上游挂了"和"链路抖了一下"；分段之后能说清卡在哪一段 |
 | **连接复用** | keep-alive 连接池 + TLS 会话票据缓存 | 弱网里最贵的常常是握手本身（同一网关实测握手 0.5–5.9s、TTFB 0.6s）；复用省掉整轮往返 |
@@ -131,12 +132,12 @@ cp /path/to/repo/.env.example .env      # Windows 用 copy
 [proxy] 已配置 1 个上游 key
 [proxy] 下游访问鉴权: 未开启 (仅本机可访问)
 [proxy] 模型目录已同步 12 个
-[proxy] 监听     http://127.0.0.1:45104   (v1.2.0 / sqlite)
+[proxy] 监听     http://127.0.0.1:45104   (v1.3.0 / sqlite)
 [proxy] 实例     opencode-proxy · /home/me/svc/opencode-proxy
 [proxy] 面板     http://127.0.0.1:45104/
 [proxy] 数据库   /home/me/svc/opencode-proxy/metrics.db
 [proxy] 会话     mode=conv max=1024
-[proxy] 提供商   opencode  会话头=发送
+[proxy] 提供商   opencode  会话头=x-opencode-session
 [proxy] 上游     https://opencode.ai/inference/go/openai/v1/chat/completions
 [proxy] 上游代理 未配置
 [proxy] 超时     建连 15s / 首字 65s / 流内 35s
@@ -515,7 +516,15 @@ Messages（`/v1/messages`）和 Google Gemini 原生 v1beta（`/v1beta/...`）�
 ```bash
 UPSTREAM_BASE_URL=https://api.example.com/v1
 UPSTREAM_API_KEY=sk-xxx
-UPSTREAM_PROVIDER=auto          # auto / opencode / generic，默认 auto
+UPSTREAM_PROVIDER=auto          # auto / opencode / commandcode / generic，默认 auto
+```
+
+接 Command Code Provider API 时直接把 base 指过去即可（base 写到 `/provider/v1`）：
+
+```bash
+UPSTREAM_BASE_URL=https://api.commandcode.ai/provider/v1
+UPSTREAM_API_KEY=<CMD_API_KEY>
+UPSTREAM_PROVIDER=auto          # 自动识别为 commandcode
 ```
 
 端点拼接规则（`/v1` 这类版本段要写进 base）：
@@ -530,7 +539,8 @@ UPSTREAM_PROVIDER=auto          # auto / opencode / generic，默认 auto
 
 默认 base 是 `https://opencode.ai/inference/go`，拼出来与升级前逐字一致。
 `auto` 按 host 和路径推断 provider：host 是 `opencode.ai` 或路径含
-`/inference/go`（尾斜杠可有可无）就用 OpenCode 模板，否则用通用模板。
+`/inference/go`（尾斜杠可有可无）就用 OpenCode 模板；host 是 `commandcode.ai`
+（含子域）就是 `commandcode`（拼接模板与 generic 相同）；否则用通用模板。
 `UPSTREAM_CHAT_URL` / `UPSTREAM_RESPONSES_URL` / `UPSTREAM_MESSAGES_URL` /
 `UPSTREAM_GOOGLE_URL` / `UPSTREAM_MODELS_URL` 可分别覆盖拼出来的地址（Google 写
 v1beta 根地址，如 `.../google/v1beta`）—— 只覆盖写了的那一个，其余仍从 base 推导。
@@ -539,12 +549,17 @@ v1beta 根地址，如 `.../google/v1beta`）—— 只覆盖写了的那一个�
 > `OPENCODE_UPSTREAM` 也照旧按完整地址处理，路径不会被改写。
 > `UPSTREAM_BASE_URL` 填成完整 chat 地址时会自动剥掉端点路径并在横幅提示。
 
-**会话头按提供商决定。** `x-opencode-session` 是 OpenCode 用来命名缓存前缀的，
-必须带；通用服务商大多忽略这个头，但也有严格校验未知请求头、直接回 400 的。
-`auto` 按地址推断：host 是 `opencode.ai` 或路径含 `/inference/go` 就发，否则不发。
-显式设置 `UPSTREAM_PROVIDER=opencode|generic` 或
+**会话头按提供商决定。** OpenCode 用 `x-opencode-session` 命名缓存前缀，必须带；
+Command Code Provider API（`/v1/chat/completions`、`/v1/responses`、`/v1/messages`）
+用 `CommandCode-Session-Id`，自 2026-12-23 23:59 UTC 起 GOAT / Pro / Max 缺它直接
+`400 session_id_required`。两者的头值都是本地按对话推导出的同一个稳定 sid。
+通用服务商大多忽略这些头，但也有严格校验未知请求头、直接回 400 的。
+`auto` 按地址推断：host 是 `opencode.ai` 或路径含 `/inference/go` 就发
+`x-opencode-session`；host 是 `commandcode.ai`（含子域）就发
+`CommandCode-Session-Id`；否则不发。显式设置
+`UPSTREAM_PROVIDER=opencode|commandcode|generic` 或
 `UPSTREAM_SEND_SESSION_HEADER=1|0` 可覆盖，命令行对应 `--session-header` /
-`--no-session-header`。
+`--no-session-header`（对当前 provider 的会话头生效）。
 
 | 用途 | 通用名 | 老名（仍兼容） |
 |---|---|---|
@@ -624,7 +639,11 @@ UPSTREAM_PROXY_ENABLED=1                    # 设 0 临时关掉，不必删地�
 `UPSTREAM_HTTP2_PING_SECONDS`（如 40，协议层 PING 帧探活，不耗额度）配合
 加长的 `UPSTREAM_POOL_IDLE_SECONDS`（如 300~600）跨思考间隔保住连接，
 `UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS`（如 30）给半死隧道的写入兜底；
-三者默认关闭/15s。另有 `UPSTREAM_HTTP3=1` / `--http3` 可改用 HTTP/3（QUIC）：
+三者默认关闭/15s。开启后**请求体达到 3.5MB 的请求自动走独立的 HTTP/1.1
+连接池**，不与其他流共享 h2 连接 —— 含图片的请求也按整体体积判断，几十张
+大图的上传不会拖慢并发的小请求（阈值用 `UPSTREAM_HTTP2_LARGE_MB` /
+`--http2-large-mb` 调，默认 3.5，`0` = 关闭体积分流）。另有
+`UPSTREAM_HTTP3=1` / `--http3` 可改用 HTTP/3（QUIC）：
 仅无上游代理的直连部署可用且上游须为 `https://`（配了代理或端点含 `http://`
 会被告警并忽略），生效时忽略 HTTP/2 设置，没有自动降级。详见
 `docs/reference.md`「HTTP/2」「HTTP/3」。

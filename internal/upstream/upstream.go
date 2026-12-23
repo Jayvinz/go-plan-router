@@ -128,6 +128,11 @@ type Config struct {
 	HTTP2Ping         time.Duration
 	HTTP2PingTimeout  time.Duration
 	HTTP2WriteTimeout time.Duration
+	// HTTP2LargeBodyBytes 是 HTTP/2 开启时“大请求走独立 HTTP/1.1 连接”的
+	// 体积阈值：请求体（含图片的请求也一样按整体字节数计算）达到该值，就改走
+	// 一条独立的 HTTP/1.1 连接池，不与其他流共享 h2 连接。0 表示关闭体积分流
+	// （所有请求都留在 h2 上）。只在 HTTP2 开启且 HTTP3 未生效时生效。
+	HTTP2LargeBodyBytes int64
 	// HTTP3 为 true 时上游连接改用 HTTP/3（QUIC，UDP 443），语义同 HTTP2 的
 	// 多路复用，但走的是 QUIC 的流级复用 + 无队头阻塞的丢包恢复。
 	//
@@ -313,8 +318,12 @@ func (b *Breaker) State() map[string]any {
 type Client struct {
 	cfg       Config
 	transport *http.Transport
-	h3        *http3.Transport
-	http      *http.Client
+	// h1 只在 HTTP2 开启时创建：请求体达到体积阈值的请求走这条独立的
+	// HTTP/1.1 连接池，避免大上传在共享 h2 连接上拖慢/阻塞其他流。
+	h1     *http.Transport
+	h3     *http3.Transport
+	http   *http.Client
+	h1HTTP *http.Client
 
 	mu       sync.Mutex
 	breakers map[string]*Breaker
@@ -388,17 +397,44 @@ func New(cfg Config) *Client {
 	}
 	// HTTP3 生效时整条上游请求改走 QUIC（忽略 HTTP2 设置）；代理隧道过不了
 	// UDP，所以配置了上游代理时不用 h3，仍按 HTTP2 / HTTP1.1 走。
+	h3Active := cfg.HTTP3 && !cfg.Proxy.Enabled
 	var rt http.RoundTripper = c.transport
-	if cfg.HTTP3 && !cfg.Proxy.Enabled {
+	if h3Active {
 		h3tr, h3rt := newHTTP3Transport(cfg, tlsCfg)
 		c.h3 = h3tr
 		rt = h3rt
 	}
-	c.http = &http.Client{
-		Transport: rt,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+	noRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	c.http = &http.Client{Transport: rt, CheckRedirect: noRedirect}
+	// HTTP/2 开启时再建一条独立的 HTTP/1.1 传输，专门承接达到体积阈值的
+	// 大请求：h2 把同一上游的所有流放在一条 TCP 上，大上传会占满共享的拥塞
+	// 窗口与连接级流控窗口，TCP 丢包时还会队头阻塞所有流。把这类请求拆到
+	// 独立连接（每条请求各自一个 HTTP/1.1 连接池）后，小请求继续享受 h2
+	// 多路复用，大请求只影响自己。
+	if cfg.HTTP2 && !h3Active {
+		// TLS 配置必须克隆一份**独立的会话缓存**：如果和 h2 传输共用同一个
+		// ClientSessionCache，h1 连接会恢复出一条按 h2 ALPN 协商过的会话，
+		// 服务端以为客户端要说 h2、客户端却按 HTTP/1.1 发请求，直接握手错乱。
+		h1TLS := tlsCfg.Clone()
+		h1TLS.ClientSessionCache = tls.NewLRUClientSessionCache(128)
+		t := &http.Transport{
+			DialContext:           d.DialContext,
+			MaxIdleConns:          cfg.MaxIdlePerHost * 4,
+			MaxIdleConnsPerHost:   cfg.MaxIdlePerHost,
+			IdleConnTimeout:       cfg.PoolIdle,
+			TLSHandshakeTimeout:   cfg.ConnectTimeout,
+			ExpectContinueTimeout: time.Second,
+			ResponseHeaderTimeout: cfg.TTFTimeout,
+			DisableCompression:    true,
+			ForceAttemptHTTP2:     false,
+			TLSClientConfig:       h1TLS,
+			// 空 map 显式禁用 HTTP/2：即使上游 ALPN 选 h2 也只用 HTTP/1.1。
+			TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
+		}
+		c.h1 = t
+		c.h1HTTP = &http.Client{Transport: t, CheckRedirect: noRedirect}
 	}
 	return c
 }
@@ -461,9 +497,19 @@ func msDur(d time.Duration) float64 {
 // Close 关掉空闲连接。
 func (c *Client) Close() {
 	c.transport.CloseIdleConnections()
+	if c.h1 != nil {
+		c.h1.CloseIdleConnections()
+	}
 	if c.h3 != nil {
 		_ = c.h3.Close()
 	}
+}
+
+// bypassH2 判断这次请求是否走独立的 HTTP/1.1 传输：只看请求体是否达到体积
+// 阈值（含图片的请求同样按请求体整体字节数判断）。只在 h1 传输确实存在
+// （HTTP2 开启且未走 h3）时有效；阈值 0 表示不按体积分流。
+func (c *Client) bypassH2(body []byte) bool {
+	return c.cfg.HTTP2LargeBodyBytes > 0 && int64(len(body)) >= c.cfg.HTTP2LargeBodyBytes
 }
 
 // Do 发一次请求。body 必须是完整字节（上游请求体在内存里本来就只有一份）。
@@ -552,7 +598,11 @@ func (c *Client) doOnce(ctx context.Context, method, rawURL string,
 	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 
 	c.Metrics.Requests.Add(1)
-	resp, err := c.http.Do(req)
+	client := c.http
+	if c.h1HTTP != nil && c.bypassH2(body) {
+		client = c.h1HTTP
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		// 下游自己取消、或下游给这个请求设的 deadline 到期：不是上游的故障。
 		callerGone := callerCanceledErr(ctx, err)

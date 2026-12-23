@@ -189,21 +189,22 @@ func run(args []string) int {
 	}
 
 	client := upstream.New(upstream.Config{
-		Proxy:             opts.Proxy,
-		ConnectTimeout:    opts.TimeoutConnect,
-		TTFTimeout:        opts.TimeoutTTFT,
-		IdleTimeout:       opts.TimeoutIdle,
-		PoolIdle:          opts.PoolIdle,
-		MaxIdlePerHost:    opts.PoolMaxIdle,
-		KeepAlive:         opts.TCPKeepAlive,
-		BreakerThreshold:  opts.BreakerThreshold,
-		BreakerOpen:       opts.BreakerOpen,
-		RetryConn:         opts.ConnRetries,
-		HTTP2:             opts.HTTP2,
-		HTTP2Ping:         opts.HTTP2Ping,
-		HTTP2PingTimeout:  opts.HTTP2PingTimeout,
-		HTTP2WriteTimeout: opts.HTTP2WriteTimeout,
-		HTTP3:             opts.HTTP3,
+		Proxy:               opts.Proxy,
+		ConnectTimeout:      opts.TimeoutConnect,
+		TTFTimeout:          opts.TimeoutTTFT,
+		IdleTimeout:         opts.TimeoutIdle,
+		PoolIdle:            opts.PoolIdle,
+		MaxIdlePerHost:      opts.PoolMaxIdle,
+		KeepAlive:           opts.TCPKeepAlive,
+		BreakerThreshold:    opts.BreakerThreshold,
+		BreakerOpen:         opts.BreakerOpen,
+		RetryConn:           opts.ConnRetries,
+		HTTP2:               opts.HTTP2,
+		HTTP2Ping:           opts.HTTP2Ping,
+		HTTP2PingTimeout:    opts.HTTP2PingTimeout,
+		HTTP2WriteTimeout:   opts.HTTP2WriteTimeout,
+		HTTP2LargeBodyBytes: opts.HTTP2LargeBytes,
+		HTTP3:               opts.HTTP3,
 	})
 	defer client.Close()
 
@@ -432,7 +433,7 @@ func printBanner(log *logx.Logger, opts *config.Options, keys *keypool.Pool,
 		fmt.Sprintf("[proxy] 数据库   %s", opts.DBPath),
 		fmt.Sprintf("[proxy] 会话     mode=%s max=%d", opts.SessionMode, opts.MaxSessions),
 		fmt.Sprintf("[proxy] 提供商   %s  会话头=%s", opts.Provider,
-			yesno(opts.SendSessionHeader, "发送", "不发")),
+			yesno(opts.SendSessionHeader, opts.SessionHeaderName, "不发")),
 		"[proxy] 身份     "+config.IdentityLabel(opts.ClientIdentity),
 	)
 	if opts.Base != "" {
@@ -519,6 +520,9 @@ func protocolSummary(opts *config.Options) string {
 		return "HTTP/2 关 (HTTP/1.1 连接池)"
 	}
 	s := "HTTP/2 开 (多路复用"
+	if opts.HTTP2LargeBytes > 0 {
+		s += fmt.Sprintf(" · ≥%gMB 走独立 h1", float64(opts.HTTP2LargeBytes)/(1<<20))
+	}
 	if opts.HTTP2Ping > 0 {
 		s += fmt.Sprintf(" · ping %gs/%gs", opts.HTTP2Ping.Seconds(), opts.HTTP2PingTimeout.Seconds())
 	}
@@ -561,6 +565,7 @@ func usage() {
   --http2-ping <秒>   HTTP/2 连接空闲多少秒后发 PING 探活 (0 = 关闭)
   --http2-ping-timeout <秒>  PING 等待 ACK 的超时 (默认 15)
   --http2-write-timeout <秒> HTTP/2 写数据无进展的超时 (0 = 关闭)
+  --http2-large-mb <MB> 请求体达到该值的请求走独立 HTTP/1.1 连接 (默认 3.5; 0 = 关闭体积分流)
   --http3             上游改用 HTTP/3 (QUIC; 仅直连可用, 有上游代理时忽略; 生效时忽略 --http2)
   --db <路径>         指标库路径 (默认 <dir>/metrics.db)
   --log-file <路径>   日志落盘路径 (默认只输出到控制台)

@@ -321,10 +321,16 @@ func (s *Server) upstreamHeaders(r *http.Request, proto, key, sid string, stream
 			h["anthropic-version"] = anthropicDefaultVersion
 		}
 	}
-	// OpenCode 靠这个头给上游缓存命名空间；通用服务商通常忽略它，但严格校验
-	// 未知头的上游会直接 400，所以按 provider 决定发不发。
+	// 会话头：OpenCode 用 x-opencode-session，Command Code Provider API 用
+	// CommandCode-Session-Id，值都是本地推出来的稳定会话 id（同一对话跨轮不变）。
+	// 通用服务商通常忽略它，但严格校验未知请求头的上游会直接 400，所以按
+	// provider 决定发不发。头名由 provider 决定，generic 显式强制时沿用老行为。
 	if s.opts.SendSessionHeader {
-		h["x-opencode-session"] = sid
+		name := s.opts.SessionHeaderName
+		if name == "" {
+			name = "x-opencode-session"
+		}
+		h[name] = sid
 	}
 	return h
 }
@@ -530,6 +536,9 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 	if acq.Entry != nil && s.keys != nil {
 		maxAttempts = s.keys.MaxAttemptsForRequest()
 	}
+	// HTTP/2 开启时，请求体达到阈值（含图片的请求同样按整体体积计算）的
+	// 请求由上游客户端自动改走独立 HTTP/1.1 连接。
+	reqCtx := r.Context()
 	tried := map[string]bool{}
 	var resp *upstream.Response
 	var lastErr error
@@ -539,7 +548,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proto strin
 		if acq.Entry != nil {
 			tried[acq.Entry.Kid] = true
 		}
-		resp, lastErr = s.client.Do(r.Context(), "POST", endpoint, payload,
+		resp, lastErr = s.client.Do(reqCtx, "POST", endpoint, payload,
 			s.upstreamHeaders(r, proto, acq.Key, sid, stream))
 		if lastErr != nil {
 			// 下游在等上游响应头期间取消（客户端中断 / 超时断开）。这是客户端

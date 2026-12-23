@@ -62,7 +62,7 @@ for k, v := range opts.ClientHeaders {  // 默认: OpenCode CLI 的指纹（UA +
     h[k] = v
 }
 if opts.SendSessionHeader {
-    h["x-opencode-session"] = sid
+    h[opts.SessionHeaderName] = sid  // opencode: x-opencode-session; commandcode: CommandCode-Session-Id
 }
 ```
 
@@ -390,7 +390,7 @@ PORT=45104 HOST=127.0.0.1 simple-llm-router         # 环境变量（.env 里也
 绑到非回环地址时，启动横幅会直接打出**本机的局域网地址**，抄给客户端就能用：
 
 ```
-[proxy] 监听     http://192.168.5.13:45104   (v1.2.0 / sqlite)
+[proxy] 监听     http://192.168.5.13:45104   (v1.3.0 / sqlite)
 [proxy] 绑定     0.0.0.0:45104 (对外可访问)
 [proxy] 实例     work · /home/me/simple-llm-router
 ```
@@ -951,7 +951,11 @@ hey -n 200 -c 20 -m POST -T application/json \
 | models | `<base>/models` | `<base>/v1/models` |
 
 默认 base 是 `https://opencode.ai/inference/go`，拼出的四个地址与升级前逐字
-一致。`auto` 按 host（`opencode.ai`）或路径（`/inference/go`，尾斜杠可有可无）选模板，
+一致。`auto` 按 host（`opencode.ai`）或路径（`/inference/go`，尾斜杠可有可无）
+选 OpenCode 模板；host 是 `commandcode.ai`（含子域）选 `commandcode`（拼接模板
+与 generic 相同，base 写到 `/provider/v1`，如
+`https://api.commandcode.ai/provider/v1`；不按路径推断 —— `/provider/v1` 并非
+Command Code 独有，自定义中转请显式设 `UPSTREAM_PROVIDER=commandcode`）。
 命令行 `--upstream-provider` 会同时改会话头策略和拼接模板。
 某个端点在别的主机上时，用 `UPSTREAM_CHAT_URL` / `UPSTREAM_RESPONSES_URL` /
 `UPSTREAM_MESSAGES_URL` / `UPSTREAM_GOOGLE_URL` / `UPSTREAM_MODELS_URL` 覆盖
@@ -965,22 +969,30 @@ hey -n 200 -c 20 -m POST -T application/json \
 
 ### 会话头什么时候发
 
-`x-opencode-session` 同时决定上游是否服务请求、以及缓存前缀的命名空间。
-OpenCode 必须带，通用服务商则分两种：多数忽略，少数严格校验请求头会直接 400。
+会话头名与开关都由 provider 决定，取值都是本地推导的稳定会话 id（同一对话跨轮
+不变，重试换 key 也不变）：
+
+| provider | 会话头 | 说明 |
+|---|---|---|
+| `opencode` | `x-opencode-session` | 同时决定上游是否服务请求、以及缓存前缀的命名空间；必须带 |
+| `commandcode` | `CommandCode-Session-Id` | Command Code Provider API（`/v1/chat/completions`、`/v1/responses`、`/v1/messages`）；自 2026-12-23 23:59 UTC 起 GOAT / Pro / Max 缺它直接 `400 session_id_required`（不扣费） |
+| `generic` | 不发 | 多数服务商忽略，少数严格校验请求头会直接 400 |
 
 `UPSTREAM_PROVIDER`（默认 `auto`）与 `UPSTREAM_SEND_SESSION_HEADER`（默认
 `auto`）共同决定：
 
 | 配置 | 结果 |
 |---|---|
-| `auto` + host 是 `opencode.ai` 或路径含 `/inference/go` | `provider=opencode`，发 |
+| `auto` + host 是 `opencode.ai` 或路径含 `/inference/go` | `provider=opencode`，发 `x-opencode-session` |
+| `auto` + host 是 `commandcode.ai`（含子域） | `provider=commandcode`，发 `CommandCode-Session-Id` |
 | `auto` + 只设了老变量 `OPENCODE_UPSTREAM` | `provider=opencode`，发（升级兼容） |
 | `auto` + 其它地址 | `provider=generic`，不发 |
-| `UPSTREAM_PROVIDER=opencode/generic` | 按指定值，覆盖自动推断 |
+| `UPSTREAM_PROVIDER=opencode/commandcode/generic` | 按指定值，覆盖自动推断 |
 | `UPSTREAM_SEND_SESSION_HEADER=1/0` | 最终决定发不发，优先级最高（环境变量层面） |
 
-命令行 `--session-header` / `--no-session-header` 又高于环境变量。注意开了
-`generic` 以后 chat / responses 的上游缓存不再按会话命名 —— 命中率会掉，
+命令行 `--session-header` / `--no-session-header` 又高于环境变量，作用于当前
+provider 的会话头（generic 显式强制时仍发 `x-opencode-session`，保持老行为）。
+注意开了 `generic` 以后 chat / responses 的上游缓存不再按会话命名 —— 命中率会掉，
 除非那个上游本身按内容缓存（messages 协议本来就按 `cache_control` 断点走）。
 
 ### 代理怎么走
@@ -1101,6 +1113,17 @@ ALPN 协商出 `h2`，同一上游的并发请求**共享一条 TLS 连接**（�
   连接上，这条链路（含代理节点到上游）一旦丢包/抖动，共享它的所有流会
   一起被拖住；HTTP/1.1 每条请求独立连接，慢请求互不影响。机场节点质量差
   时，多路复用未必比连接池快 —— 这正是做成开关、默认关闭的原因。
+- **大请求自动走独立 HTTP/1.1。** 开启 h2 后，**请求体达到阈值**的请求改走
+  一条独立的 HTTP/1.1 连接池，不与其他流共享 h2 连接：既避开共享 TCP 的
+  队头阻塞，也避免几十 MB 的请求体吃紧连接级流控窗口、拖慢同连接上的并发
+  小请求；其余小请求继续走 h2 多路复用。含图片的请求也一样按请求体整体
+  字节数判断，不再按“是否含图”无条件分流（小图请求留在 h2）。阈值
+  `UPSTREAM_HTTP2_LARGE_MB`（默认 5MB，`--http2-large-mb`；`0` = 关闭体积
+  分流，所有请求都留在 h2）。h1 传输使用
+  独立的 TLS 会话缓存，避免恢复出按 h2 ALPN 协商过的会话导致协议错乱。
+  （测试：`internal/upstream/http2_test.go` 的
+  `TestHTTP2HeavyRequestsUseDedicatedH1` /
+  `TestHTTP2LargeThresholdZeroDisablesSizeBypass`）
 - **连接被掐断后自动重建。** 代理切换节点、隧道空闲回收会打断当前 h2
   连接；下一个请求由 Transport 重新建连（`TestHTTP2ReconnectsAfterConnectionLost`
   覆盖）。注意已发出请求字节、又在等响应的那一个流不会重试（与 HTTP/1.1
@@ -1130,7 +1153,7 @@ ALPN 协商出 `h2`，同一上游的并发请求**共享一条 TLS 连接**（�
     写数据毫无进展超过 30s 就关闭连接，给隧道半死时的请求体上传兜底。
     0 = 关闭（默认）。
   - 两者都只对 HTTP/2 生效，且需要同时打开 `UPSTREAM_HTTP2=1`；启动横幅
-    会显示 `HTTP/2 开 (多路复用 · ping 40s/15s · 写超时 30s)`。
+    会显示 `HTTP/2 开 (多路复用 · ≥5MB 走独立 h1 · ping 40s/15s · 写超时 30s)`。
   - 注意上游/CDN 边缘（Cloudflare）可能先发 GOAWAY 回收空闲连接，实际能
     保活多久需按部署环境实测；无论哪种情况，失效连接都会被探测或下一请求
     自动重建，不影响正确性。
@@ -1254,10 +1277,11 @@ simple-llm-router version
                         (WEIGHT 为 balance 权重, |0=停用; 覆盖 UPSTREAM_API_KEYS)
   --key-mode MODE       serial | balance        (默认 serial,
                         balance=按会话粘性 + 权重分摊; 环境变量 UPSTREAM_KEY_MODE)
-  --upstream-provider   auto | opencode | generic (默认 auto)
-                        auto 按上游地址推断; 同时决定 base 的拼接模板与会话头
-  --session-header      强制发 x-opencode-session 头
-  --no-session-header   强制不发 x-opencode-session 头
+  --upstream-provider   auto | opencode | commandcode | generic (默认 auto)
+                        auto 按上游地址推断; 同时决定 base 的拼接模板与会话头名
+                        (opencode: x-opencode-session; commandcode: CommandCode-Session-Id)
+  --session-header      强制发当前 provider 的会话头
+  --no-session-header   强制不发会话头
   --upstream-proxy URL  http://host:port 或 socks5://host:port
                         (覆盖 UPSTREAM_PROXY, 只影响上游流量)
   --no-upstream-proxy   禁用上游代理
@@ -1273,6 +1297,7 @@ simple-llm-router version
   --http2-ping SEC      HTTP/2 连接空闲多少秒后发 PING 探活 (默认 0 = 关闭)
   --http2-ping-timeout SEC  HTTP/2 PING 等待 ACK 的超时 (默认 15; 超时关闭该连接)
   --http2-write-timeout SEC HTTP/2 写数据无进展超时 (默认 0 = 关闭)
+  --http2-large-mb MB   请求体达到该值的请求走独立 HTTP/1.1 连接 (默认 5; 0 = 关闭体积分流)
   --http3               上游改用 HTTP/3 (QUIC; 仅直连可用, 有上游代理时忽略; 生效时忽略 --http2)
   --access-key KEY      启用下游访问鉴权, 客户端需带该口令 (可重复)
   --admin-key KEY       面板 /api/* 管理口令, 建议与下游口令分开 (可重复)
@@ -1323,6 +1348,7 @@ Go 的 `flag` 包同时接受 `-port` 和 `--port`，两种写法都对。
 | `UPSTREAM_HTTP2_PING_SECONDS` | HTTP/2 连接空闲多少秒后发 PING 探活，默认 0（关闭）；需 `UPSTREAM_HTTP2=1` |
 | `UPSTREAM_HTTP2_PING_TIMEOUT_SECONDS` | PING 等待 ACK 的超时秒数，默认 15；超时关闭该连接 |
 | `UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS` | HTTP/2 写数据无进展超时秒数，默认 0（关闭）；需 `UPSTREAM_HTTP2=1` |
+| `UPSTREAM_HTTP2_LARGE_MB` | 请求体（含图片请求按整体体积）达到该 MB 时改走独立 HTTP/1.1 连接，不与其他流共享 h2 连接；默认 5，`0` = 关闭体积分流；需 `UPSTREAM_HTTP2=1` |
 | `UPSTREAM_HTTP3` | 上游改用 HTTP/3（QUIC），默认关；仅直连可用且上游须为 `https://`，配了上游代理或端点含 `http://` 会被告警并忽略；生效时忽略 HTTP2 设置，等价 `--http3` |
 | `UPSTREAM_URL` | 上一版的完整 chat 地址别名，仍兼容；有 `UPSTREAM_BASE_URL` 时忽略 |
 | `OPENCODE_UPSTREAM`、`OPENCODE_UPSTREAM_MODELS` 等 `OPENCODE_*` | 老名，仍兼容；与通用名冲突时通用名优先 |

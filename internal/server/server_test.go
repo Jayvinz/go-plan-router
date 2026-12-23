@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -46,9 +47,18 @@ func setup(t *testing.T, mcfg mockupstream.Config, args ...string) *harness {
 	mock := mockupstream.New(mcfg)
 	mockSrv := httptest.NewServer(mock.Handler())
 	t.Cleanup(mockSrv.Close)
+	h := setupWithBase(t, mockSrv.URL+"/v1", args...)
+	h.mock = mock
+	h.mockURL = mockSrv.URL
+	return h
+}
 
+// setupWithBase 同 setup，但上游换成调用方给的自定义 base URL（用来测需要
+// 观察连接来源、mockupstream 覆盖不到的场景）。
+func setupWithBase(t *testing.T, baseURL string, args ...string) *harness {
+	t.Helper()
 	dir := t.TempDir()
-	t.Setenv("UPSTREAM_BASE_URL", mockSrv.URL+"/v1")
+	t.Setenv("UPSTREAM_BASE_URL", baseURL)
 	t.Setenv("UPSTREAM_PROVIDER", "generic")
 	t.Setenv("UPSTREAM_API_KEYS", "main=oc_sk_main_1111, backup=oc_sk_backup_2222")
 	t.Setenv("PROXY_ACCESS_KEYS", "")
@@ -75,11 +85,12 @@ func setup(t *testing.T, mcfg mockupstream.Config, args ...string) *harness {
 		PoolIdle: opts.PoolIdle, MaxIdlePerHost: opts.PoolMaxIdle,
 		KeepAlive: opts.TCPKeepAlive, BreakerThreshold: opts.BreakerThreshold,
 		BreakerOpen: opts.BreakerOpen, RetryConn: opts.ConnRetries,
-		HTTP2:             opts.HTTP2,
-		HTTP2Ping:         opts.HTTP2Ping,
-		HTTP2PingTimeout:  opts.HTTP2PingTimeout,
-		HTTP2WriteTimeout: opts.HTTP2WriteTimeout,
-		HTTP3:             opts.HTTP3,
+		HTTP2:               opts.HTTP2,
+		HTTP2Ping:           opts.HTTP2Ping,
+		HTTP2PingTimeout:    opts.HTTP2PingTimeout,
+		HTTP2WriteTimeout:   opts.HTTP2WriteTimeout,
+		HTTP2LargeBodyBytes: opts.HTTP2LargeBytes,
+		HTTP3:               opts.HTTP3,
 	})
 	t.Cleanup(client.Close)
 
@@ -97,8 +108,8 @@ func setup(t *testing.T, mcfg mockupstream.Config, args ...string) *harness {
 	proxy := httptest.NewServer(srv)
 	t.Cleanup(proxy.Close)
 
-	return &harness{t: t, proxy: proxy, mock: mock, mockURL: mockSrv.URL,
-		store: st, keys: keys, opts: opts, srv: srv, client: client}
+	return &harness{t: t, proxy: proxy, store: st, keys: keys, opts: opts,
+		srv: srv, client: client}
 }
 
 func (h *harness) url(path string) string { return h.proxy.URL + path }
@@ -340,6 +351,173 @@ func TestSessionHeaderSentForOpenCodeProvider(t *testing.T) {
 	calls = h.mock.Calls()
 	if calls[0].Session != calls[1].Session {
 		t.Fatalf("同一会话的 sid 漂移了: %q -> %q", calls[0].Session, calls[1].Session)
+	}
+}
+
+func TestCommandCodeSessionHeaderSentForCommandCodeProvider(t *testing.T) {
+	h := setup(t, mockupstream.Config{RequireKey: "oc_sk_main_1111"},
+		"--upstream-provider", "commandcode")
+	resp := h.post("/v1/chat/completions", map[string]any{
+		"model":    "m",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}, map[string]string{"X-Conversation-ID": "conv-1"})
+	if resp.StatusCode != 200 {
+		t.Fatalf("状态码 = %d, %s", resp.StatusCode, readAll(t, resp.Body))
+	}
+	_ = resp.Body.Close()
+	calls := h.mock.Calls()
+	if calls[0].CommandCodeSession == "" {
+		t.Fatal("commandcode 上游必须收到 CommandCode-Session-Id（缺失会 400 session_id_required）")
+	}
+	if !strings.HasPrefix(calls[0].CommandCodeSession, "ses_") {
+		t.Fatalf("会话头 = %q", calls[0].CommandCodeSession)
+	}
+	if calls[0].Session != "" {
+		t.Fatalf("commandcode 上游不该收到 x-opencode-session: %q", calls[0].Session)
+	}
+	// 同一个 X-Conversation-ID 两轮必须得到同一个会话头
+	resp = h.post("/v1/chat/completions", map[string]any{
+		"model": "m",
+		"messages": []any{
+			map[string]any{"role": "user", "content": "hi"},
+			map[string]any{"role": "assistant", "content": "hello"},
+			map[string]any{"role": "user", "content": "again"},
+		},
+	}, map[string]string{"X-Conversation-ID": "conv-1"})
+	_ = resp.Body.Close()
+	calls = h.mock.Calls()
+	if calls[0].CommandCodeSession != calls[1].CommandCodeSession {
+		t.Fatalf("同一会话的 session id 漂移了: %q -> %q",
+			calls[0].CommandCodeSession, calls[1].CommandCodeSession)
+	}
+}
+
+func TestCommandCodeSessionUsesClientSessionHeader(t *testing.T) {
+	// 原生 OpenCode 不带 X-Conversation-ID，但会带 x-session-id（affinity）。
+	// 即使消息历史被改写（指纹会变），同一个客户端会话头也必须算出同一个
+	// CommandCode-Session-Id。
+	h := setup(t, mockupstream.Config{}, "--upstream-provider", "commandcode")
+	hdr := map[string]string{"x-session-id": "client-session-affinity-1"}
+	resp := h.post("/v1/chat/completions", map[string]any{
+		"model":    "m",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}, hdr)
+	_ = resp.Body.Close()
+	resp = h.post("/v1/chat/completions", map[string]any{
+		"model":    "m",
+		"messages": []any{map[string]any{"role": "user", "content": "hi, edited history"}},
+	}, hdr)
+	_ = resp.Body.Close()
+	calls := h.mock.Calls()
+	if len(calls) != 2 {
+		t.Fatalf("上游收到 %d 次请求", len(calls))
+	}
+	if calls[0].CommandCodeSession == "" {
+		t.Fatal("必须发送 CommandCode-Session-Id")
+	}
+	if calls[0].CommandCodeSession != calls[1].CommandCodeSession {
+		t.Fatalf("同一客户端会话头应产生同一个值: %q -> %q",
+			calls[0].CommandCodeSession, calls[1].CommandCodeSession)
+	}
+	// 不同客户端会话头必须得到不同值
+	resp = h.post("/v1/chat/completions", map[string]any{
+		"model":    "m",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}, map[string]string{"x-session-id": "client-session-affinity-2"})
+	_ = resp.Body.Close()
+	calls = h.mock.Calls()
+	if calls[2].CommandCodeSession == calls[0].CommandCodeSession {
+		t.Fatal("不同客户端会话头不应算出同一个 CommandCode-Session-Id")
+	}
+}
+
+// TestLargeRequestsBypassHTTP2OnAllPaths 守住“请求体达到阈值才走独立 h1”
+// 在三条路径上都生效：handleProxy（chat）、Anthropic count_tokens 与 Google
+// countTokens（forwardTransparent）。带图片的请求不再无条件分流：小于阈值
+// 的带图请求仍留在主池，达到阈值的（无论是否含图）才落到另一条连接上。
+func TestLargeRequestsBypassHTTP2OnAllPaths(t *testing.T) {
+	var mu sync.Mutex
+	var ports []string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, port, _ := net.SplitHostPort(r.RemoteAddr)
+		mu.Lock()
+		ports = append(ports, port)
+		mu.Unlock()
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"1","object":"chat.completion","model":"m",`+
+			`"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],`+
+			`"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	}))
+	t.Cleanup(up.Close)
+	h := setupWithBase(t, up.URL+"/v1", "--http2", "--http2-large-mb", "0.01")
+
+	lastPort := func() string {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		if len(ports) == 0 {
+			t.Fatal("上游没有收到请求")
+		}
+		return ports[len(ports)-1]
+	}
+	post := func(path string, body any) string {
+		t.Helper()
+		resp := h.post(path, body, nil)
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s 状态码 = %d, %s", path, resp.StatusCode, readAll(t, resp.Body))
+		}
+		return lastPort()
+	}
+	textChat := map[string]any{
+		"model":    "m",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}
+	imageChat := func(data string) map[string]any {
+		return map[string]any{
+			"model": "m",
+			"messages": []any{map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + data}},
+				map[string]any{"type": "text", "text": "看图"},
+			}}},
+		}
+	}
+	big := strings.Repeat("A", 20000)
+
+	main := post("/v1/chat/completions", textChat)
+	if again := post("/v1/chat/completions", textChat); again != main {
+		t.Fatalf("小文本请求应复用主连接池: %s -> %s", main, again)
+	}
+	// 小图低于阈值，也留在主池（图片不再无条件分流）
+	if got := post("/v1/chat/completions", imageChat("AAAA")); got != main {
+		t.Fatalf("小图 chat 请求应留在主连接池: %s != %s", got, main)
+	}
+	h1 := post("/v1/chat/completions", imageChat(big))
+	if h1 == main {
+		t.Fatal("超阈值的大 chat 请求应走独立 HTTP/1.1 连接池")
+	}
+	if again := post("/v1/chat/completions", imageChat(big)); again != h1 {
+		t.Fatalf("大请求应复用 h1 连接池: %s -> %s", h1, again)
+	}
+	// Anthropic count_tokens（forwardTransparent 路径）
+	if got := post("/v1/messages/count_tokens", map[string]any{
+		"model": "m",
+		"messages": []any{map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "image", "source": map[string]any{
+				"type": "base64", "media_type": "image/png", "data": big}},
+			map[string]any{"type": "text", "text": "看图"},
+		}}},
+	}); got != h1 {
+		t.Fatalf("超阈值 count_tokens 应走独立 h1 连接池: %s != %s", got, h1)
+	}
+	// Google countTokens（forwardTransparent 路径）
+	if got := post("/v1beta/models/gemini-x:countTokens", map[string]any{
+		"contents": []any{map[string]any{"role": "user", "parts": []any{
+			map[string]any{"inlineData": map[string]any{"mimeType": "image/png", "data": big}},
+		}}},
+	}); got != h1 {
+		t.Fatalf("超阈值 Google countTokens 应走独立 h1 连接池: %s != %s", got, h1)
 	}
 }
 

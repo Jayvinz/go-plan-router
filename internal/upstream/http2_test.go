@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -28,6 +29,9 @@ func newHTTP2TestClient(p config.ProxyConfig, insecure bool) *Client {
 	})
 	if insecure {
 		c.transport.TLSClientConfig.InsecureSkipVerify = true
+		if c.h1 != nil {
+			c.h1.TLSClientConfig.InsecureSkipVerify = true
+		}
 	}
 	return c
 }
@@ -170,6 +174,98 @@ func TestHTTP1DefaultStillUsesHTTP11(t *testing.T) {
 	}
 	if accepts.Load() != 1 {
 		t.Fatalf("HTTP/1.1 下两次请求应复用 1 条连接, 实际 %d 条", accepts.Load())
+	}
+}
+
+func doPostBody(t *testing.T, c *Client, ctx context.Context, url string, body []byte) string {
+	t.Helper()
+	resp, err := c.Do(ctx, "POST", url, body, map[string]string{"Content-Type": "application/json"})
+	if err != nil {
+		t.Fatalf("Do POST: %v", err)
+	}
+	out, err := c.ReadAll(resp.Body, 2*time.Second)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	return string(out)
+}
+
+// TestHTTP2HeavyRequestsUseDedicatedH1 守住分流规则：HTTP/2 开启时，请求体
+// 达到阈值的请求走独立的 HTTP/1.1 连接；小请求继续走 h2 且复用同一条连接，
+// 不与大上传挤在一条 TCP 上。
+func TestHTTP2HeavyRequestsUseDedicatedH1(t *testing.T) {
+	var h2Count, h1Count atomic.Int32
+	srv, accepts := startH2Backend(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor == 2 {
+			h2Count.Add(1)
+		} else {
+			h1Count.Add(1)
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	c := New(Config{
+		ConnectTimeout: 3 * time.Second, TTFTimeout: 3 * time.Second,
+		IdleTimeout: 2 * time.Second, PoolIdle: 30 * time.Second,
+		MaxIdlePerHost: 8, KeepAlive: true, BreakerThreshold: 0,
+		HTTP2: true, HTTP2LargeBodyBytes: 1024,
+	})
+	c.transport.TLSClientConfig.InsecureSkipVerify = true
+	c.h1.TLSClientConfig.InsecureSkipVerify = true
+	defer c.Close()
+
+	ctx := context.Background()
+	small := []byte(`{"a":1}`)
+	big := bytes.Repeat([]byte("x"), 1024)
+	for range 2 {
+		if got := doPostBody(t, c, ctx, srv.URL, small); got != "ok" {
+			t.Fatalf("小请求返回 %q", got)
+		}
+	}
+	if got := doPostBody(t, c, ctx, srv.URL, big); got != "ok" {
+		t.Fatalf("大请求返回 %q", got)
+	}
+	if got := doPostBody(t, c, ctx, srv.URL, small); got != "ok" {
+		t.Fatalf("小请求返回 %q", got)
+	}
+	if h2Count.Load() != 3 || h1Count.Load() != 1 {
+		t.Fatalf("分流不对: h2=%d (want 3) h1=%d (want 1)", h2Count.Load(), h1Count.Load())
+	}
+	// 1 条共享 h2 连接 + 1 条独立 h1 连接。
+	if got := accepts.Load(); got != 2 {
+		t.Fatalf("连接数 = %d, want 2 (1 h2 + 1 h1)", got)
+	}
+}
+
+// TestHTTP2LargeThresholdZeroDisablesSizeBypass 守住 0 = 关闭体积分流的语义：
+// 所有请求（无论多大）都留在 h2 上。
+func TestHTTP2LargeThresholdZeroDisablesSizeBypass(t *testing.T) {
+	var h2Count, h1Count atomic.Int32
+	srv, _ := startH2Backend(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor == 2 {
+			h2Count.Add(1)
+		} else {
+			h1Count.Add(1)
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	c := New(Config{
+		ConnectTimeout: 3 * time.Second, TTFTimeout: 3 * time.Second,
+		IdleTimeout: 2 * time.Second, PoolIdle: 30 * time.Second,
+		MaxIdlePerHost: 8, KeepAlive: true, BreakerThreshold: 0,
+		HTTP2: true, HTTP2LargeBodyBytes: 0,
+	})
+	c.transport.TLSClientConfig.InsecureSkipVerify = true
+	c.h1.TLSClientConfig.InsecureSkipVerify = true
+	defer c.Close()
+
+	ctx := context.Background()
+	doPostBody(t, c, ctx, srv.URL, bytes.Repeat([]byte("x"), 8<<20))
+	doPostBody(t, c, ctx, srv.URL, []byte("img"))
+	if h2Count.Load() != 2 || h1Count.Load() != 0 {
+		t.Fatalf("阈值 0 应全部走 h2: h2=%d h1=%d", h2Count.Load(), h1Count.Load())
 	}
 }
 

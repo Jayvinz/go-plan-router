@@ -35,6 +35,7 @@ your client ──▶ /v1/chat/completions ─┐
 |---|---|---|
 | **Four protocols, forwarded verbatim** | chat / responses / messages / Google v1beta each hit their own native endpoint; bodies go through byte for byte | no translator means no field gets lost in translation; whatever the upstream supports is what the client gets. Gemini models that only speak the native API (such as `gemini-4-argon`) work too |
 | **Dedicated OpenCode Go support** | auto-detects opencode.ai and adds `x-opencode-session`, with four session-key derivation modes | client forms have no field for that header; without it you cannot connect, and without a stable key the prompt cache hit rate drops to zero and cost goes up 5–25× |
+| **Command Code Provider API support** | auto-detects `commandcode.ai` (including subdomains) and adds `CommandCode-Session-Id` (same derived sid as `x-opencode-session`) | starting 2026-12-23 23:59 UTC requests without it fail with `400 session_id_required` (not charged, but unusable) |
 | **Switchable client identity** | 14 built-in presets (Claude Code / Codex / Cursor / Trae / Qoder / Antigravity …), one flag to switch | upstreams gate on the client fingerprint; changing it needs no code change, and a version bump is a single flag |
 | **Built for weak networks** | separate connect / first-byte / inter-chunk idle timeouts, per-host circuit breaker, in-stream watchdog, key-pool retry | one 600 s ceiling cannot tell "upstream is dead" from "the link hiccuped"; three stages name the one that stalled |
 | **Connection reuse** | keep-alive pool plus a TLS session-ticket cache | on a bad link the handshake is often the expensive part (measured 0.5–5.9 s handshake vs 0.6 s TTFB on the same gateway); reuse skips the whole round trip |
@@ -140,10 +141,10 @@ same way.
 
 ```
 [proxy] 已配置 1 个上游 key
-[proxy] 监听     http://127.0.0.1:45104   (v1.2.0 / sqlite)
+[proxy] 监听     http://127.0.0.1:45104   (v1.3.0 / sqlite)
 [proxy] 实例     opencode-proxy · /home/me/svc/opencode-proxy
 [proxy] 数据库   /home/me/svc/opencode-proxy/metrics.db
-[proxy] 提供商   opencode  会话头=发送
+[proxy] 提供商   opencode  会话头=x-opencode-session
 [proxy] 上游     https://opencode.ai/inference/go/openai/v1/chat/completions
 [proxy] 上游key  n=1 mode=serial available=1
 ```
@@ -394,7 +395,15 @@ a different variable and those keys are silently dropped.
 ```bash
 UPSTREAM_BASE_URL=https://api.example.com/v1
 UPSTREAM_API_KEY=sk-xxx
-UPSTREAM_PROVIDER=auto          # auto / opencode / generic
+UPSTREAM_PROVIDER=auto          # auto / opencode / commandcode / generic
+```
+
+To use the Command Code Provider API, point the base at it (up to `/provider/v1`):
+
+```bash
+UPSTREAM_BASE_URL=https://api.commandcode.ai/provider/v1
+UPSTREAM_API_KEY=<CMD_API_KEY>
+UPSTREAM_PROVIDER=auto          # detected as commandcode
 ```
 
 Endpoint templates (`/v1` belongs in the base):
@@ -412,10 +421,20 @@ Endpoint templates (`/v1` belongs in the base):
 the v1beta root such as `.../google/v1beta`) override the derived endpoints one by
 one. Old `OPENCODE_*` names still work; generic names win when both are set.
 
-The `x-opencode-session` header is sent only when the provider is OpenCode —
-strict upstreams reject unknown headers with a 400. Override with
-`UPSTREAM_PROVIDER`, `UPSTREAM_SEND_SESSION_HEADER=1|0`, or `--session-header` /
-`--no-session-header`.
+`auto` also detects Command Code by host only: `commandcode.ai` (or a subdomain)
+selects `commandcode`, which composes the same paths as `generic` (the base
+already includes `/v1`). Custom relays must set `UPSTREAM_PROVIDER=commandcode`.
+
+The session header name depends on the provider: `x-opencode-session` for
+OpenCode and `CommandCode-Session-Id` for the Command Code Provider API
+(`/v1/chat/completions`, `/v1/responses`, `/v1/messages`). Starting 2026-12-23
+23:59 UTC, GOAT / Pro / Max requests without it fail with
+`400 session_id_required` (not charged). Both use the same locally derived,
+per-conversation stable sid. Generic upstreams by default get no session header
+— strict upstreams reject unknown headers with a 400. Override with
+`UPSTREAM_PROVIDER=opencode|commandcode|generic`, `UPSTREAM_SEND_SESSION_HEADER=1|0`,
+or `--session-header` / `--no-session-header` (applies to the active provider's
+session header).
 
 ### Upstream network proxy
 
@@ -469,8 +488,14 @@ why it stays off by default — enable it on one host and measure first. Once
 enabled, `UPSTREAM_HTTP2_PING_SECONDS` (e.g. 40; a protocol PING frame, no
 quota cost) plus a longer `UPSTREAM_POOL_IDLE_SECONDS` (e.g. 300-600) keeps
 the connection across thinking pauses, and `UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS`
-(e.g. 30) bounds writes on half-dead tunnels; defaults are off / 15s. There is
-also `UPSTREAM_HTTP3=1` / `--http3` to switch to HTTP/3 (QUIC): direct
+(e.g. 30) bounds writes on half-dead tunnels; defaults are off / 15s. Once
+enabled, **requests whose body reaches 5MB (image-bearing requests included,
+judged by total body size) are routed to a separate HTTP/1.1 pool** instead of
+sharing the h2 connection — uploading dozens of large images will not stall
+concurrent small requests. Tune the threshold with
+`UPSTREAM_HTTP2_LARGE_MB` / `--http2-large-mb` (default 5; `0` disables it).
+There is also `UPSTREAM_HTTP3=1` / `--http3` to
+switch to HTTP/3 (QUIC): direct
 deployments without an upstream proxy and with `https://` endpoints only
 (warns and ignores when a proxy is set or an endpoint uses `http://`),
 overrides HTTP/2 options, and has no automatic fallback. See the HTTP/2 and

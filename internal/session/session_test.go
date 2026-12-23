@@ -387,6 +387,19 @@ func TestAgentTypeAndLineage(t *testing.T) {
 	if LineageHint(nil) != "" {
 		t.Fatal("没有头时应返回空串（不占日志）")
 	}
+	if Affinity(headers("x-session-id", "  sess-affinity-1  ")) != "sess-affinity-1" {
+		t.Fatal("没有 X-Conversation-ID 时应回退到客户端会话头（x-session-id）")
+	}
+	if Affinity(headers("x-opencode-session", "ses_abc")) != "ses_abc" {
+		t.Fatal("原生 opencode 的 x-opencode-session 也应作为会话亲和来源")
+	}
+	if Affinity(headers("x-session-id", "null")) != "" {
+		t.Fatal("null/undefined 之类的占位值不能当会话 id")
+	}
+	// X-Conversation-ID 仍然优先于其它会话头
+	if got := Affinity(headers("X-Conversation-ID", "conv-1", "x-session-id", "sess-1")); got != "conv-1" {
+		t.Fatalf("X-Conversation-ID 应优先: %q", got)
+	}
 	if Affinity(headers("X-Conversation-ID", "  c1  ")) != "c1" {
 		t.Fatal("Affinity 应 trim")
 	}

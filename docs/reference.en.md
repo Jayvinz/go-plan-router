@@ -65,7 +65,7 @@ for k, v := range opts.ClientHeaders {  // default: the OpenCode CLI fingerprint
     h[k] = v
 }
 if opts.SendSessionHeader {
-    h["x-opencode-session"] = sid
+    h[opts.SessionHeaderName] = sid  // opencode: x-opencode-session; commandcode: CommandCode-Session-Id
 }
 ```
 
@@ -385,7 +385,7 @@ When bound to a non-loopback address the banner prints the actual LAN address,
 so you can copy it straight into a client:
 
 ```
-[proxy] 监听     http://192.168.5.13:45104   (v1.2.0 / sqlite)
+[proxy] 监听     http://192.168.5.13:45104   (v1.3.0 / sqlite)
 [proxy] 绑定     0.0.0.0:45104 (对外可访问)
 [proxy] 实例     work · /home/me/simple-llm-router
 ```
@@ -1014,7 +1014,11 @@ the version segment (such as `/v1`) in the base:
 
 The default base is `https://opencode.ai/inference/go`, which composes exactly
 the previous URLs. `auto` picks the OpenCode template for host `opencode.ai` or
-a path containing `/inference/go` (trailing slash optional); `--upstream-provider` overrides both the
+a path containing `/inference/go` (trailing slash optional); host `commandcode.ai`
+(or a subdomain) selects `commandcode` (same templates as `generic`; write the
+base up to `/provider/v1`, e.g. `https://api.commandcode.ai/provider/v1`). Detection
+is host-only — `/provider/v1` is not unique to Command Code; custom relays must
+set `UPSTREAM_PROVIDER=commandcode`. `--upstream-provider` overrides both the
 template and the session-header policy. Use `UPSTREAM_CHAT_URL`,
 `UPSTREAM_RESPONSES_URL`, `UPSTREAM_MESSAGES_URL`, `UPSTREAM_GOOGLE_URL` (the
 v1beta root such as `.../google/v1beta`) or `UPSTREAM_MODELS_URL` when an endpoint
@@ -1030,24 +1034,33 @@ notice in the startup banner.
 
 ### When the session header is sent
 
-`x-opencode-session` decides both whether OpenCode serves the request and how
-the cache prefix is named. OpenCode needs it; generic services either ignore
-it or, in stricter implementations, reject it with a 400.
+The header name and its on/off switch both follow the provider. The value is
+always the same locally derived, per-conversation stable sid (unchanged across
+turns and across key-retry attempts):
+
+| provider | Session header | Notes |
+|---|---|---|
+| `opencode` | `x-opencode-session` | decides both whether OpenCode serves the request and how the cache prefix is named; required |
+| `commandcode` | `CommandCode-Session-Id` | Command Code Provider API (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`); starting 2026-12-23 23:59 UTC, GOAT / Pro / Max requests without it fail with `400 session_id_required` (not charged) |
+| `generic` | none | most services ignore it, stricter ones reject unknown headers with a 400 |
 
 `UPSTREAM_PROVIDER` (default `auto`) and `UPSTREAM_SEND_SESSION_HEADER`
 (default `auto`) combine like this:
 
 | Configuration | Result |
 |---|---|
-| `auto` and host is `opencode.ai` or path has `/inference/go` | `provider=opencode`, header sent |
+| `auto` and host is `opencode.ai` or path has `/inference/go` | `provider=opencode`, sends `x-opencode-session` |
+| `auto` and host is `commandcode.ai` (or a subdomain) | `provider=commandcode`, sends `CommandCode-Session-Id` |
 | `auto` and only the legacy `OPENCODE_UPSTREAM` is set | `provider=opencode`, header sent (upgrade compatibility) |
 | `auto` with any other address | `provider=generic`, header skipped |
-| `UPSTREAM_PROVIDER=opencode/generic` | overrides detection |
+| `UPSTREAM_PROVIDER=opencode/commandcode/generic` | overrides detection |
 | `UPSTREAM_SEND_SESSION_HEADER=1/0` | final say at the environment level |
 
-CLI `--session-header` / `--no-session-header` beat the environment. Note that
-with `generic`, upstream caching is no longer keyed by session — hit rates drop
-unless that upstream caches by content (the Messages protocol already does, via
+CLI `--session-header` / `--no-session-header` beat the environment and apply to
+the active provider's session header (for `generic`, forcing it still sends
+`x-opencode-session` for backwards compatibility). Note that with `generic`,
+upstream caching is no longer keyed by session — hit rates drop unless that
+upstream caches by content (the Messages protocol already does, via
 `cache_control` breakpoints).
 
 ### How the proxy is applied
@@ -1193,6 +1206,19 @@ concurrent requests to the same upstream **share one TLS connection**
   slow request does not hurt others. With a flaky proxy node multiplexing is
   not necessarily faster than the pool — hence an opt-in switch that stays off
   by default.
+- **Large requests bypass to a dedicated HTTP/1.1 pool.** With h2 on, requests
+  whose **body reaches the threshold** are routed to a separate HTTP/1.1
+  connection pool instead of sharing the h2 connection: this avoids both
+  shared-TCP head-of-line blocking and a huge upload exhausting the
+  connection-level flow-control window and stalling concurrent small requests.
+  Other small requests keep using h2 multiplexing. Image-bearing requests are
+  judged by the same total body size — they no longer bypass unconditionally
+  (small image requests stay on h2). Threshold:
+  `UPSTREAM_HTTP2_LARGE_MB` (default 5MB, `--http2-large-mb`; `0` disables
+  size-based bypass, everything stays on h2). The h1 transport uses its own TLS session
+  cache so it never resumes a session negotiated with h2 ALPN. Covered by
+  `TestHTTP2HeavyRequestsUseDedicatedH1` /
+  `TestHTTP2LargeThresholdZeroDisablesSizeBypass`.
 - **Reconnects after the connection is cut.** Node switches or idle tunnel
   reclaim kill the current h2 connection; the next request dials a fresh one
   (`TestHTTP2ReconnectsAfterConnectionLost`). Note that a stream whose request
@@ -1231,7 +1257,7 @@ concurrent requests to the same upstream **share one TLS connection**
     the connection when no bytes can be written for 30s, bounding half-dead
     tunnels during request body upload. 0 = off (default).
   - Both apply only to HTTP/2 and require `UPSTREAM_HTTP2=1`; the startup
-    banner shows `HTTP/2 开 (多路复用 · ping 40s/15s · 写超时 30s)`.
+    banner shows `HTTP/2 开 (多路复用 · ≥5MB 走独立 h1 · ping 40s/15s · 写超时 30s)`.
   - Note the upstream/CDN edge (Cloudflare) may GOAWAY idle connections first;
     the actual useful lifetime is environment-specific. Either way, dead
     connections are detected by the ping or rebuilt on the next request without
@@ -1378,11 +1404,12 @@ simple-llm-router version
                         (WEIGHT is the balance weight, |0 disables; overrides UPSTREAM_API_KEYS)
   --key-mode MODE       serial | balance          (default serial, env UPSTREAM_KEY_MODE;
                         balance = session stickiness + weighted sharing)
-  --upstream-provider   auto | opencode | generic (default auto)
+  --upstream-provider   auto | opencode | commandcode | generic (default auto)
                         auto infers from the address; also picks the path
-                        template and whether the session header is sent
-  --session-header      always send x-opencode-session
-  --no-session-header   never send x-opencode-session
+                        template and the session header name
+                        (opencode: x-opencode-session; commandcode: CommandCode-Session-Id)
+  --session-header      always send the active provider's session header
+  --no-session-header   never send a session header
   --upstream-proxy URL  http://host:port or socks5://host:port
                         (overrides UPSTREAM_PROXY; upstream traffic only)
   --no-upstream-proxy   disable the upstream proxy
@@ -1398,6 +1425,7 @@ simple-llm-router version
   --http2-ping SEC      send a PING when an HTTP/2 connection is idle this many seconds (default 0 = off)
   --http2-ping-timeout SEC  timeout waiting for the PING ACK (default 15; closes the connection)
   --http2-write-timeout SEC timeout when no bytes can be written to an HTTP/2 connection (default 0 = off)
+  --http2-large-mb MB   bodies >= MB use a dedicated HTTP/1.1 connection (default 5; 0 = off)
   --http3               use HTTP/3 (QUIC) to the upstream (direct connections only; ignored when a proxy is set; overrides --http2)
   --access-key KEY      enable downstream access control (repeatable)
   --admin-key KEY       dashboard /api/* admin key, keep it separate (repeatable)
@@ -1447,6 +1475,7 @@ Go's `flag` package accepts both `-port` and `--port`.
 | `UPSTREAM_HTTP2_PING_SECONDS` | send a PING when an HTTP/2 connection is idle this many seconds, default 0 (off); needs `UPSTREAM_HTTP2=1` |
 | `UPSTREAM_HTTP2_PING_TIMEOUT_SECONDS` | seconds to wait for the PING ACK, default 15; closes the connection on timeout |
 | `UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS` | seconds without write progress before closing an HTTP/2 connection, default 0 (off); needs `UPSTREAM_HTTP2=1` |
+| `UPSTREAM_HTTP2_LARGE_MB` | requests whose body (images included, judged by total size) reaches this MB go over a dedicated HTTP/1.1 connection instead of the shared h2 connection; default 5, `0` = off; needs `UPSTREAM_HTTP2=1` |
 | `UPSTREAM_HTTP3` | use HTTP/3 (QUIC) to the upstream, off by default; direct connections only and endpoints must be `https://` (warns and ignores when an upstream proxy is set or an endpoint uses `http://`); overrides HTTP2 options; same as `--http3` |
 | `UPSTREAM_URL` | previous full-chat-URL alias; ignored when `UPSTREAM_BASE_URL` is set |
 | `OPENCODE_UPSTREAM`, `OPENCODE_UPSTREAM_MODELS`, other `OPENCODE_*` | legacy names, still honoured; generic names win on conflict |

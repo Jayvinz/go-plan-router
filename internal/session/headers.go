@@ -169,22 +169,65 @@ func AgentType(h http.Header) string {
 	return string(out)
 }
 
+// clientSessionHeaders 是 coding agent 客户端自己发的会话头，按优先级排列。
+//
+// 为什么不能只看 X-Conversation-ID：原生 OpenCode 不带 WorkBuddy 那套头，
+// 它自己会发 x-session-id / x-session-affinity / x-opencode-session（值都是
+// 同一个会话亲和 id）；Command Code CLI 也会发 x-session-id（它的 sessionId）；
+// Claude Code / Codex 等各有自己的头。Command Code Provider API 自己就认这些
+// 头作为 CommandCode-Session-Id 的回退，所以我们把它们作为会话亲和来源，
+// 让同一线程稳定落到同一个 sid，而不是等消息指纹被改写后漂移。
+var clientSessionHeaders = []string{
+	"CommandCode-Session-Id",
+	"X-Claude-Code-Session-Id",
+	"session-id",
+	"session_id",
+	"x-session-affinity",
+	"x-deepseek-harness-session-id",
+	"agent-session-id",
+	"x-session-id",
+	"x-opencode-session",
+}
+
+// validAffinity 校验客户端会话头取值（对应 Command Code 对会话 id 的要求：
+// 1~256 个可打印 ASCII，且不是 "null"/"undefined"）。
+func validAffinity(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" || len(v) > 256 {
+		return ""
+	}
+	if strings.EqualFold(v, "null") || strings.EqualFold(v, "undefined") {
+		return ""
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < 0x20 || v[i] > 0x7e {
+			return ""
+		}
+	}
+	return v
+}
+
 // Affinity 是客户端声明的会话归属 id，用作**缓存命名空间**。
 //
-// WorkBuddy 每个模型请求都带 X-Conversation-ID（实测 100%），同一个会话内
-// 恒定。所以它是我们能拿到的最稳定的“这段历史属于谁”的信号，比拿消息指纹
-// 现算可靠得多：指纹一变（改图 / system-reminder 改写 / 工具结果重排）就换
-// 命名空间，上游那整段缓存立刻读不到；而 conv 不会变。
-//
-// 原生 opencode 客户端不发这个头，返回空串，调用方回退到指纹模式。
+// 优先 X-Conversation-ID：WorkBuddy 每个模型请求都带它（实测 100%），同一会话
+// 内恒定，且子代理的链路语义由它承载。没有它时回退到各 coding agent 自己的
+// 会话头（OpenCode 的 x-session-id / x-session-affinity / x-opencode-session，
+// Command Code 的 x-session-id 等）。一个都没有才返回空串，调用方回退到指纹。
 func Affinity(h http.Header) string {
 	if h == nil {
 		return ""
 	}
-	v := strings.TrimSpace(h.Get("X-Conversation-Id"))
 	// UUID 是 36 字符；留 128 只是防御异常客户端把整个 header 塞进来。
-	if len(v) > 128 {
-		v = v[:128]
+	if v := strings.TrimSpace(h.Get("X-Conversation-Id")); v != "" {
+		if len(v) > 128 {
+			v = v[:128]
+		}
+		return v
 	}
-	return v
+	for _, name := range clientSessionHeaders {
+		if v := validAffinity(h.Get(name)); v != "" {
+			return v
+		}
+	}
+	return ""
 }

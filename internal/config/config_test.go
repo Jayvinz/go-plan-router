@@ -33,7 +33,7 @@ func clearEnv(t *testing.T) {
 		"UPSTREAM_TCP_KEEPALIVE", "UPSTREAM_BREAKER_THRESHOLD",
 		"UPSTREAM_BREAKER_OPEN_SECONDS", "UPSTREAM_HTTP2", "UPSTREAM_HTTP2_PING_SECONDS",
 		"UPSTREAM_HTTP2_PING_TIMEOUT_SECONDS", "UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS",
-		"UPSTREAM_HTTP3", "PROXY_NO_DOTENV",
+		"UPSTREAM_HTTP2_LARGE_MB", "UPSTREAM_HTTP3", "PROXY_NO_DOTENV",
 		"PROXY_CLIENT_IDENTITY", "PROXY_CLIENT_UA", "PROXY_CLIENT_HEADERS",
 	}
 	for _, n := range names {
@@ -188,6 +188,10 @@ func TestProviderAutoInference(t *testing.T) {
 		{"https://gw.internal/inference/go", ProviderOpenCode},
 		{"https://gw.internal/inference/go/", ProviderOpenCode},
 		{"https://gw.internal/inference/go/openai/v1/chat/completions", ProviderOpenCode},
+		{"https://api.commandcode.ai/provider/v1", ProviderCommandCode},
+		{"https://commandcode.ai/provider/v1", ProviderCommandCode},
+		{"https://gw.internal/provider/v1", ProviderGeneric}, // 路径不是 Command Code 独有, 不能按路径猜
+		{"https://gw.internal/provider/v1/chat/completions", ProviderGeneric},
 		{"https://api.example.com/v1", ProviderGeneric},
 		{"http://127.0.0.1:45999/v1", ProviderGeneric},
 	}
@@ -224,6 +228,51 @@ func TestSessionHeaderOverrides(t *testing.T) {
 	o = parseOK(t, "--dir", t.TempDir())
 	if !o.SendSessionHeader {
 		t.Fatal("auto 时 opencode 上游应发送会话头")
+	}
+}
+
+func TestCommandCodeProviderDefaults(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("UPSTREAM_BASE_URL", "https://api.commandcode.ai/provider/v1")
+	o := parseOK(t, "--dir", t.TempDir())
+	if o.Provider != ProviderCommandCode {
+		t.Fatalf("provider = %q, 期望 commandcode", o.Provider)
+	}
+	if o.Endpoints.Chat != "https://api.commandcode.ai/provider/v1/chat/completions" {
+		t.Fatalf("chat = %q", o.Endpoints.Chat)
+	}
+	if o.Endpoints.Responses != "https://api.commandcode.ai/provider/v1/responses" {
+		t.Fatalf("responses = %q", o.Endpoints.Responses)
+	}
+	if o.Endpoints.Messages != "https://api.commandcode.ai/provider/v1/messages" {
+		t.Fatalf("messages = %q", o.Endpoints.Messages)
+	}
+	if o.Endpoints.Models != "https://api.commandcode.ai/provider/v1/models" {
+		t.Fatalf("models = %q", o.Endpoints.Models)
+	}
+	if !o.SendSessionHeader {
+		t.Fatal("commandcode 上游必须默认发送 CommandCode-Session-Id")
+	}
+	if o.SessionHeaderName != "CommandCode-Session-Id" {
+		t.Fatalf("会话头名 = %q", o.SessionHeaderName)
+	}
+	// 显式开关同样能覆盖
+	t.Setenv("UPSTREAM_SEND_SESSION_HEADER", "0")
+	o = parseOK(t, "--dir", t.TempDir())
+	if o.SendSessionHeader {
+		t.Fatal("UPSTREAM_SEND_SESSION_HEADER=0 应关掉 commandcode 会话头")
+	}
+	// 显式 provider 在非 commandcode 域名上也能切过去
+	clearEnv(t)
+	t.Setenv("UPSTREAM_BASE_URL", "https://gw.internal/v1")
+	o = parseOK(t, "--dir", t.TempDir(), "--upstream-provider", "commandcode")
+	if o.Provider != ProviderCommandCode || !o.SendSessionHeader ||
+		o.SessionHeaderName != "CommandCode-Session-Id" {
+		t.Fatalf("显式 commandcode 没生效: provider=%q send=%v name=%q",
+			o.Provider, o.SendSessionHeader, o.SessionHeaderName)
+	}
+	if o.Endpoints.Chat != "https://gw.internal/v1/chat/completions" {
+		t.Fatalf("显式 commandcode 端点 = %q", o.Endpoints.Chat)
 	}
 }
 
@@ -356,6 +405,33 @@ func TestHTTP2TuningOptions(t *testing.T) {
 	}
 	if o.HTTP2PingTimeout != 15*time.Second {
 		t.Fatalf("ping 等待超时传 0 应回落到 15s: %v", o.HTTP2PingTimeout)
+	}
+}
+
+// TestHTTP2LargeBodyOption 守住大请求分流阈值：默认 3.5MB；env / flag 覆盖；
+// 0 与负数表示关闭体积分流（含图片仍走独立 h1）；过大值钳到 1024MB。
+func TestHTTP2LargeBodyOption(t *testing.T) {
+	clearEnv(t)
+	o := parseOK(t, "--dir", t.TempDir())
+	if o.HTTP2LargeBytes != 7<<19 {
+		t.Fatalf("默认阈值应为 3.5MB: %d", o.HTTP2LargeBytes)
+	}
+	t.Setenv("UPSTREAM_HTTP2_LARGE_MB", "2.5")
+	o = parseOK(t, "--dir", t.TempDir())
+	if want := int64((2 << 20) + (512 << 10)); o.HTTP2LargeBytes != want {
+		t.Fatalf("env 解析不对: %d, want %d", o.HTTP2LargeBytes, want)
+	}
+	o = parseOK(t, "--dir", t.TempDir(), "--http2-large-mb", "0")
+	if o.HTTP2LargeBytes != 0 {
+		t.Fatalf("--http2-large-mb 0 应关闭体积分流: %d", o.HTTP2LargeBytes)
+	}
+	o = parseOK(t, "--dir", t.TempDir(), "--http2-large-mb", "-3")
+	if o.HTTP2LargeBytes != 0 {
+		t.Fatalf("负数应按 0 处理: %d", o.HTTP2LargeBytes)
+	}
+	o = parseOK(t, "--dir", t.TempDir(), "--http2-large-mb", "9999")
+	if o.HTTP2LargeBytes != 1024<<20 {
+		t.Fatalf("过大应钳到 1024MB: %d", o.HTTP2LargeBytes)
 	}
 }
 

@@ -69,6 +69,8 @@ type Call struct {
 	Stream   bool
 	Auth     string
 	Session  string
+	// CommandCodeSession 是 CommandCode-Session-Id 请求头的值。
+	CommandCodeSession string
 	// AnthropicVersion / AnthropicBeta 用来断言协议头有没有被透传。
 	AnthropicVersion string
 	AnthropicBeta    string
@@ -168,6 +170,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	auth := r.Header.Get("Authorization")
 	sid := r.Header.Get("x-opencode-session")
+	ccSession := r.Header.Get("CommandCode-Session-Id")
 	anthropicVersion := r.Header.Get("anthropic-version")
 	anthropicBeta := r.Header.Get("anthropic-beta")
 
@@ -176,7 +179,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.calls = append(s.calls, Call{Path: path, RawQuery: r.URL.RawQuery,
 		Model: model, Stream: stream,
-		Auth: auth, Session: sid, AnthropicVersion: anthropicVersion,
+		Auth: auth, Session: sid, CommandCodeSession: ccSession, AnthropicVersion: anthropicVersion,
 		AnthropicBeta: anthropicBeta, Headers: headers, Body: body,
 		RawBody: append([]byte(nil), raw...)})
 	s.mu.Unlock()
