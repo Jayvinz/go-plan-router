@@ -1214,7 +1214,7 @@ concurrent requests to the same upstream **share one TLS connection**
   Other small requests keep using h2 multiplexing. Image-bearing requests are
   judged by the same total body size — they no longer bypass unconditionally
   (small image requests stay on h2). Threshold:
-  `UPSTREAM_HTTP2_LARGE_MB` (default 5MB, `--http2-large-mb`; `0` disables
+  `UPSTREAM_HTTP2_LARGE_MB` (default 3.5MB, `--http2-large-mb`; `0` disables
   size-based bypass, everything stays on h2). The h1 transport uses its own TLS session
   cache so it never resumes a session negotiated with h2 ALPN. Covered by
   `TestHTTP2HeavyRequestsUseDedicatedH1` /
@@ -1257,7 +1257,7 @@ concurrent requests to the same upstream **share one TLS connection**
     the connection when no bytes can be written for 30s, bounding half-dead
     tunnels during request body upload. 0 = off (default).
   - Both apply only to HTTP/2 and require `UPSTREAM_HTTP2=1`; the startup
-    banner shows `HTTP/2 开 (多路复用 · ≥5MB 走独立 h1 · ping 40s/15s · 写超时 30s)`.
+    banner shows `HTTP/2 开 (多路复用 · ≥3.5MB 走独立 h1 · ping 40s/15s · 写超时 30s)`.
   - Note the upstream/CDN edge (Cloudflare) may GOAWAY idle connections first;
     the actual useful lifetime is environment-specific. Either way, dead
     connections are detected by the ping or rebuilt on the next request without
@@ -1425,7 +1425,7 @@ simple-llm-router version
   --http2-ping SEC      send a PING when an HTTP/2 connection is idle this many seconds (default 0 = off)
   --http2-ping-timeout SEC  timeout waiting for the PING ACK (default 15; closes the connection)
   --http2-write-timeout SEC timeout when no bytes can be written to an HTTP/2 connection (default 0 = off)
-  --http2-large-mb MB   bodies >= MB use a dedicated HTTP/1.1 connection (default 5; 0 = off)
+  --http2-large-mb MB   bodies >= MB use a dedicated HTTP/1.1 connection (default 3.5; 0 = off)
   --http3               use HTTP/3 (QUIC) to the upstream (direct connections only; ignored when a proxy is set; overrides --http2)
   --access-key KEY      enable downstream access control (repeatable)
   --admin-key KEY       dashboard /api/* admin key, keep it separate (repeatable)
@@ -1475,7 +1475,7 @@ Go's `flag` package accepts both `-port` and `--port`.
 | `UPSTREAM_HTTP2_PING_SECONDS` | send a PING when an HTTP/2 connection is idle this many seconds, default 0 (off); needs `UPSTREAM_HTTP2=1` |
 | `UPSTREAM_HTTP2_PING_TIMEOUT_SECONDS` | seconds to wait for the PING ACK, default 15; closes the connection on timeout |
 | `UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS` | seconds without write progress before closing an HTTP/2 connection, default 0 (off); needs `UPSTREAM_HTTP2=1` |
-| `UPSTREAM_HTTP2_LARGE_MB` | requests whose body (images included, judged by total size) reaches this MB go over a dedicated HTTP/1.1 connection instead of the shared h2 connection; default 5, `0` = off; needs `UPSTREAM_HTTP2=1` |
+| `UPSTREAM_HTTP2_LARGE_MB` | requests whose body (images included, judged by total size) reaches this MB go over a dedicated HTTP/1.1 connection instead of the shared h2 connection; default 3.5, `0` = off; needs `UPSTREAM_HTTP2=1` |
 | `UPSTREAM_HTTP3` | use HTTP/3 (QUIC) to the upstream, off by default; direct connections only and endpoints must be `https://` (warns and ignores when an upstream proxy is set or an endpoint uses `http://`); overrides HTTP2 options; same as `--http3` |
 | `UPSTREAM_URL` | previous full-chat-URL alias; ignored when `UPSTREAM_BASE_URL` is set |
 | `OPENCODE_UPSTREAM`, `OPENCODE_UPSTREAM_MODELS`, other `OPENCODE_*` | legacy names, still honoured; generic names win on conflict |

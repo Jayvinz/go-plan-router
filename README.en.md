@@ -489,11 +489,11 @@ enabled, `UPSTREAM_HTTP2_PING_SECONDS` (e.g. 40; a protocol PING frame, no
 quota cost) plus a longer `UPSTREAM_POOL_IDLE_SECONDS` (e.g. 300-600) keeps
 the connection across thinking pauses, and `UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS`
 (e.g. 30) bounds writes on half-dead tunnels; defaults are off / 15s. Once
-enabled, **requests whose body reaches 5MB (image-bearing requests included,
+enabled, **requests whose body reaches 3.5MB (image-bearing requests included,
 judged by total body size) are routed to a separate HTTP/1.1 pool** instead of
 sharing the h2 connection — uploading dozens of large images will not stall
 concurrent small requests. Tune the threshold with
-`UPSTREAM_HTTP2_LARGE_MB` / `--http2-large-mb` (default 5; `0` disables it).
+`UPSTREAM_HTTP2_LARGE_MB` / `--http2-large-mb` (default 3.5; `0` disables it).
 There is also `UPSTREAM_HTTP3=1` / `--http3` to
 switch to HTTP/3 (QUIC): direct
 deployments without an upstream proxy and with `https://` endpoints only

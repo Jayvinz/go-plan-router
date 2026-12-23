@@ -1118,7 +1118,7 @@ ALPN 协商出 `h2`，同一上游的并发请求**共享一条 TLS 连接**（�
   队头阻塞，也避免几十 MB 的请求体吃紧连接级流控窗口、拖慢同连接上的并发
   小请求；其余小请求继续走 h2 多路复用。含图片的请求也一样按请求体整体
   字节数判断，不再按“是否含图”无条件分流（小图请求留在 h2）。阈值
-  `UPSTREAM_HTTP2_LARGE_MB`（默认 5MB，`--http2-large-mb`；`0` = 关闭体积
+  `UPSTREAM_HTTP2_LARGE_MB`（默认 3.5MB，`--http2-large-mb`；`0` = 关闭体积
   分流，所有请求都留在 h2）。h1 传输使用
   独立的 TLS 会话缓存，避免恢复出按 h2 ALPN 协商过的会话导致协议错乱。
   （测试：`internal/upstream/http2_test.go` 的
@@ -1153,7 +1153,7 @@ ALPN 协商出 `h2`，同一上游的并发请求**共享一条 TLS 连接**（�
     写数据毫无进展超过 30s 就关闭连接，给隧道半死时的请求体上传兜底。
     0 = 关闭（默认）。
   - 两者都只对 HTTP/2 生效，且需要同时打开 `UPSTREAM_HTTP2=1`；启动横幅
-    会显示 `HTTP/2 开 (多路复用 · ≥5MB 走独立 h1 · ping 40s/15s · 写超时 30s)`。
+    会显示 `HTTP/2 开 (多路复用 · ≥3.5MB 走独立 h1 · ping 40s/15s · 写超时 30s)`。
   - 注意上游/CDN 边缘（Cloudflare）可能先发 GOAWAY 回收空闲连接，实际能
     保活多久需按部署环境实测；无论哪种情况，失效连接都会被探测或下一请求
     自动重建，不影响正确性。
@@ -1297,7 +1297,7 @@ simple-llm-router version
   --http2-ping SEC      HTTP/2 连接空闲多少秒后发 PING 探活 (默认 0 = 关闭)
   --http2-ping-timeout SEC  HTTP/2 PING 等待 ACK 的超时 (默认 15; 超时关闭该连接)
   --http2-write-timeout SEC HTTP/2 写数据无进展超时 (默认 0 = 关闭)
-  --http2-large-mb MB   请求体达到该值的请求走独立 HTTP/1.1 连接 (默认 5; 0 = 关闭体积分流)
+  --http2-large-mb MB   请求体达到该值的请求走独立 HTTP/1.1 连接 (默认 3.5; 0 = 关闭体积分流)
   --http3               上游改用 HTTP/3 (QUIC; 仅直连可用, 有上游代理时忽略; 生效时忽略 --http2)
   --access-key KEY      启用下游访问鉴权, 客户端需带该口令 (可重复)
   --admin-key KEY       面板 /api/* 管理口令, 建议与下游口令分开 (可重复)
@@ -1348,7 +1348,7 @@ Go 的 `flag` 包同时接受 `-port` 和 `--port`，两种写法都对。
 | `UPSTREAM_HTTP2_PING_SECONDS` | HTTP/2 连接空闲多少秒后发 PING 探活，默认 0（关闭）；需 `UPSTREAM_HTTP2=1` |
 | `UPSTREAM_HTTP2_PING_TIMEOUT_SECONDS` | PING 等待 ACK 的超时秒数，默认 15；超时关闭该连接 |
 | `UPSTREAM_HTTP2_WRITE_TIMEOUT_SECONDS` | HTTP/2 写数据无进展超时秒数，默认 0（关闭）；需 `UPSTREAM_HTTP2=1` |
-| `UPSTREAM_HTTP2_LARGE_MB` | 请求体（含图片请求按整体体积）达到该 MB 时改走独立 HTTP/1.1 连接，不与其他流共享 h2 连接；默认 5，`0` = 关闭体积分流；需 `UPSTREAM_HTTP2=1` |
+| `UPSTREAM_HTTP2_LARGE_MB` | 请求体（含图片请求按整体体积）达到该 MB 时改走独立 HTTP/1.1 连接，不与其他流共享 h2 连接；默认 3.5，`0` = 关闭体积分流；需 `UPSTREAM_HTTP2=1` |
 | `UPSTREAM_HTTP3` | 上游改用 HTTP/3（QUIC），默认关；仅直连可用且上游须为 `https://`，配了上游代理或端点含 `http://` 会被告警并忽略；生效时忽略 HTTP2 设置，等价 `--http3` |
 | `UPSTREAM_URL` | 上一版的完整 chat 地址别名，仍兼容；有 `UPSTREAM_BASE_URL` 时忽略 |
 | `OPENCODE_UPSTREAM`、`OPENCODE_UPSTREAM_MODELS` 等 `OPENCODE_*` | 老名，仍兼容；与通用名冲突时通用名优先 |

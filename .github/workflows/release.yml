@@ -110,7 +110,7 @@ jobs:
               `agent-session-id`、`x-session-id`、`x-opencode-session`），同一线程在
               历史改写后仍保持同一 sid，缓存命中更稳。
             - HTTP/2 大请求分流：`UPSTREAM_HTTP2=1` 时请求体达到
-              `UPSTREAM_HTTP2_LARGE_MB`（默认 5MB，`--http2-large-mb`；`0` 关闭）的
+              `UPSTREAM_HTTP2_LARGE_MB`（默认 3.5MB，`--http2-large-mb`；`0` 关闭）的
               请求改走独立 HTTP/1.1 连接池（独立 TLS 会话缓存，避免复用按 h2 ALPN
               协商的会话），不与其他流共享 h2 连接，几十 MB 的大图上传不拖慢并发
               小请求。
