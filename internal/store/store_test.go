@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Jayvinz/simple-llm-router/internal/keypool"
-	"github.com/Jayvinz/simple-llm-router/internal/usage"
+	"github.com/Jayvinz/go-plan-router/internal/keypool"
+	"github.com/Jayvinz/go-plan-router/internal/usage"
 )
 
 func newStore(t *testing.T) *Store {

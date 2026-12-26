@@ -18,7 +18,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 
-	"github.com/Jayvinz/simple-llm-router/internal/config"
+	"github.com/Jayvinz/go-plan-router/internal/config"
 )
 
 // newHTTP3TestClient 造一个开启 HTTP/3 的客户端（无代理）。测试后端用的是

@@ -82,7 +82,7 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
         # -trimpath: 不在二进制里留下构建机的绝对路径
         # -s -w:     去掉符号表与调试信息, 体积大约减半
-        run: go build -trimpath -ldflags "-s -w" -o /tmp/ogp ./cmd/simple-llm-router
+        run: go build -trimpath -ldflags "-s -w" -o /tmp/go-plan-router ./cmd/go-plan-router
 
       - name: Smoke test the binary
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
@@ -90,12 +90,12 @@ jobs:
         # 能启动并响应 /health。
         run: |
           set -eu
-          /tmp/ogp version
-          /tmp/ogp mock --addr 127.0.0.1:45999 &
+          /tmp/go-plan-router version
+          /tmp/go-plan-router mock --addr 127.0.0.1:45999 &
           sleep 0.5
           mkdir -p /tmp/inst
           UPSTREAM_BASE_URL=http://127.0.0.1:45999/v1 UPSTREAM_PROVIDER=generic \
-            UPSTREAM_API_KEY=dummy /tmp/ogp --dir /tmp/inst --port 45104 &
+            UPSTREAM_API_KEY=dummy /tmp/go-plan-router --dir /tmp/inst --port 45104 &
           sleep 1
           curl -sf http://127.0.0.1:45104/health | tee /dev/stderr | grep -q '"ok":true'
           curl -sf -X POST http://127.0.0.1:45104/v1/chat/completions \

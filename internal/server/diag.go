@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/Jayvinz/simple-llm-router/internal/cachediag"
-	"github.com/Jayvinz/simple-llm-router/internal/logx"
-	"github.com/Jayvinz/simple-llm-router/internal/store"
-	"github.com/Jayvinz/simple-llm-router/internal/usage"
+	"github.com/Jayvinz/go-plan-router/internal/cachediag"
+	"github.com/Jayvinz/go-plan-router/internal/logx"
+	"github.com/Jayvinz/go-plan-router/internal/store"
+	"github.com/Jayvinz/go-plan-router/internal/usage"
 )
 
 // hitTxt 把命中率百分比渲染成"最多 2 位小数、去掉末位 0"的形式，

@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Jayvinz/simple-llm-router/internal/cachediag"
-	"github.com/Jayvinz/simple-llm-router/internal/logx"
-	"github.com/Jayvinz/simple-llm-router/internal/usage"
+	"github.com/Jayvinz/go-plan-router/internal/cachediag"
+	"github.com/Jayvinz/go-plan-router/internal/logx"
+	"github.com/Jayvinz/go-plan-router/internal/usage"
 )
 
 // [CACHE] 结论行在请求结束时才写，而面板复制出的时间是请求开始时刻；

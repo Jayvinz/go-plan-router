@@ -5,8 +5,8 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/Jayvinz/simple-llm-router/internal/session"
-	"github.com/Jayvinz/simple-llm-router/internal/usage"
+	"github.com/Jayvinz/go-plan-router/internal/session"
+	"github.com/Jayvinz/go-plan-router/internal/usage"
 )
 
 // Google 原生 v1beta 的下游入口。

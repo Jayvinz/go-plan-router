@@ -7,11 +7,11 @@ import (
 	"os"
 	"time"
 
-	"github.com/Jayvinz/simple-llm-router/internal/config"
-	"github.com/Jayvinz/simple-llm-router/internal/keypool"
-	"github.com/Jayvinz/simple-llm-router/internal/store"
-	"github.com/Jayvinz/simple-llm-router/internal/upstream"
-	"github.com/Jayvinz/simple-llm-router/internal/usage"
+	"github.com/Jayvinz/go-plan-router/internal/config"
+	"github.com/Jayvinz/go-plan-router/internal/keypool"
+	"github.com/Jayvinz/go-plan-router/internal/store"
+	"github.com/Jayvinz/go-plan-router/internal/upstream"
+	"github.com/Jayvinz/go-plan-router/internal/usage"
 )
 
 // Catalog 从上游拉模型目录并落库；失败不阻塞服务。

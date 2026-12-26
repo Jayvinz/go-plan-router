@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Jayvinz/simple-llm-router/internal/config"
+	"github.com/Jayvinz/go-plan-router/internal/config"
 )
 
 // newHTTP2TestClient 造一个开启 HTTP/2 的客户端。测试服务器用 httptest 的

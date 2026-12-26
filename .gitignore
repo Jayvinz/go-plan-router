@@ -19,11 +19,8 @@ metrics.db*
 .instance.json.tmp
 
 # ---- 构建产物 ----
-/simple-llm-router
-/simple-llm-router.exe
-/ogp
-/ogp.exe
-/ogp~
+/go-plan-router
+/go-plan-router.exe
 dist/
 build/
 

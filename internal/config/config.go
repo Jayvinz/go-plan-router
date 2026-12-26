@@ -23,7 +23,7 @@ const (
 
 	// Version 是程序版本，同时写进 .instance.json、/health 与启动横幅。
 	//
-	// v1.0.0 是改名 simple-llm-router 后的第一个正式版本；v1.1.0 增加上游
+	// v1.0.0 是 Go 重写后的第一个正式版本；v1.1.0 增加上游
 	// HTTP/2 多路复用、HTTP/3 (QUIC) 开关与 HTTP/2 探活/写超时；v1.2.0 增加
 	// Google Gemini 原生 v1beta 接口原样转发；v1.3.0 增加 Command Code
 	// Provider API 支持（CommandCode-Session-Id 会话头）与 HTTP/2 大请求分流
@@ -31,15 +31,17 @@ const (
 	// 与统计正确性修复（流式 usage 合并、透明接口坏 key 淘汰、会话覆盖值校验、
 	// 建连总超时预算、响应头白名单透传等）；v1.4.1 修复陈旧实例锁在重启后
 	// PID 被别的程序复用时误判“已有实例在运行”导致服务起不来，并随仓库更名
-	// go-plan-router 更新文档（英文为默认，中文移到 .zh-CN.md）。Go 重写期间
+	// go-plan-router 更新文档（英文为默认，中文移到 .zh-CN.md）；v1.5.0 全仓
+	// 更名为 go-plan-router（模块路径、命令目录、二进制名、/health 标识、
+	// UserAgent 与自启标签），并兼容迁移旧版自启项与旧实例端口识别。Go 重写期间
 	// 内部用过 6.0.0（承接 Python 版的 5.x），从未对外发布；对外版本线是
-	// v0.1.0（Python 时代）→ v1.0.0 → v1.1.0 → v1.2.0 → v1.3.0 → v1.4.0 → v1.4.1，不该出现断层。
-	Version = "1.4.1"
+	// v0.1.0（Python 时代）→ v1.0.0 → v1.1.0 → v1.2.0 → v1.3.0 → v1.4.0 → v1.4.1 → v1.5.0，不该出现断层。
+	Version = "1.5.0"
 	// AppName 是程序标识：写进 /health 的 app 字段，端口探查靠它识别
 	// "这是本程序的实例"（配了口令后匿名 /health 只回 ok+app）。
-	AppName = "simple-llm-router"
+	AppName = "go-plan-router"
 	// UserAgent 是 identity=generic 时打给上游的 UA。
-	UserAgent = "simple-llm-router/1.4"
+	UserAgent = "go-plan-router/1.5"
 )
 
 // ProxyConfig 描述上游网络代理（只影响打给上游的流量，不影响本机监听）。
@@ -354,7 +356,7 @@ func Parse(args []string) (*Options, error) {
 	o.Proxy = proxyCfg
 	o.Warnings = warn
 
-	fs := flag.NewFlagSet("simple-llm-router", flag.ContinueOnError)
+	fs := flag.NewFlagSet("go-plan-router", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	var (
 		apiKeys       stringList

@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Jayvinz/simple-llm-router/internal/config"
-	"github.com/Jayvinz/simple-llm-router/internal/store"
+	"github.com/Jayvinz/go-plan-router/internal/config"
+	"github.com/Jayvinz/go-plan-router/internal/store"
 )
 
 // analyzeMain 是"缓存 miss 归因"命令行。

@@ -9,7 +9,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Jayvinz/simple-llm-router/internal/mockupstream"
+	"github.com/Jayvinz/go-plan-router/internal/mockupstream"
 )
 
 // mockMain 起一个假上游：四套协议的原生端点、流式与非流式、可注入延迟与故障。
@@ -43,7 +43,7 @@ func mockMain(args []string) int {
 	fmt.Println("[mock] 端点 /v1/chat/completions  /v1/responses  /v1/messages  /v1beta/models/{model}:generateContent  /v1beta/interactions  /v1/models")
 	fmt.Println("[mock] 用法: 让代理指向它, 例如")
 	fmt.Printf("       UPSTREAM_BASE_URL=http://%s/v1 UPSTREAM_PROVIDER=generic "+
-		"UPSTREAM_API_KEY=mock go run ./cmd/simple-llm-router --port 45104\n", *addr)
+		"UPSTREAM_API_KEY=mock go run ./cmd/go-plan-router --port 45104\n", *addr)
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ListenAndServe() }()

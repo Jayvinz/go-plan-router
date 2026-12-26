@@ -20,10 +20,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Jayvinz/simple-llm-router/internal/cachediag"
-	"github.com/Jayvinz/simple-llm-router/internal/keypool"
-	"github.com/Jayvinz/simple-llm-router/internal/session"
-	"github.com/Jayvinz/simple-llm-router/internal/usage"
+	"github.com/Jayvinz/go-plan-router/internal/cachediag"
+	"github.com/Jayvinz/go-plan-router/internal/keypool"
+	"github.com/Jayvinz/go-plan-router/internal/session"
+	"github.com/Jayvinz/go-plan-router/internal/usage"
 
 	"modernc.org/sqlite"
 )
@@ -190,7 +190,7 @@ func registerDrivers() {
 			}
 			return nil
 		})
-		driverWrite, driverRead = "ogp-writer", "ogp-reader"
+		driverWrite, driverRead = "gpr-writer", "gpr-reader"
 		sql.Register(driverWrite, dw)
 		sql.Register(driverRead, dr)
 	})

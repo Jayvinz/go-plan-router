@@ -209,7 +209,7 @@ label, what follows is long enough to be a key, and does not itself start with
 Or on the command line, repeatable:
 
 ```bash
-simple-llm-router --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
+go-plan-router --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
                  --api-keys spare=oc_sk_cccc
 ```
 
@@ -363,8 +363,8 @@ investigated as a bug.
 Both are configurable. Precedence is command line > environment > default:
 
 ```bash
-simple-llm-router --port 45104 --host 127.0.0.1     # flags
-PORT=45104 HOST=127.0.0.1 simple-llm-router         # environment (or .env)
+go-plan-router --port 45104 --host 127.0.0.1     # flags
+PORT=45104 HOST=127.0.0.1 go-plan-router         # environment (or .env)
 ```
 
 | `--host` | Who can reach it | When to use |
@@ -385,9 +385,9 @@ When bound to a non-loopback address the banner prints the actual LAN address,
 so you can copy it straight into a client:
 
 ```
-[proxy] 监听     http://192.168.5.13:45104   (v1.4.1 / sqlite)
+[proxy] 监听     http://192.168.5.13:45104   (v1.5.0 / sqlite)
 [proxy] 绑定     0.0.0.0:45104 (对外可访问)
-[proxy] 实例     work · /home/me/simple-llm-router
+[proxy] 实例     work · /home/me/go-plan-router
 ```
 
 ### Multiple instances: one directory each
@@ -415,13 +415,13 @@ which pid and port. `--force` overrides when you really do want a shared databas
 
 ```bash
 # instance A: production account, port 45104
-cd ~/svc/opencode-proxy && simple-llm-router --name prod
+cd ~/svc/go-plan-router && go-plan-router --name prod
 
 # instance B: another directory, another key set, another port
-cd ~/svc/opencode-proxy-test && simple-llm-router --name test --port 45204
+cd ~/svc/go-plan-router-test && go-plan-router --name test --port 45204
 
 # or point at a directory without cd-ing
-simple-llm-router --dir ~/svc/opencode-proxy-test --port 45204
+go-plan-router --dir ~/svc/go-plan-router-test --port 45204
 ```
 
 Dashboards cannot be confused: `/health` carries an `instance` object,
@@ -440,8 +440,8 @@ A busy port is a hard failure by default (with an owner report). To let it walk
 upward instead:
 
 ```bash
-simple-llm-router --auto-port                    # from --port upward
-simple-llm-router --auto-port --auto-port-span 50
+go-plan-router --auto-port                    # from --port upward
+go-plan-router --auto-port --auto-port-span 50
 ```
 
 The actual port is written to `.instance.json` and printed in the banner
@@ -460,9 +460,9 @@ spending it. If the proxy listens on anything other than localhost
 (`--host 0.0.0.0`), turn on the gate:
 
 ```bash
-simple-llm-router --access-key my-secret-token
+go-plan-router --access-key my-secret-token
 # or, equivalently:
-PROXY_ACCESS_KEYS=my-secret-token simple-llm-router
+PROXY_ACCESS_KEYS=my-secret-token go-plan-router
 ```
 
 Now every client must send `Authorization: Bearer my-secret-token`. Multiple
@@ -475,7 +475,7 @@ details, sessions and upstream key state, and `POST /api/keys` can disable an
 upstream key. Use a separate random secret as the admin key:
 
 ```bash
-PROXY_ADMIN_KEYS=$(openssl rand -hex 32) simple-llm-router --access-key <key for clients>
+PROXY_ADMIN_KEYS=$(openssl rand -hex 32) go-plan-router --access-key <key for clients>
 ```
 
 - `/v1/*` only accepts `PROXY_ACCESS_KEYS` (`--access-key`); the admin key is
@@ -502,7 +502,7 @@ Which surfaces are protected:
 | `/v1/models` | yes — otherwise the cached model list leaks |
 | `/api/*` (dashboard data) | yes — admin key `PROXY_ADMIN_KEYS` only (falls back to downstream key if unset) |
 | `/` (dashboard page) | no — static HTML, and the browser needs to load it before it can prompt for a password |
-| `/health` | no — anonymous probes get only `{"ok":true,"app":"simple-llm-router"}`; paths/PID/pool details require the admin key (`app` is the public identifier used to recognise another instance during port conflicts) |
+| `/health` | no — anonymous probes get only `{"ok":true,"app":"go-plan-router"}`; paths/PID/pool details require the admin key (`app` is the public identifier used to recognise another instance during port conflicts) |
 
 The four generation endpoints (`chat/completions`, `responses`, `messages`,
 `/v1beta/...`) each forward only to their **own** protocol upstream; the proxy
@@ -552,7 +552,7 @@ so in four lines:
 [proxy] !! 只想本机用 -> 改回 --host 127.0.0.1
 ```
 
-`simple-llm-router autostart install --host 0.0.0.0` goes further and **refuses to
+`go-plan-router autostart install --host 0.0.0.0` goes further and **refuses to
 install** unless `PROXY_ACCESS_KEYS` is in `.env` — it will not leave behind a
 service that only becomes exposed at the next logon. When `--host` / `--name` /
 `--port` are not passed explicitly, the installer inherits `HOST` / `PROXY_NAME`
@@ -680,7 +680,7 @@ thousand lines, and `grep MISS!` tells you which turns went wrong.
 Switch to **debug** when you need to know *which stage* is slow:
 
 ```bash
-simple-llm-router --log-mode debug --log-file app.log
+go-plan-router --log-mode debug --log-file app.log
 ```
 
 ```
@@ -754,7 +754,7 @@ give "why did this turn miss the cache" one more hard signal.
 ### Rotation
 
 ```bash
-simple-llm-router --log-file app.log --log-max-mb 8 --log-backups 3
+go-plan-router --log-file app.log --log-max-mb 8 --log-backups 3
 ```
 
 At `8MB`, `app.log` becomes `app.log.1`, the old `.1` becomes `.2`, and the
@@ -773,7 +773,7 @@ valuable part.
 ### Offline report
 
 ```bash
-simple-llm-router analyze-cache --hours 24
+go-plan-router analyze-cache --hours 24
 ```
 
 ```
@@ -839,17 +839,17 @@ decode:
 ```
 [proxy] 启动失败: 端口 127.0.0.1:45104 无法绑定 (...)
 [proxy] 端口 45104 上已经有一个本程序的实例在运行
-[proxy]   数据库 /home/me/simple-llm-router/metrics.db
+[proxy]   数据库 /home/me/go-plan-router/metrics.db
 [proxy]   会话数 1
 [proxy]   PID      28820
 [proxy]   实例名   prod
-[proxy]   实例目录 /home/me/svc/opencode-proxy
-[proxy]   数据库   /home/me/svc/opencode-proxy/metrics.db
+[proxy]   实例目录 /home/me/svc/go-plan-router
+[proxy]   数据库   /home/me/svc/go-plan-router/metrics.db
 [proxy]   PID      28820
-[proxy]   进程     simple-llm-router
-[proxy]   路径     /home/me/bin/simple-llm-router
+[proxy]   进程     go-plan-router
+[proxy]   路径     /home/me/bin/go-plan-router
 [proxy]   启动于   2026-12-10 21:25:11
-[proxy]   命令行   simple-llm-router --dir /home/me/svc/opencode-proxy --port 45104
+[proxy]   命令行   go-plan-router --dir /home/me/svc/go-plan-router --port 45104
 [proxy]   结束它   kill -9 28820
 [proxy] 处理: 先结束上面那个实例再启动; 或在另一个目录用另一个端口起一个新实例
 ```
@@ -915,8 +915,8 @@ For end-to-end load, start the fake upstream and point any HTTP load tool at the
 proxy — it costs nothing:
 
 ```bash
-simple-llm-router mock --addr 127.0.0.1:45999 &
-simple-llm-router --dir ./bench --port 45104 --no-sync &
+go-plan-router mock --addr 127.0.0.1:45999 &
+go-plan-router --dir ./bench --port 45104 --no-sync &
 hey -n 200 -c 20 -m POST -T application/json \
   -d '{"model":"m","messages":[{"role":"user","content":"hi"}]}' \
   http://127.0.0.1:45104/v1/chat/completions
@@ -1373,11 +1373,11 @@ silent), then `breaker`.
 ## CLI and environment
 
 ```
-simple-llm-router [options]
-simple-llm-router autostart install|status|uninstall [options]
-simple-llm-router analyze-cache [--hours N] [--csv out.csv]
-simple-llm-router mock [--addr 127.0.0.1:45999]
-simple-llm-router version
+go-plan-router [options]
+go-plan-router autostart install|status|uninstall [options]
+go-plan-router analyze-cache [--hours N] [--csv out.csv]
+go-plan-router mock [--addr 127.0.0.1:45999]
+go-plan-router version
 
   --dir PATH            instance directory (.env / metrics.db / .instance.json)
                                                   (default: cwd, env PROXY_DIR)
@@ -1498,17 +1498,17 @@ non-streaming, with injectable delays and failures.
 
 ```bash
 # fake upstream (900 cached tokens, 7 output tokens)
-simple-llm-router mock --addr 127.0.0.1:45999
+go-plan-router mock --addr 127.0.0.1:45999
 
 # slow first byte / slow chunks / upstream-wide 503
-simple-llm-router mock --ttft-delay 2s
-simple-llm-router mock --chunk-delay 300ms
-simple-llm-router mock --status 503
+go-plan-router mock --ttft-delay 2s
+go-plan-router mock --chunk-delay 300ms
+go-plan-router mock --status 503
 
 # point the proxy at it (costs nothing)
 UPSTREAM_BASE_URL=http://127.0.0.1:45999/v1 \
 UPSTREAM_PROVIDER=generic UPSTREAM_API_KEY=dummy \
-simple-llm-router --dir ./dev --port 8792 --no-sync --log-file dev.log
+go-plan-router --dir ./dev --port 8792 --no-sync --log-file dev.log
 ```
 
 The fake upstream also records every request it receives (path, model, stream
@@ -1576,11 +1576,11 @@ path ended up in the wrong file, that build fails.
 tests, then attaches **compiled binaries** to a GitHub Release:
 
 ```
-simple-llm-router-v1.2.3-windows-amd64.zip
-simple-llm-router-v1.2.3-linux-amd64.tar.gz
-simple-llm-router-v1.2.3-linux-arm64.tar.gz
-simple-llm-router-v1.2.3-darwin-amd64.tar.gz
-simple-llm-router-v1.2.3-darwin-arm64.tar.gz
+go-plan-router-v1.2.3-windows-amd64.zip
+go-plan-router-v1.2.3-linux-amd64.tar.gz
+go-plan-router-v1.2.3-linux-arm64.tar.gz
+go-plan-router-v1.2.3-darwin-amd64.tar.gz
+go-plan-router-v1.2.3-darwin-arm64.tar.gz
 SHA256SUMS.txt
 ```
 

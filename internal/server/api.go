@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Jayvinz/simple-llm-router/internal/config"
-	"github.com/Jayvinz/simple-llm-router/internal/keypool"
-	"github.com/Jayvinz/simple-llm-router/internal/usage"
+	"github.com/Jayvinz/go-plan-router/internal/config"
+	"github.com/Jayvinz/go-plan-router/internal/keypool"
+	"github.com/Jayvinz/go-plan-router/internal/usage"
 )
 
 // floatQuery 读一个浮点查询参数，坏了就用默认值。

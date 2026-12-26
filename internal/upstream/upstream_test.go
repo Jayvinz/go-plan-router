@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Jayvinz/simple-llm-router/internal/config"
+	"github.com/Jayvinz/go-plan-router/internal/config"
 )
 
 func newTestClient(p config.ProxyConfig, open time.Duration) *Client {

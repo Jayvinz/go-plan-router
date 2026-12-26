@@ -2,7 +2,7 @@
 <html lang="zh-CN"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark light">
-<title>simple-llm-router · 转发面板</title>
+<title>go-plan-router · 转发面板</title>
 <style>
 /* 主题: 颜色全部走变量, 亮色只覆盖变量, 规则本身不重复写两遍。
    默认跟随系统 (?theme 或 localStorage 的选择会覆盖), 见页面底部那段
@@ -283,8 +283,16 @@ tbody tr:hover .cpbtn{color:var(--dim);border-color:var(--line)}
     var q = new URLSearchParams(location.search).get('theme');
     if (q === 'light' || q === 'dark') t = q;
   } catch (e) {}
-  // 2) 上次的选择 3) 系统偏好
-  if (!t) { try { t = localStorage.getItem('slr.theme'); } catch (e) {} }
+  // 2) 上次的选择（旧键 slr.theme 兼容迁移） 3) 系统偏好
+  if (!t) {
+    try {
+      t = localStorage.getItem('go-plan-router.theme');
+      if (!t) {
+        t = localStorage.getItem('slr.theme');
+        if (t) localStorage.setItem('go-plan-router.theme', t);
+      }
+    } catch (e) {}
+  }
   if (t !== 'light' && t !== 'dark') {
     try { t = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'; }
     catch (e) { t = 'dark'; }
@@ -297,7 +305,7 @@ tbody tr:hover .cpbtn{color:var(--dim);border-color:var(--line)}
 <header>
   <div class="brand">
     <span class="dot" id="dot" aria-hidden="true"></span>
-    <h1>simple-llm-router <span>· 转发面板</span></h1>
+    <h1>go-plan-router <span>· 转发面板</span></h1>
   </div>
   <div class="chips" id="meta"><span class="chip">连接中…</span></div>
   <button class="themebtn" id="theme" type="button" aria-label="切换深色 / 浅色模式"></button>
@@ -478,7 +486,7 @@ const $ = id => document.getElementById(id);
 /* ---------------- 主题切换 ---------------- */
 // 页面颜色全是 CSS 变量, 切换只改 <html data-theme> 一个属性;
 // 选择记在 localStorage (与首屏那段脚本用同一个 key)。
-const THEME_KEY = 'slr.theme';
+const THEME_KEY = 'go-plan-router.theme';
 const ICON_SUN = '<svg viewBox="0 0 16 16" aria-hidden="true">'
   + '<circle cx="8" cy="8" r="3.1" fill="none" stroke="currentColor" stroke-width="1.4"/>'
   + '<path d="M8 1.6v1.6M8 12.8v1.6M1.6 8h1.6M12.8 8h1.6M3.5 3.5l1.1 1.1'
@@ -504,7 +512,7 @@ function currentTheme(){
 // 实例名只进浏览器标签标题: 同一台机器开多个面板时, 标签页比页面里
 // 那一行小字更容易一眼分辨 (h1 里已经有产品名, 不再重复)。
 function setDocTitle(name){
-  document.title = name + ' · simple-llm-router';
+  document.title = name + ' · go-plan-router';
 }
 applyTheme(currentTheme());
 $('theme').addEventListener('click', function(){
@@ -973,9 +981,9 @@ async function tick(){
     // 面板长得一模一样, 没有这一格就只能靠端口号去猜自己在看哪一份数据。
     const INST = s.instance || {};
     // 实例名不再塞进 h1 —— 标题里已经有产品名了，再拼一次就是
-    // "simple-llm-router · simple-llm-router"。多实例的区分放在浏览器
+    // "go-plan-router · go-plan-router"。多实例的区分放在浏览器
     // 标签标题里（同一台机器开多个面板时，标签页才是一眼能扫的地方）。
-    if(INST.name && INST.name !== 'simple-llm-router') setDocTitle(INST.name);
+    if(INST.name && INST.name !== 'go-plan-router') setDocTitle(INST.name);
     const instChip = INST.name
       ? `<span class="chip" title="实例目录 ${esc(INST.dir||'')} · 数据库 ${esc(s.db_path||'')}`
         + `">实例 <b>${esc(INST.name)}:${INST.port||''}</b></span>`

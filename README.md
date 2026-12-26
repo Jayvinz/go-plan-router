@@ -103,9 +103,9 @@ pure-Go implementation — so cross-compiling is one flag:
 git clone https://github.com/Jayvinz/go-plan-router.git
 cd go-plan-router
 
-go build -o simple-llm-router ./cmd/simple-llm-router
+go build -o go-plan-router ./cmd/go-plan-router
 # or
-go install ./cmd/simple-llm-router
+go install ./cmd/go-plan-router
 ```
 
 Prebuilt single files (Windows / Linux / macOS, amd64 and arm64) are on the
@@ -124,7 +124,7 @@ enough to start; multiple keys are covered in the
 Create an instance directory wherever you want the data to live:
 
 ```bash
-mkdir -p ~/svc/opencode-proxy && cd ~/svc/opencode-proxy
+mkdir -p ~/svc/go-plan-router && cd ~/svc/go-plan-router
 cp /path/to/repo/.env.example .env
 # edit .env and fill in OPENCODE_API_KEY
 ```
@@ -136,14 +136,14 @@ same way.
 ### 4. Run
 
 ```bash
-./simple-llm-router            # the current directory is the instance
+./go-plan-router            # the current directory is the instance
 ```
 
 ```
 [proxy] 已配置 1 个上游 key
-[proxy] 监听     http://127.0.0.1:45104   (v1.4.1 / sqlite)
-[proxy] 实例     opencode-proxy · /home/me/svc/opencode-proxy
-[proxy] 数据库   /home/me/svc/opencode-proxy/metrics.db
+[proxy] 监听     http://127.0.0.1:45104   (v1.5.0 / sqlite)
+[proxy] 实例     go-plan-router · /home/me/svc/go-plan-router
+[proxy] 数据库   /home/me/svc/go-plan-router/metrics.db
 [proxy] 提供商   opencode  会话头=x-opencode-session
 [proxy] 上游     https://opencode.ai/inference/go/openai/v1/chat/completions
 [proxy] 上游key  n=1 mode=serial available=1
@@ -170,9 +170,9 @@ travels through the client.
 ### 6. Optional: start at boot
 
 ```bash
-./simple-llm-router autostart install     # registers current dir + port
-./simple-llm-router autostart status
-./simple-llm-router autostart uninstall
+./go-plan-router autostart install     # registers current dir + port
+./go-plan-router autostart status
+./go-plan-router autostart uninstall
 ```
 
 No admin rights: a systemd user unit on Linux, a launchd agent on macOS, a `.vbs`
@@ -190,9 +190,9 @@ port.
 
 ```bash
 # production account
-cd ~/svc/opencode-proxy      && ./simple-llm-router --name prod
+cd ~/svc/go-plan-router      && ./go-plan-router --name prod
 # second account / staging
-cd ~/svc/opencode-proxy-test && ./simple-llm-router --name test --port 45204
+cd ~/svc/go-plan-router-test && ./go-plan-router --name test --port 45204
 ```
 
 | Concern | How it is handled |
@@ -204,7 +204,7 @@ cd ~/svc/opencode-proxy-test && ./simple-llm-router --name test --port 45204
 | Accidental second instance in one dir | start-up reads `.instance.json` and refuses (exit 1) |
 
 ```bash
-./simple-llm-router --dir ~/svc/opencode-proxy-test --port 45204
+./go-plan-router --dir ~/svc/go-plan-router-test --port 45204
 ```
 
 > The directory defaults to the **current working directory**, not the binary's
@@ -326,8 +326,8 @@ shows `—` with a hover hint, while end-to-end is still reported.
 Flags > environment > `.env` > defaults:
 
 ```bash
-./simple-llm-router --port 45104 --host 127.0.0.1
-PORT=45104 HOST=127.0.0.1 ./simple-llm-router
+./go-plan-router --port 45104 --host 127.0.0.1
+PORT=45104 HOST=127.0.0.1 ./go-plan-router
 ```
 
 Default port **45104** is deliberately obscure — `8000` / `8080` / `3000` are
@@ -340,7 +340,7 @@ Every request spends **your** quota, so anyone who can reach the port is spendin
 your money. Before binding beyond `127.0.0.1`:
 
 ```bash
-./simple-llm-router --access-key my-secret-token
+./go-plan-router --access-key my-secret-token
 ```
 
 Clients must then send `Authorization: Bearer my-secret-token`. Both `/v1/*`
@@ -528,9 +528,9 @@ HTTP/3 sections in `docs/reference.md`.
   performance numbers, testing
 - **[Protocol comparison](docs/protocols.md)** — endpoints, usage-field
   mapping, cache ownership per protocol, upstream quirks (measured numbers)
-- **`simple-llm-router analyze-cache --hours 24`** — cache-miss attribution from
+- **`go-plan-router analyze-cache --hours 24`** — cache-miss attribution from
   the metrics database
-- **`simple-llm-router mock`** — fake upstream for development and load testing,
+- **`go-plan-router mock`** — fake upstream for development and load testing,
   costs nothing
 - **`go test ./...`** — full suite including end-to-end (builds the real binary,
   runs two instances from two directories on two ports);

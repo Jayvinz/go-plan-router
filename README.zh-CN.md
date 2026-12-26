@@ -91,10 +91,10 @@ miss 归因。
 git clone https://github.com/Jayvinz/go-plan-router.git
 cd go-plan-router
 
-go build -o simple-llm-router ./cmd/simple-llm-router
+go build -o go-plan-router ./cmd/go-plan-router
 
 # 或者装到 $GOBIN
-go install ./cmd/simple-llm-router
+go install ./cmd/go-plan-router
 ```
 
 也可以直接从 [Releases](https://github.com/Jayvinz/go-plan-router/releases)
@@ -112,7 +112,7 @@ go install ./cmd/simple-llm-router
 在任何你打算放数据的地方建一个实例目录：
 
 ```bash
-mkdir -p ~/svc/opencode-proxy && cd ~/svc/opencode-proxy
+mkdir -p ~/svc/go-plan-router && cd ~/svc/go-plan-router
 cp /path/to/repo/.env.example .env      # Windows 用 copy
 # 然后编辑 .env，填入 OPENCODE_API_KEY
 ```
@@ -123,7 +123,7 @@ cp /path/to/repo/.env.example .env      # Windows 用 copy
 ### 4. 启动
 
 ```bash
-./simple-llm-router                # 当前目录就是实例目录
+./go-plan-router                # 当前目录就是实例目录
 ```
 
 正常会看到：
@@ -132,10 +132,10 @@ cp /path/to/repo/.env.example .env      # Windows 用 copy
 [proxy] 已配置 1 个上游 key
 [proxy] 下游访问鉴权: 未开启 (仅本机可访问)
 [proxy] 模型目录已同步 12 个
-[proxy] 监听     http://127.0.0.1:45104   (v1.4.1 / sqlite)
-[proxy] 实例     opencode-proxy · /home/me/svc/opencode-proxy
+[proxy] 监听     http://127.0.0.1:45104   (v1.5.0 / sqlite)
+[proxy] 实例     go-plan-router · /home/me/svc/go-plan-router
 [proxy] 面板     http://127.0.0.1:45104/
-[proxy] 数据库   /home/me/svc/opencode-proxy/metrics.db
+[proxy] 数据库   /home/me/svc/go-plan-router/metrics.db
 [proxy] 会话     mode=conv max=1024
 [proxy] 提供商   opencode  会话头=x-opencode-session
 [proxy] 上游     https://opencode.ai/inference/go/openai/v1/chat/completions
@@ -169,9 +169,9 @@ curl http://127.0.0.1:45104/v1/chat/completions \
 ### 6. 可选：开机自启
 
 ```bash
-./simple-llm-router autostart install     # 注册（写进当前目录与端口）
-./simple-llm-router autostart status      # 查看是否已注册 / 在跑
-./simple-llm-router autostart uninstall   # 移除
+./go-plan-router autostart install     # 注册（写进当前目录与端口）
+./go-plan-router autostart status      # 查看是否已注册 / 在跑
+./go-plan-router autostart uninstall   # 移除
 ```
 
 不需要管理员权限：Linux 写 systemd 用户单元，macOS 写 launchd agent，Windows 写
@@ -188,9 +188,9 @@ curl http://127.0.0.1:45104/v1/chat/completions \
 
 ```bash
 # 正式账号
-cd ~/svc/opencode-proxy      && ./simple-llm-router --name prod
+cd ~/svc/go-plan-router      && ./go-plan-router --name prod
 # 另一个账号 / 测试环境
-cd ~/svc/opencode-proxy-test && ./simple-llm-router --name test --port 45204
+cd ~/svc/go-plan-router-test && ./go-plan-router --name test --port 45204
 ```
 
 | 关注点 | 怎么解决 |
@@ -202,7 +202,7 @@ cd ~/svc/opencode-proxy-test && ./simple-llm-router --name test --port 45204
 | 同目录手滑起第二个 | 启动时读 `.instance.json`，发现同目录有活实例就拒绝（退出码 1） |
 
 ```bash
-./simple-llm-router --dir ~/svc/opencode-proxy-test --port 45204
+./go-plan-router --dir ~/svc/go-plan-router-test --port 45204
 ```
 
 > 目录默认是**当前工作目录**，不是二进制所在目录 —— 否则把同一个二进制放进 PATH，
@@ -441,8 +441,8 @@ total_cached_tokens` 映射到同一组字段。
 命令行 > 环境变量 > `.env` > 默认值：
 
 ```bash
-./simple-llm-router --port 45104 --host 127.0.0.1
-PORT=45104 HOST=127.0.0.1 ./simple-llm-router
+./go-plan-router --port 45104 --host 127.0.0.1
+PORT=45104 HOST=127.0.0.1 ./go-plan-router
 ```
 
 | `--host` | 谁能访问 |
@@ -461,7 +461,7 @@ PORT=45104 HOST=127.0.0.1 ./simple-llm-router
 以外之前，先把这一层打开：
 
 ```bash
-./simple-llm-router --access-key my-secret-token
+./go-plan-router --access-key my-secret-token
 ```
 
 之后客户端必须带 `Authorization: Bearer my-secret-token`。除 `/`（页面本身）和
@@ -675,9 +675,9 @@ UPSTREAM_PROXY_ENABLED=1                    # 设 0 临时关掉，不必删地�
   与环境变量、多实例、key 池规则、安全说明、性能数据、已知限制、测试体系
 - **[四协议对照](docs/protocols.zh-CN.md)** —— chat / responses / messages / Google v1beta
   的落点、用量字段映射、缓存归属与上游限制，一页看完（含实测数字）
-- **`simple-llm-router analyze-cache --hours 24`** —— 从指标库出缓存 miss 归因：
+- **`go-plan-router analyze-cache --hours 24`** —— 从指标库出缓存 miss 归因：
   按原因分类，指出白读了多少 token
-- **`simple-llm-router mock`** —— 假上游，不花额度做开发与压测
+- **`go-plan-router mock`** —— 假上游，不花额度做开发与压测
 - **`go test ./...`** —— 全部测试（含端到端：真的构建二进制、两个目录两个端口
   并行跑）；`go test -short ./...` 跳过端到端
 

@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Jayvinz/simple-llm-router/internal/session"
-	"github.com/Jayvinz/simple-llm-router/internal/usage"
+	"github.com/Jayvinz/go-plan-router/internal/session"
+	"github.com/Jayvinz/go-plan-router/internal/usage"
 )
 
 func msg(role, content string) map[string]any {

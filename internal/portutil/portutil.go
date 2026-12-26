@@ -19,7 +19,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Jayvinz/simple-llm-router/internal/config"
+	"github.com/Jayvinz/go-plan-router/internal/config"
 )
 
 // Free 判断端口能不能绑。能绑返回空串，不能绑返回一句原因。
@@ -61,6 +61,10 @@ func isAddrInUse(err error) bool {
 		strings.Contains(s, "in use")
 }
 
+// legacyAppName 是更名前 /health 的 app 标识，升级窗口期旧版实例仍可能
+// 占着端口，探测时要能认出来。
+const legacyAppName = "simple-llm-router"
+
 // ProbeSelf 问一下端口上那个服务是不是本程序的另一个实例。
 //
 // 返回 nil 表示不是 / 问不到。只看两个字段是否齐备，不校验版本 ——
@@ -88,10 +92,11 @@ func ProbeSelf(host string, port int) map[string]any {
 	if ok, _ := body["ok"].(bool); !ok {
 		return nil
 	}
-	// app 字段是开鉴权后匿名 /health 也保留的公共标识；老版本实例没有它，
+	// app 字段是开鉴权后匿名 /health 也保留的公共标识；更名前的 app 标识
+	// 也认（升级窗口期旧版实例可能还占着端口）；更早的版本没有 app 字段，
 	// 继续用 pool 字段兜底识别。
 	app, _ := body["app"].(string)
-	if _, hasPool := body["pool"]; app != config.AppName && !hasPool {
+	if _, hasPool := body["pool"]; app != config.AppName && app != legacyAppName && !hasPool {
 		return nil
 	}
 	return body

@@ -23,17 +23,17 @@ import (
 var binary string
 
 func TestMain(m *testing.M) {
-	dir, err := os.MkdirTemp("", "ogp-e2e")
+	dir, err := os.MkdirTemp("", "go-plan-router-e2e")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	name := "simple-llm-router"
+	name := "go-plan-router"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
 	binary = filepath.Join(dir, name)
-	build := exec.Command("go", "build", "-o", binary, "../cmd/simple-llm-router")
+	build := exec.Command("go", "build", "-o", binary, "../cmd/go-plan-router")
 	build.Stdout = os.Stderr
 	build.Stderr = os.Stderr
 	if err := build.Run(); err != nil {

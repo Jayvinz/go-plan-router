@@ -82,7 +82,7 @@ func TestProbeSelfRecognizesOwnHealth(t *testing.T) {
 // 只回 ok+app（不带 pool），端口冲突时也要能认出是自己人。
 func TestProbeSelfRecognizesAppFieldWithoutPool(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"ok":true,"app":"simple-llm-router"}`))
+		_, _ = w.Write([]byte(`{"ok":true,"app":"go-plan-router"}`))
 	}))
 	defer srv.Close()
 	host, port := hostPort(t, srv.URL)
@@ -99,6 +99,19 @@ func TestProbeSelfRecognizesAppFieldWithoutPool(t *testing.T) {
 		if got != nil {
 			t.Fatalf("body=%s 不该被认成本程序实例: %+v", body, got)
 		}
+	}
+}
+
+// TestProbeSelfRecognizesLegacyAppName：更名前的 app 标识也要认，
+// 否则升级窗口期旧版实例占着端口时会被当成陌生程序。
+func TestProbeSelfRecognizesLegacyAppName(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true,"app":"simple-llm-router"}`))
+	}))
+	defer srv.Close()
+	host, port := hostPort(t, srv.URL)
+	if ProbeSelf(host, port) == nil {
+		t.Fatal("旧版 app 标识在升级窗口期也应被认成本程序实例")
 	}
 }
 

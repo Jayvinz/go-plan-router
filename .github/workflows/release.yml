@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to release (e.g. v1.4.1)"
+        description: "Tag to release (e.g. v1.5.0)"
         required: true
 
 permissions:
@@ -55,14 +55,14 @@ jobs:
           for target in windows/amd64 windows/arm64 linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
             GOOS="${target%/*}"
             GOARCH="${target#*/}"
-            name="simple-llm-router-${TAG}-${GOOS}-${GOARCH}"
-            bin="simple-llm-router"
-            if [ "$GOOS" = "windows" ]; then bin="simple-llm-router.exe"; fi
+            name="go-plan-router-${TAG}-${GOOS}-${GOARCH}"
+            bin="go-plan-router"
+            if [ "$GOOS" = "windows" ]; then bin="go-plan-router.exe"; fi
 
             work="$(mktemp -d)"
             GOOS="$GOOS" GOARCH="$GOARCH" \
               go build -trimpath -ldflags "-s -w" \
-              -o "$work/$bin" ./cmd/simple-llm-router
+              -o "$work/$bin" ./cmd/go-plan-router
 
             cp README.md README.zh-CN.md LICENSE .env.example "$work/"
             mkdir -p "$work/scripts"
@@ -91,12 +91,24 @@ jobs:
           body: |
             单文件二进制，`CGO_ENABLED=0`，无运行时依赖。
 
-            **关于版本号**：`v1.0.0` 是改名 `simple-llm-router` 后的第一个正式
+            **关于版本号**：`v1.0.0` 是 Go 重写后的第一个正式
             版本；`v1.1.0` 新增上游 HTTP/2 多路复用与 HTTP/3 (QUIC) 开关；`v1.2.0`
             新增 Google Gemini 原生 v1beta 接口原样转发；`v1.3.0` 新增 Command Code
             Provider API 支持与 HTTP/2 大请求分流；`v1.4.0` 是按全仓审计做的
             稳定性与统计正确性修复；`v1.4.1` 修复重启后陈旧实例锁卡死启动，并随
-            仓库更名 `go-plan-router` 更新文档。
+            仓库更名 `go-plan-router` 更新文档；`v1.5.0` 全仓彻底更名为
+            `go-plan-router`（模块路径、命令目录、二进制名、`/health` 标识、
+            UserAgent 与自启标签）。
+
+            **v1.5.0 主要更新**：
+            - 全仓彻底更名为 `go-plan-router`：Go module 路径改为
+              `github.com/Jayvinz/go-plan-router`，命令目录移到 `cmd/go-plan-router`，
+              发布包与二进制改名为 `go-plan-router`；`/health` 的 `app` 字段、
+              UserAgent（`go-plan-router/1.5`）、flag 名与面板标题同步更新。
+            - 升级兼容：`autostart install/status/uninstall` 会识别并迁移/清理
+              旧版 `simple-llm-router-*` 启动项；端口探测仍能识别旧版
+              `/health` 的 `app` 标识；面板主题偏好从旧存储键自动迁移。
+            - 文档、启动脚本、CI 与发布流程同步新名称，版本号升至 1.5.0。
 
             **v1.4.1 主要更新**：
             - 修复重启后服务起不来：实例锁 `.instance.json` 里的 PID 被别的用户
@@ -186,5 +198,5 @@ jobs:
             二进制存在再启动。配置见 `README.md`，完整选项见 `docs/reference.md`。
 
             ```
-            simple-llm-router --dir <实例目录> --port 45104
+            go-plan-router --dir <实例目录> --port 45104
             ```

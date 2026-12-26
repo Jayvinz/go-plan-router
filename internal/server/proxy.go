@@ -12,13 +12,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Jayvinz/simple-llm-router/internal/cachediag"
-	"github.com/Jayvinz/simple-llm-router/internal/keypool"
-	"github.com/Jayvinz/simple-llm-router/internal/logx"
-	"github.com/Jayvinz/simple-llm-router/internal/session"
-	"github.com/Jayvinz/simple-llm-router/internal/store"
-	"github.com/Jayvinz/simple-llm-router/internal/upstream"
-	"github.com/Jayvinz/simple-llm-router/internal/usage"
+	"github.com/Jayvinz/go-plan-router/internal/cachediag"
+	"github.com/Jayvinz/go-plan-router/internal/keypool"
+	"github.com/Jayvinz/go-plan-router/internal/logx"
+	"github.com/Jayvinz/go-plan-router/internal/session"
+	"github.com/Jayvinz/go-plan-router/internal/store"
+	"github.com/Jayvinz/go-plan-router/internal/upstream"
+	"github.com/Jayvinz/go-plan-router/internal/usage"
 )
 
 // acquireResult 是"这次用哪个上游 key"的结果。

@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Jayvinz/simple-llm-router/internal/config"
-	"github.com/Jayvinz/simple-llm-router/internal/mockupstream"
-	"github.com/Jayvinz/simple-llm-router/internal/usage"
+	"github.com/Jayvinz/go-plan-router/internal/config"
+	"github.com/Jayvinz/go-plan-router/internal/mockupstream"
+	"github.com/Jayvinz/go-plan-router/internal/usage"
 )
 
 func postRaw(t *testing.T, h *harness, path, raw string, header map[string]string) *http.Response {

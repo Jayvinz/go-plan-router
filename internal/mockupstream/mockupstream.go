@@ -2,7 +2,7 @@
 //
 // 它实现四套协议的原生端点（chat / responses / messages / Google v1beta）、
 // 流式与非流式、用量与缓存命中字段，以及几种故障注入（首字慢、吐字慢、
-// 固定状态码、按 key 淘汰）。集成测试拿它当上游，`simple-llm-router mock`
+// 固定状态码、按 key 淘汰）。集成测试拿它当上游，`go-plan-router mock`
 // 拿它当手动调试目标。
 package mockupstream
 

@@ -1,4 +1,4 @@
-module github.com/Jayvinz/simple-llm-router
+module github.com/Jayvinz/go-plan-router
 
 go 1.26.0
 

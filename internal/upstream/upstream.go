@@ -26,7 +26,7 @@ import (
 
 	"github.com/quic-go/quic-go/http3"
 
-	"github.com/Jayvinz/simple-llm-router/internal/config"
+	"github.com/Jayvinz/go-plan-router/internal/config"
 )
 
 // ErrIdle 表示流式读取时超过 IdleTimeout 没有新数据。

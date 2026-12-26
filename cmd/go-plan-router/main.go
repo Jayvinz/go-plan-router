@@ -12,16 +12,16 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Jayvinz/simple-llm-router/internal/cachediag"
-	"github.com/Jayvinz/simple-llm-router/internal/config"
-	"github.com/Jayvinz/simple-llm-router/internal/instance"
-	"github.com/Jayvinz/simple-llm-router/internal/keypool"
-	"github.com/Jayvinz/simple-llm-router/internal/logx"
-	"github.com/Jayvinz/simple-llm-router/internal/portutil"
-	"github.com/Jayvinz/simple-llm-router/internal/server"
-	"github.com/Jayvinz/simple-llm-router/internal/session"
-	"github.com/Jayvinz/simple-llm-router/internal/store"
-	"github.com/Jayvinz/simple-llm-router/internal/upstream"
+	"github.com/Jayvinz/go-plan-router/internal/cachediag"
+	"github.com/Jayvinz/go-plan-router/internal/config"
+	"github.com/Jayvinz/go-plan-router/internal/instance"
+	"github.com/Jayvinz/go-plan-router/internal/keypool"
+	"github.com/Jayvinz/go-plan-router/internal/logx"
+	"github.com/Jayvinz/go-plan-router/internal/portutil"
+	"github.com/Jayvinz/go-plan-router/internal/server"
+	"github.com/Jayvinz/go-plan-router/internal/session"
+	"github.com/Jayvinz/go-plan-router/internal/store"
+	"github.com/Jayvinz/go-plan-router/internal/upstream"
 )
 
 func main() {
@@ -33,7 +33,7 @@ func run(args []string) int {
 	if len(args) > 0 {
 		switch args[0] {
 		case "version", "--version", "-version":
-			fmt.Printf("simple-llm-router %s\n", config.Version)
+			fmt.Printf("go-plan-router %s\n", config.Version)
 			return 0
 		case "autostart":
 			return autostartMain(args[1:])
@@ -55,7 +55,7 @@ func run(args []string) int {
 	opts, err := config.Parse(args)
 	if err != nil {
 		if errors.Is(err, config.ErrVersionRequested) {
-			fmt.Printf("simple-llm-router %s\n", config.Version)
+			fmt.Printf("go-plan-router %s\n", config.Version)
 			return 0
 		}
 		fmt.Fprintf(os.Stderr, "[proxy] 参数错误: %v\n", err)

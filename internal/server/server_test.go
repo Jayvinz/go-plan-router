@@ -17,15 +17,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Jayvinz/simple-llm-router/internal/cachediag"
-	"github.com/Jayvinz/simple-llm-router/internal/config"
-	"github.com/Jayvinz/simple-llm-router/internal/instance"
-	"github.com/Jayvinz/simple-llm-router/internal/keypool"
-	"github.com/Jayvinz/simple-llm-router/internal/logx"
-	"github.com/Jayvinz/simple-llm-router/internal/mockupstream"
-	"github.com/Jayvinz/simple-llm-router/internal/session"
-	"github.com/Jayvinz/simple-llm-router/internal/store"
-	"github.com/Jayvinz/simple-llm-router/internal/upstream"
+	"github.com/Jayvinz/go-plan-router/internal/cachediag"
+	"github.com/Jayvinz/go-plan-router/internal/config"
+	"github.com/Jayvinz/go-plan-router/internal/instance"
+	"github.com/Jayvinz/go-plan-router/internal/keypool"
+	"github.com/Jayvinz/go-plan-router/internal/logx"
+	"github.com/Jayvinz/go-plan-router/internal/mockupstream"
+	"github.com/Jayvinz/go-plan-router/internal/session"
+	"github.com/Jayvinz/go-plan-router/internal/store"
+	"github.com/Jayvinz/go-plan-router/internal/upstream"
 )
 
 type harness struct {

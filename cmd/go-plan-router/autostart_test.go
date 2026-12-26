@@ -10,7 +10,7 @@ import (
 )
 
 func TestAutostartFileBytesWindowsUTF16LE(t *testing.T) {
-	content := "' simple-llm-router 开机自启\r\n' 实例: 中文目录\r\nSet sh = CreateObject(\"WScript.Shell\")\r\n"
+	content := "' go-plan-router 开机自启\r\n' 实例: 中文目录\r\nSet sh = CreateObject(\"WScript.Shell\")\r\n"
 	raw := autostartFileBytes("windows", content)
 	if len(raw) < 2 || raw[0] != 0xFF || raw[1] != 0xFE {
 		t.Fatal("Windows .vbs 应写 UTF-16LE BOM（WSH 不认 UTF-8 中文）")
@@ -22,15 +22,15 @@ func TestAutostartFileBytesWindowsUTF16LE(t *testing.T) {
 	if got := string(utf16.Decode(units)); got != content {
 		t.Fatalf("UTF-16LE 解码不一致: %q", got)
 	}
-	if got := string(autostartFileBytes("linux", content)); !strings.HasPrefix(got, "' simple-llm-router") {
+	if got := string(autostartFileBytes("linux", content)); !strings.HasPrefix(got, "' go-plan-router") {
 		t.Fatal("非 Windows 平台应保持 UTF-8")
 	}
 }
 
 func TestAutostartContentWindowsDoesNotDoubleBackslashes(t *testing.T) {
 	dir := `D:\数据\proxy`
-	content := autostartContent("windows", "simple-llm-router-default",
-		`D:\应用\simple-llm-router.exe`, dir,
+	content := autostartContent("windows", "go-plan-router-default",
+		`D:\应用\go-plan-router.exe`, dir,
 		[]string{"--dir", dir, "--name", "中文实例"})
 	if strings.Contains(content, `\\`) {
 		t.Fatalf("VBScript 不认反斜杠转义，路径不能写成双反斜杠:\n%s", content)
@@ -40,6 +40,15 @@ func TestAutostartContentWindowsDoesNotDoubleBackslashes(t *testing.T) {
 	}
 	if !strings.Contains(content, `""中文实例""`) {
 		t.Fatalf("命令行里的引号应按 VBScript 规则写成双引号:\n%s", content)
+	}
+}
+
+func TestLegacyAutostartLabel(t *testing.T) {
+	if got := legacyAutostartLabel("中文 实例"); got != "simple-llm-router-default" {
+		t.Fatalf("旧版 label 应沿用原规则生成: %q", got)
+	}
+	if got := legacyAutostartLabel("Prod"); got != "simple-llm-router-prod" {
+		t.Fatalf("旧版 label 应沿用原规则生成: %q", got)
 	}
 }
 

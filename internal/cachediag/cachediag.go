@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Jayvinz/simple-llm-router/internal/session"
-	"github.com/Jayvinz/simple-llm-router/internal/usage"
+	"github.com/Jayvinz/go-plan-router/internal/session"
+	"github.com/Jayvinz/go-plan-router/internal/usage"
 )
 
 // PrevRecord 是库里上一轮的记录（给“丢基线后回查”用）。

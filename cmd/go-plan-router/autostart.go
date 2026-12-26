@@ -12,8 +12,8 @@ import (
 	"strings"
 	"unicode/utf16"
 
-	"github.com/Jayvinz/simple-llm-router/internal/config"
-	"github.com/Jayvinz/simple-llm-router/internal/instance"
+	"github.com/Jayvinz/go-plan-router/internal/config"
+	"github.com/Jayvinz/go-plan-router/internal/instance"
 )
 
 // autostartMain 注册 / 查看 / 移除开机自启。
@@ -26,7 +26,7 @@ import (
 // "手动跑在 A 端口、服务却起在 B 端口"这种最难排查的情形。
 func autostartMain(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "用法: simple-llm-router autostart install|status|uninstall [--dir 目录] [--name 名字] [--port 端口]")
+		fmt.Fprintln(os.Stderr, "用法: go-plan-router autostart install|status|uninstall [--dir 目录] [--name 名字] [--port 端口]")
 		return 2
 	}
 	action := args[0]
@@ -73,15 +73,32 @@ func autostartMain(args []string) int {
 		unitArgs = append(unitArgs, "--log-file", filepath.Join(d, "cache.log"))
 	}
 
-	label := "simple-llm-router-" + sanitize(*name)
+	label := "go-plan-router-" + sanitize(*name)
 	path, err := autostartPath(label)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[autostart] %v\n", err)
 		return 1
 	}
+	// 更名前的 label。旧版注册的启动项还在原地，不处理的话升级后它会继续
+	// 拉起旧 exe（或指向已删除的路径），而新命令只认新 label 查不到它。
+	legacyLabel := legacyAutostartLabel(*name)
+	legacyPath, legacyErr := autostartPath(legacyLabel)
+	if legacyErr != nil {
+		legacyPath = ""
+	}
 
 	switch action {
 	case "install":
+		if legacyPath != "" {
+			removed, err := removeAutostartFile(runtime.GOOS, legacyLabel, legacyPath)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "[autostart] 移除旧版注册失败: %v\n", err)
+				return 1
+			}
+			if removed {
+				fmt.Printf("[autostart] 已移除旧版注册: %s\n", legacyPath)
+			}
+		}
 		body := autostartContent(runtime.GOOS, label, exe, d, unitArgs)
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			fmt.Fprintf(os.Stderr, "[autostart] 目录创建失败: %v\n", err)
@@ -99,9 +116,18 @@ func autostartMain(args []string) int {
 		}
 		return 0
 	case "status":
-		if _, err := os.Stat(path); err != nil {
-			fmt.Printf("[autostart] 未注册 (找不到 %s)\n", path)
-			return 1
+		_, statErr := os.Stat(path)
+		registered := statErr == nil
+		legacyRegistered := legacyPath != "" && fileExists(legacyPath)
+		if legacyRegistered {
+			fmt.Printf("[autostart] 发现旧版注册: %s (运行 autostart install 迁移, 或 autostart uninstall 移除)\n", legacyPath)
+		}
+		if !registered {
+			if !legacyRegistered {
+				fmt.Printf("[autostart] 未注册 (找不到 %s)\n", path)
+				return 1
+			}
+			return 0
 		}
 		fmt.Printf("[autostart] 已注册: %s\n", path)
 		if info, ok := instance.Load(d); ok {
@@ -115,14 +141,27 @@ func autostartMain(args []string) int {
 		}
 		return 0
 	case "uninstall":
-		if msg := autostartDeactivate(runtime.GOOS, label, path); msg != "" {
-			fmt.Println("[autostart] " + msg)
+		removedAny := false
+		for _, item := range []struct{ label, path string }{
+			{label, path},
+			{legacyLabel, legacyPath},
+		} {
+			if item.path == "" {
+				continue
+			}
+			removed, err := removeAutostartFile(runtime.GOOS, item.label, item.path)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "[autostart] 删除失败: %v\n", err)
+				return 1
+			}
+			if removed {
+				fmt.Printf("[autostart] 已移除 %s\n", item.path)
+				removedAny = true
+			}
 		}
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			fmt.Fprintf(os.Stderr, "[autostart] 删除失败: %v\n", err)
-			return 1
+		if !removedAny {
+			fmt.Printf("[autostart] 未注册 (找不到 %s)\n", path)
 		}
-		fmt.Printf("[autostart] 已移除 %s\n", path)
 		return 0
 	}
 	fmt.Fprintf(os.Stderr, "[autostart] 未知动作: %s (应为 install/status/uninstall)\n", action)
@@ -214,6 +253,34 @@ func sanitize(name string) string {
 	return s
 }
 
+// legacyAutostartLabel 是更名前（simple-llm-router 时代）使用的自启 label，
+// 只用于查找并清理旧版注册的启动项。
+func legacyAutostartLabel(name string) string {
+	return "simple-llm-router-" + sanitize(name)
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// removeAutostartFile 停用并删除一个自启项；文件不存在时什么都不做，返回 false。
+func removeAutostartFile(goos, label, path string) (bool, error) {
+	if !fileExists(path) {
+		return false, nil
+	}
+	if msg := autostartDeactivate(goos, label, path); msg != "" {
+		fmt.Println("[autostart] " + msg)
+	}
+	if err := os.Remove(path); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 func autostartPath(label string) (string, error) {
 	switch runtime.GOOS {
 	case "windows":
@@ -259,7 +326,7 @@ func autostartContent(goos, label, exe, dir string, args []string) string {
 			parts = append(parts, windowsArg(a))
 		}
 		winCmd := strings.Join(parts, " ")
-		return fmt.Sprintf(`' simple-llm-router 开机自启 (由 autostart install 生成)
+		return fmt.Sprintf(`' go-plan-router 开机自启 (由 autostart install 生成)
 ' 实例: %s
 Set sh = CreateObject("WScript.Shell")
 sh.CurrentDirectory = %s
@@ -288,7 +355,7 @@ sh.Run %s, 0, False
 		return sb.String()
 	default:
 		return fmt.Sprintf(`[Unit]
-Description=simple-llm-router (%s)
+Description=go-plan-router (%s)
 After=network-online.target
 Wants=network-online.target
 
