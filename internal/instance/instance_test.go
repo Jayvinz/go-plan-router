@@ -2,7 +2,9 @@ package instance
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -61,5 +63,30 @@ func TestAliveZeroPID(t *testing.T) {
 	}
 	if (*Info)(nil).Alive() {
 		t.Fatal("nil 应判死")
+	}
+}
+
+// 重启后 PID 被别的程序复用（典型：旧登记 pid=2164，重启后被系统进程占用），
+// 不能把这个 PID 当成旧实例还活着，否则路由永远卡在“已有实例在运行”。
+func TestAliveRejectsReusedPIDOfOtherProgram(t *testing.T) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "linux":
+		cmd = exec.Command("sleep", "30")
+	case "windows":
+		cmd = exec.Command("ping", "-n", "30", "127.0.0.1")
+	default:
+		t.Skip("该平台没有进程身份核对")
+	}
+	if err := cmd.Start(); err != nil {
+		t.Skipf("无法启动辅助进程: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	}()
+	info := &Info{PID: cmd.Process.Pid}
+	if info.Alive() {
+		t.Fatalf("PID %d 是别的程序，不应被当成存活实例", info.PID)
 	}
 }
