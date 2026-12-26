@@ -385,7 +385,7 @@ When bound to a non-loopback address the banner prints the actual LAN address,
 so you can copy it straight into a client:
 
 ```
-[proxy] 监听     http://192.168.5.13:45104   (v1.4.0 / sqlite)
+[proxy] 监听     http://192.168.5.13:45104   (v1.4.1 / sqlite)
 [proxy] 绑定     0.0.0.0:45104 (对外可访问)
 [proxy] 实例     work · /home/me/simple-llm-router
 ```

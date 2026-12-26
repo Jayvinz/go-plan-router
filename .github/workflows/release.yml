@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to release (e.g. v1.2.0)"
+        description: "Tag to release (e.g. v1.4.1)"
         required: true
 
 permissions:
@@ -95,7 +95,18 @@ jobs:
             版本；`v1.1.0` 新增上游 HTTP/2 多路复用与 HTTP/3 (QUIC) 开关；`v1.2.0`
             新增 Google Gemini 原生 v1beta 接口原样转发；`v1.3.0` 新增 Command Code
             Provider API 支持与 HTTP/2 大请求分流；`v1.4.0` 是按全仓审计做的
-            稳定性与统计正确性修复。
+            稳定性与统计正确性修复；`v1.4.1` 修复重启后陈旧实例锁卡死启动，并随
+            仓库更名 `go-plan-router` 更新文档。
+
+            **v1.4.1 主要更新**：
+            - 修复重启后服务起不来：实例锁 `.instance.json` 里的 PID 被别的用户
+              程序复用时，`PidAlive` 用 `kill(pid, 0)` 遇 EPERM 误判旧实例还活着，
+              启动直接报「已有实例在运行」并退出（主机异常重启后尤其容易触发）。
+              现在确认 PID 存在后还会核对 `/proc/<pid>/exe`（Windows 比对映像名）
+              是否为当前程序，无法确认一律按陈旧锁回收，正常启动。
+            - 仓库更名为 `go-plan-router`，文档改为英文默认（`README.md` /
+              `docs/reference.md` / `docs/protocols.md`，中文移到 `.zh-CN.md`），
+              OpenCode / Command 专项支持表述改为自定义 session 头说明。
 
             **v1.4.0 主要更新**：
             - Anthropic 流式 usage 正确合并：`message_start.message.usage` 的输入
